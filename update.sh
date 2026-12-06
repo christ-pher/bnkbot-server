@@ -134,4 +134,9 @@ elif [[ "$IMAGE_REBUILT" -eq 1 ]]; then
 fi
 
 echo "==> Health check:"
-curl -sf "http://127.0.0.1:${PORT}/api/health" | "$JS_BIN" -e 'const h = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(`  [ok] ${h.service} on ${h.hostname} · Pi ${h.piVersion} · Docker ${h.docker?.imageReady ? "Ready" : "Off"} · Agents: ${h.counts?.agents ?? 0}`);' || echo "  [warn] Health check did not respond yet on port ${PORT}"
+HEALTH_JSON="$(curl -sf --retry 5 --retry-delay 1 --retry-connrefused "http://127.0.0.1:${PORT}/api/health" || true)"
+if [[ -n "$HEALTH_JSON" ]]; then
+  printf '%s' "$HEALTH_JSON" | "$JS_BIN" -e 'const h = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(`  [ok] ${h.service} on ${h.hostname} · Pi ${h.piVersion} · Docker ${h.docker?.imageReady ? "Ready" : "Off"} · Agents: ${h.counts?.agents ?? 0}`);'
+else
+  echo "  [warn] Health check did not respond yet on port ${PORT}. Check: journalctl -u bnk-agentd -n 20"
+fi
