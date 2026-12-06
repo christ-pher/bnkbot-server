@@ -685,6 +685,8 @@ export class Store {
       }
     }
 
+    const envContextWindow = Number.parseInt(process.env.BNK_CONTEXT_WINDOW || "", 10);
+    const defaultCtx = Number.isFinite(envContextWindow) && envContextWindow >= 4096 ? envContextWindow : 131072;
     const modelId = envDefaultModel || "local-model";
     const fallback: InferenceConfig = {
       provider: "my-local-api",
@@ -692,7 +694,7 @@ export class Store {
       api: "openai-completions",
       apiKey: envApiKey,
       defaultModel: modelId,
-      models: [{ id: modelId, contextWindow: 131072, maxTokens: 32768, input: ["text", "image"] }],
+      models: [{ id: modelId, contextWindow: defaultCtx, maxTokens: 32768, input: ["text", "image"] }],
     };
     writeJsonAtomic(this.file("inference.json"), fallback);
     return fallback;
@@ -719,21 +721,60 @@ export class Store {
     };
   }
 
-  updateInferenceConfig(patch: Partial<InferenceConfig>): InferenceConfig {
+  updateInferenceConfig(
+    patch: Partial<InferenceConfig> & { contextWindow?: number; maxTokens?: number }
+  ): InferenceConfig {
+    const prevDefault = this.inference.defaultModel;
+    const nextDefault = patch.defaultModel?.trim() || this.inference.defaultModel;
+    let nextModels =
+      patch.models && patch.models.length > 0 ? [...patch.models] : [...this.inference.models];
+
+    const idx = nextModels.findIndex((m) => m.id === nextDefault);
+    if (idx === -1) {
+      nextModels = [
+        {
+          id: nextDefault,
+          contextWindow: patch.contextWindow || nextModels[0]?.contextWindow || 131072,
+          maxTokens: patch.maxTokens || nextModels[0]?.maxTokens || 32768,
+          input: ["text", "image"],
+        },
+        ...nextModels.filter((m) => m.id !== "local-model"),
+      ];
+    } else if (patch.contextWindow || patch.maxTokens) {
+      nextModels[idx] = {
+        ...nextModels[idx],
+        ...(patch.contextWindow ? { contextWindow: patch.contextWindow } : {}),
+        ...(patch.maxTokens ? { maxTokens: patch.maxTokens } : {}),
+      };
+    }
+
     const next: InferenceConfig = {
-      ...this.inference,
-      ...patch,
+      provider: patch.provider || this.inference.provider,
+      baseUrl: patch.baseUrl || this.inference.baseUrl,
+      api: patch.api || this.inference.api,
       apiKey:
         patch.apiKey !== undefined && patch.apiKey !== ""
           ? patch.apiKey
           : this.inference.apiKey,
-      models: patch.models && patch.models.length > 0 ? patch.models : this.inference.models,
+      defaultModel: nextDefault,
+      models: nextModels,
     };
     this.inference = next;
     writeJsonAtomic(this.file("inference.json"), this.inference);
+
+    // If default model changed from placeholder "local-model", migrate agents still pointing at it.
+    let agentsChanged = false;
     for (const agent of this.agents) {
+      if (
+        nextDefault !== prevDefault &&
+        (agent.model.endsWith("/local-model") || agent.model === `${next.provider}/${prevDefault}`)
+      ) {
+        agent.model = `${next.provider}/${nextDefault}`;
+        agentsChanged = true;
+      }
       this.syncAgentPiConfig(agent);
     }
+    if (agentsChanged) this.saveAgents();
     return this.getInferenceConfig();
   }
 

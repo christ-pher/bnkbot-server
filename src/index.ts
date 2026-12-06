@@ -494,7 +494,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
       if (pathname === "/api/config/inference" && (method === "PUT" || method === "PATCH")) {
         const body = await readJsonBody(req);
-        const patch: Partial<InferenceConfig> = {};
+        const patch: Partial<InferenceConfig> & { contextWindow?: number; maxTokens?: number } = {};
         if (typeof body.provider === "string" && body.provider.trim()) patch.provider = body.provider.trim();
         if (typeof body.baseUrl === "string" && body.baseUrl.trim()) patch.baseUrl = body.baseUrl.trim();
         if (
@@ -507,6 +507,12 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         if (typeof body.apiKey === "string") patch.apiKey = body.apiKey.trim();
         if (typeof body.defaultModel === "string" && body.defaultModel.trim()) {
           patch.defaultModel = body.defaultModel.trim();
+        }
+        if (typeof body.contextWindow === "number" && Number.isFinite(body.contextWindow) && body.contextWindow >= 4096) {
+          patch.contextWindow = Math.round(body.contextWindow);
+        }
+        if (typeof body.maxTokens === "number" && Number.isFinite(body.maxTokens) && body.maxTokens >= 256) {
+          patch.maxTokens = Math.round(body.maxTokens);
         }
         if (Array.isArray(body.models)) {
           patch.models = body.models as InferenceConfig["models"];
