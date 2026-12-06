@@ -584,12 +584,12 @@ export class Store {
 
     if (this.agents.length === 0) {
       this.createAgent({
-        name: "Hermes",
+        name: "Boonk",
         description: "General-purpose personal assistant.",
         symbol: "sparkles",
         color: "#0A84FF",
         systemPrompt:
-          "You are Hermes, the user's personal assistant. Be proactive, resourceful, and concise—figure out what needs doing and get it done cleanly.",
+          "You are Boonk, the user's personal assistant. Be proactive, resourceful, and concise—figure out what needs doing and get it done cleanly.",
         model: this.defaultQualifiedModel(),
         thinkingLevel: "off",
         runtime: this.defaultRuntime,
@@ -623,8 +623,41 @@ export class Store {
   }
 
   private loadInitialInferenceConfig(): InferenceConfig {
+    const envBaseUrl = (
+      process.env.BNK_INFERENCE_BASE_URL ||
+      process.env.BNK_LOCAL_API_URL ||
+      ""
+    ).trim();
+    const envApiKey = (
+      process.env.BNK_INFERENCE_API_KEY ||
+      process.env.BNK_LOCAL_API_KEY ||
+      ""
+    ).trim();
+    const envDefaultModel = (process.env.BNK_DEFAULT_MODEL || "").trim();
+
     const saved = readJson<InferenceConfig | null>(this.file("inference.json"), null);
-    if (saved) return saved;
+    if (saved) {
+      // Migrate installs where install.sh wrote BNK_INFERENCE_BASE_URL but first boot fell back to localhost.
+      if (
+        envBaseUrl &&
+        envBaseUrl !== "http://127.0.0.1:8080/v1" &&
+        saved.baseUrl === "http://127.0.0.1:8080/v1"
+      ) {
+        const migrated: InferenceConfig = {
+          ...saved,
+          baseUrl: envBaseUrl,
+          apiKey: envApiKey || saved.apiKey,
+          defaultModel: envDefaultModel || saved.defaultModel,
+          models:
+            envDefaultModel && !saved.models.some((m) => m.id === envDefaultModel)
+              ? [{ id: envDefaultModel, contextWindow: 131072, maxTokens: 32768, input: ["text", "image"] }, ...saved.models]
+              : saved.models,
+        };
+        writeJsonAtomic(this.file("inference.json"), migrated);
+        return migrated;
+      }
+      return saved;
+    }
 
     // Auto-bootstrap from ~/.pi/agent/models.json if present so local home server works out of the box.
     const hostModelsPath = path.join(os.homedir(), ".pi", "agent", "models.json");
@@ -638,12 +671,12 @@ export class Store {
             ? cfg.models
             : [{ id: "Qwen4-35B-A3B", contextWindow: 262144, maxTokens: 65536, input: ["text", "image"] }];
         const defaultModel =
-          models.find((m) => m.id === "Qwen4-35B-A3B")?.id ?? models[0].id;
+          envDefaultModel || models.find((m) => m.id === "Qwen4-35B-A3B")?.id || models[0].id;
         const bootstrapped: InferenceConfig = {
           provider,
-          baseUrl: process.env.BNK_LOCAL_API_URL || cfg.baseUrl || "http://127.0.0.1:8080/v1",
+          baseUrl: envBaseUrl || cfg.baseUrl || "http://127.0.0.1:8080/v1",
           api: cfg.api || "openai-completions",
-          apiKey: process.env.BNK_LOCAL_API_KEY || cfg.apiKey || "",
+          apiKey: envApiKey || cfg.apiKey || "",
           defaultModel,
           models,
         };
@@ -652,20 +685,14 @@ export class Store {
       }
     }
 
+    const modelId = envDefaultModel || "local-model";
     const fallback: InferenceConfig = {
       provider: "my-local-api",
-      baseUrl: process.env.BNK_LOCAL_API_URL || "http://127.0.0.1:8080/v1",
+      baseUrl: envBaseUrl || "http://127.0.0.1:8080/v1",
       api: "openai-completions",
-      apiKey: process.env.BNK_LOCAL_API_KEY || "",
-      defaultModel: process.env.BNK_DEFAULT_MODEL || "local-model",
-      models: [
-        {
-          id: process.env.BNK_DEFAULT_MODEL || "local-model",
-          contextWindow: 131072,
-          maxTokens: 32768,
-          input: ["text", "image"],
-        },
-      ],
+      apiKey: envApiKey,
+      defaultModel: modelId,
+      models: [{ id: modelId, contextWindow: 131072, maxTokens: 32768, input: ["text", "image"] }],
     };
     writeJsonAtomic(this.file("inference.json"), fallback);
     return fallback;

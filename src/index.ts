@@ -64,10 +64,29 @@ function getNetworkAddresses(): { lan: string[]; tailscale: string[] } {
   return { lan, tailscale };
 }
 
+let cachedDockerPiVersion: string | null = null;
+
 function getPiVersion(): string {
   try {
     return execFileSync(resolvePiBinary(), ["--version"], { encoding: "utf8", timeout: 4000 }).trim();
   } catch {
+    if (cachedDockerPiVersion) return cachedDockerPiVersion;
+    const docker = getDockerStatus();
+    if (docker.available && docker.imageReady) {
+      try {
+        const ver = execFileSync(
+          "docker",
+          ["run", "--rm", "--entrypoint", "pi", docker.image, "--version"],
+          { encoding: "utf8", timeout: 8000 }
+        ).trim();
+        if (ver) {
+          cachedDockerPiVersion = ver;
+          return ver;
+        }
+      } catch {
+        // fall through
+      }
+    }
     return "unavailable";
   }
 }

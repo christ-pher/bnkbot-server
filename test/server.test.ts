@@ -186,11 +186,11 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
     assert.equal(health.ok, true);
     assert.notEqual(health.piVersion, "unavailable");
 
-    // Default Hermes agent exists with bnk-bridge extension + AGENTS.md
+    // Default Boonk agent exists with built-in extensions + AGENTS.md
     const agentsRes = await fetch(`${base}/api/agents`, { headers });
     const { agents } = (await agentsRes.json()) as { agents: Array<{ id: string; name: string }> };
     assert.equal(agents.length, 1);
-    assert.equal(agents[0].name, "Hermes");
+    assert.equal(agents[0].name, "Boonk");
 
     const wsInfoRes = await fetch(`${base}/api/agents/${agents[0].id}/workspace`, { headers });
     const wsInfo = (await wsInfoRes.json()) as {
@@ -440,7 +440,7 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
         method: "POST",
         headers,
         body: JSON.stringify({
-          agent: "Hermes",
+          agent: "Boonk",
           message: "Reply with the exact word SHORTCUT_OK and nothing else. Do not call tools.",
           wait: true,
         }),
@@ -448,7 +448,7 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
       assert.equal(shortcutRes.status, 200);
       const shortcutData = (await shortcutRes.json()) as { ok: boolean; agentName: string; reply: string };
       assert.equal(shortcutData.ok, true);
-      assert.equal(shortcutData.agentName, "Hermes");
+      assert.equal(shortcutData.agentName, "Boonk");
       assert.ok(shortcutData.reply.includes("SHORTCUT_OK"));
 
       if (dockerStatus.available && dockerStatus.imageReady) {
