@@ -14,7 +14,7 @@ Self-hosted autonomous agent daemon for Linux / Proxmox VMs, built on Node 24, D
 
 ## One-Line Production Install (Bare Debian / Ubuntu / Proxmox VM)
 
-Zero prerequisites required — automatically installs `curl`, `git`, **Node.js 24**, **Docker Engine**, `qrencode`, systemd service, UFW rules, and `bnkbot-update`:
+Zero prerequisites required — automatically installs `curl`, `git`, **Node.js LTS (via `nvm`)**, **Docker Engine**, `qrencode`, systemd service, UFW rules, and `bnkbot-update`:
 
 ```bash
 # Works even on a completely fresh VM without curl:

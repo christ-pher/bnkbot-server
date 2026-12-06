@@ -100,26 +100,32 @@ prompt() {
 echo "==> BNKBot Server Installer"
 echo "    Server directory: ${SCRIPT_DIR}"
 
-# 1. Ensure Node.js 24 (>= 22 required for native TypeScript + node:sqlite)
+# 1. Ensure Node.js LTS (>= 22 required for native TypeScript + node:sqlite) via nvm
+export NVM_DIR="${NVM_DIR:-${HOME}/.nvm}"
+[[ -s "${NVM_DIR}/nvm.sh" ]] && source "${NVM_DIR}/nvm.sh"
+
 NEED_NODE=0
 if ! command -v node >/dev/null 2>&1; then
   NEED_NODE=1
 else
   NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
   if (( NODE_MAJOR < 22 )); then
-    echo "  [info] Found Node $(node -v) (< 22) — upgrading to Node.js 24..."
+    echo "  [info] Found Node $(node -v) (< 22) — installing latest Node.js LTS via nvm..."
     NEED_NODE=1
   fi
 fi
 
 if [[ "$NEED_NODE" -eq 1 ]]; then
-  echo "==> Installing Node.js 24 (NodeSource)..."
-  if [[ -n "$SUDO" ]]; then
-    curl -fsSL https://deb.nodesource.com/setup_24.x | $SUDO -E bash -
-  else
-    curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+  if [[ ! -s "${NVM_DIR}/nvm.sh" ]]; then
+    echo "==> Installing nvm..."
+    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
   fi
-  apt_install nodejs
+  # shellcheck disable=SC1091
+  source "${NVM_DIR}/nvm.sh"
+  echo "==> Installing latest Node.js LTS via nvm..."
+  nvm install --lts
+  nvm alias default 'lts/*'
+  nvm use default
 fi
 NODE_BIN="$(command -v node)"
 echo "  [ok] Node $("$NODE_BIN" -v) (${NODE_BIN})"

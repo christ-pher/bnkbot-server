@@ -37,6 +37,10 @@ done
 echo "==> Updating BNKBot Server in ${SERVER_DIR}"
 cd "${SERVER_DIR}"
 
+export NVM_DIR="${NVM_DIR:-${HOME}/.nvm}"
+# shellcheck disable=SC1091
+[[ -s "${NVM_DIR}/nvm.sh" ]] && source "${NVM_DIR}/nvm.sh"
+
 if [[ ! -d .git ]]; then
   echo "ERROR: ${SERVER_DIR} is not a git repository."
   exit 1
