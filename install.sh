@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# BNKBot Server Daemon (bnk-agentd) turnkey installer for Linux VMs (Debian/Ubuntu/Proxmox).
+# BNKBot Server Daemon (bnk-agentd) zero-prereq turnkey installer for Debian/Ubuntu/Proxmox VMs.
+# Auto-installs curl, git, Node.js 24, Docker, systemd service, UFW rules, and `bnkbot-update`.
 #
-# One-line install:
+# One-line install (works even on bare VMs without curl/git/node/docker):
+#   wget -qO- https://raw.githubusercontent.com/christ-pher/bnkbot-server/main/install.sh | bash
+#   # or with curl:
 #   curl -fsSL https://raw.githubusercontent.com/christ-pher/bnkbot-server/main/install.sh | bash
-#
-# Local repo install:
-#   ./install.sh [--non-interactive|-y] [--skip-build] [--dir /path/to/install]
 
 REPO_URL="${BNKBOT_REPO_URL:-https://github.com/christ-pher/bnkbot-server.git}"
 INSTALL_DIR="${BNKBOT_DIR:-${HOME}/bnkbot-server}"
@@ -28,7 +28,41 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-# Detect whether we are running from a cloned repo or via `curl | bash`
+SUDO=""
+if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+  if command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+  else
+    echo "ERROR: Please run as root or install sudo first."
+    exit 1
+  fi
+fi
+
+apt_install() {
+  if ! command -v apt-get >/dev/null 2>&1; then
+    echo "ERROR: Automatic dependency install currently supports Debian/Ubuntu (apt-get). Missing: $*"
+    exit 1
+  fi
+  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"
+}
+
+# 0. Bootstrap base OS tools (curl, git, ca-certificates, gnupg, openssl) BEFORE cloning
+MISSING_BASE=()
+for cmd_pkg in "curl:curl" "git:git" "gpg:gnupg" "openssl:openssl"; do
+  cmd="${cmd_pkg%%:*}"
+  pkg="${cmd_pkg##*:}"
+  command -v "$cmd" >/dev/null 2>&1 || MISSING_BASE+=("$pkg")
+done
+if [[ ! -f /etc/ssl/certs/ca-certificates.crt ]]; then
+  MISSING_BASE+=("ca-certificates")
+fi
+if (( ${#MISSING_BASE[@]} > 0 )); then
+  echo "==> Installing base prerequisites (${MISSING_BASE[*]})..."
+  apt_install "${MISSING_BASE[@]}"
+fi
+
+# Detect whether we are running from a cloned repo or via `curl/wget | bash`
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
 SCRIPT_DIR=""
 if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
@@ -36,10 +70,6 @@ if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
 fi
 
 if [[ -z "$SCRIPT_DIR" || ! -f "${SCRIPT_DIR}/package.json" || ! -f "${SCRIPT_DIR}/Dockerfile.pi" ]]; then
-  if ! command -v git >/dev/null 2>&1; then
-    echo "ERROR: git is required for one-line install. Run: sudo apt-get update && sudo apt-get install -y git"
-    exit 1
-  fi
   if [[ -d "${INSTALL_DIR}/.git" ]]; then
     echo "==> Updating existing clone in ${INSTALL_DIR}..."
     git -C "${INSTALL_DIR}" pull --ff-only
@@ -70,32 +100,56 @@ prompt() {
 echo "==> BNKBot Server Installer"
 echo "    Server directory: ${SCRIPT_DIR}"
 
-# 1. Check Node.js (>= 22.6 for native TypeScript execution; Node 24 recommended)
+# 1. Ensure Node.js 24 (>= 22 required for native TypeScript + node:sqlite)
+NEED_NODE=0
 if ! command -v node >/dev/null 2>&1; then
-  echo "ERROR: Node.js is not installed. Install Node 24 first:"
-  echo "  curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash - && sudo apt-get install -y nodejs"
-  exit 1
+  NEED_NODE=1
+else
+  NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+  if (( NODE_MAJOR < 22 )); then
+    echo "  [info] Found Node $(node -v) (< 22) — upgrading to Node.js 24..."
+    NEED_NODE=1
+  fi
+fi
+
+if [[ "$NEED_NODE" -eq 1 ]]; then
+  echo "==> Installing Node.js 24 (NodeSource)..."
+  if [[ -n "$SUDO" ]]; then
+    curl -fsSL https://deb.nodesource.com/setup_24.x | $SUDO -E bash -
+  else
+    curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+  fi
+  apt_install nodejs
 fi
 NODE_BIN="$(command -v node)"
-NODE_MAJOR="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]')"
-if (( NODE_MAJOR < 22 )); then
-  echo "ERROR: Node.js >= 22.6 (Node 24 recommended) is required. Found: $("$NODE_BIN" -v)"
-  exit 1
-fi
 echo "  [ok] Node $("$NODE_BIN" -v) (${NODE_BIN})"
 
-# 2. Check Docker
+# 2. Ensure Docker Engine is installed & running
 if ! command -v docker >/dev/null 2>&1; then
-  echo "ERROR: Docker is not installed. Install Docker first:"
-  echo "  curl -fsSL https://get.docker.com | sh && sudo usermod -aG docker \$USER"
-  exit 1
+  echo "==> Installing Docker Engine..."
+  curl -fsSL https://get.docker.com | $SUDO sh
 fi
+if command -v systemctl >/dev/null 2>&1; then
+  $SUDO systemctl enable --now docker >/dev/null 2>&1 || true
+fi
+
+DOCKER_CMD="docker"
 if ! docker info >/dev/null 2>&1; then
-  echo "ERROR: Cannot talk to Docker daemon as user '${USER}'."
-  echo "  Run: sudo usermod -aG docker ${USER} && newgrp docker"
-  exit 1
+  if [[ -n "$SUDO" ]] && $SUDO docker info >/dev/null 2>&1; then
+    $SUDO usermod -aG docker "${USER}" >/dev/null 2>&1 || true
+    DOCKER_CMD="$SUDO docker"
+    echo "  [ok] Added '${USER}' to docker group (using sudo docker for this first-run build)"
+  else
+    echo "ERROR: Docker daemon is not responding. Check: sudo systemctl status docker"
+    exit 1
+  fi
 fi
-echo "  [ok] Docker $(docker --version | awk '{print $3}' | tr -d ',')"
+echo "  [ok] Docker $($DOCKER_CMD --version | awk '{print $3}' | tr -d ',')"
+
+# Optional: install qrencode quietly for terminal QR pairing code
+if ! command -v qrencode >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qrencode >/dev/null 2>&1 || true
+fi
 
 # 3. Install server dependencies
 echo "==> Installing Node dependencies..."
@@ -108,7 +162,7 @@ fi
 # 4. Build per-agent Docker image (Pi + Playwright stealth Chromium + cron + sqlite3)
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "==> Building Docker image bnk-pi-agent:latest (takes ~2-3 min on first run)..."
-  docker build -t bnk-pi-agent:latest -f "${SCRIPT_DIR}/Dockerfile.pi" "${SCRIPT_DIR}"
+  $DOCKER_CMD build -t bnk-pi-agent:latest -f "${SCRIPT_DIR}/Dockerfile.pi" "${SCRIPT_DIR}"
 else
   echo "==> Skipping Docker image build (--skip-build)"
 fi
@@ -134,19 +188,20 @@ fi
 
 # 6. Write env file + systemd unit + global bnkbot-update command
 USE_SYSTEM_SYSTEMD=0
-if command -v systemctl >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+if command -v systemctl >/dev/null 2>&1 && [[ -z "$SUDO" || "$NON_INTERACTIVE" -eq 1 ]]; then
   USE_SYSTEM_SYSTEMD=1
-elif command -v systemctl >/dev/null 2>&1 && [[ "$NON_INTERACTIVE" -eq 0 ]]; then
-  INSTALL_SYS="$(prompt 'Install as system-wide systemd service + bnkbot-update CLI (requires sudo)? (y/n)' 'y')"
+elif command -v systemctl >/dev/null 2>&1; then
+  INSTALL_SYS="$(prompt 'Install as system-wide systemd service + bnkbot-update CLI? (y/n)' 'y')"
   [[ "$INSTALL_SYS" =~ ^[Yy] ]] && USE_SYSTEM_SYSTEMD=1
 fi
 
 chmod +x "${SCRIPT_DIR}/install.sh" "${SCRIPT_DIR}/update.sh" 2>/dev/null || true
 
 if [[ "$USE_SYSTEM_SYSTEMD" -eq 1 ]]; then
+  RUN_USER="${USER:-root}"
   ENV_DIR="/etc/bnk-agentd"
   ENV_FILE="${ENV_DIR}/env"
-  sudo mkdir -p "$ENV_DIR"
+  $SUDO mkdir -p "$ENV_DIR"
   TMP_ENV="$(mktemp)"
   {
     echo "BNK_PORT=${PORT}"
@@ -156,31 +211,31 @@ if [[ "$USE_SYSTEM_SYSTEMD" -eq 1 ]]; then
     [[ -n "$INF_KEY" ]] && echo "BNK_INFERENCE_API_KEY=${INF_KEY}"
     [[ -n "$INF_MODEL" ]] && echo "BNK_DEFAULT_MODEL=${INF_MODEL}"
   } > "$TMP_ENV"
-  sudo install -m 600 -o root -g root "$TMP_ENV" "$ENV_FILE"
+  $SUDO install -m 600 -o root -g root "$TMP_ENV" "$ENV_FILE"
   rm -f "$TMP_ENV"
 
   TMP_UNIT="$(mktemp)"
   sed \
-    -e "s|__USER__|${USER}|g" \
+    -e "s|__USER__|${RUN_USER}|g" \
     -e "s|__SERVER_DIR__|${SCRIPT_DIR}|g" \
     -e "s|__ENV_FILE__|${ENV_FILE}|g" \
     -e "s|__NODE_BIN__|${NODE_BIN}|g" \
     "${SCRIPT_DIR}/bnk-agentd.service" > "$TMP_UNIT"
-  sudo install -m 644 "$TMP_UNIT" /etc/systemd/system/bnk-agentd.service
+  $SUDO install -m 644 "$TMP_UNIT" /etc/systemd/system/bnk-agentd.service
   rm -f "$TMP_UNIT"
 
   # Install global 1-command updater
-  sudo ln -sf "${SCRIPT_DIR}/update.sh" /usr/local/bin/bnkbot-update
+  $SUDO ln -sf "${SCRIPT_DIR}/update.sh" /usr/local/bin/bnkbot-update
 
   # Open UFW for Docker bridge + Tailscale if UFW is active
-  if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q "Status: active"; then
+  if command -v ufw >/dev/null 2>&1 && $SUDO ufw status 2>/dev/null | grep -q "Status: active"; then
     echo "==> UFW is active — allowing Docker bridge (docker0) and Tailscale (tailscale0) on port ${PORT}..."
-    sudo ufw allow in on docker0 to any port "${PORT}" proto tcp comment "bnkbot container bridge" >/dev/null || true
-    sudo ufw allow in on tailscale0 to any port "${PORT}" proto tcp comment "bnkbot tailscale" >/dev/null || true
+    $SUDO ufw allow in on docker0 to any port "${PORT}" proto tcp comment "bnkbot container bridge" >/dev/null || true
+    $SUDO ufw allow in on tailscale0 to any port "${PORT}" proto tcp comment "bnkbot tailscale" >/dev/null || true
   fi
 
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now bnk-agentd.service
+  $SUDO systemctl daemon-reload
+  $SUDO systemctl enable --now bnk-agentd.service
   echo "  [ok] systemd service bnk-agentd.service enabled & started"
   echo "  [ok] Installed 'bnkbot-update' CLI at /usr/local/bin/bnkbot-update"
 else

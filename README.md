@@ -12,30 +12,23 @@ Self-hosted autonomous agent daemon for Linux / Proxmox VMs, built on Node 24, D
 - **Rebuild-proof Cron & Long-Running Tasks:** Pre-installed Linux `cron` + `procps` with automatic crontab persistence across container restarts/rebuilds, plus serialized host-daemon scheduled prompts (`bnk_manage_cron`).
 - **Upstream inference proxy:** Containerized agents call `/internal/v1` on the host daemon so real inference API keys never enter container filesystems.
 
-## Prerequisites (Debian / Ubuntu / Proxmox VM)
-- **Node.js 24+** (`curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash - && sudo apt-get install -y nodejs`)
-- **Docker** (`curl -fsSL https://get.docker.com | sh && sudo usermod -aG docker $USER`)
-- **Git** (`sudo apt-get install -y git`)
-- An OpenAI-compatible inference server (local llama.cpp / BNK / Ollama / vLLM / cloud API)
+## One-Line Production Install (Bare Debian / Ubuntu / Proxmox VM)
 
-## One-Line Production Install
+Zero prerequisites required — automatically installs `curl`, `git`, **Node.js 24**, **Docker Engine**, `qrencode`, systemd service, UFW rules, and `bnkbot-update`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/christ-pher/bnkbot-server/main/install.sh | bash
+# Works even on a completely fresh VM without curl:
+wget -qO- https://raw.githubusercontent.com/christ-pher/bnkbot-server/main/install.sh | bash
 ```
-
-Or clone manually:
-```bash
-git clone https://github.com/christ-pher/bnkbot-server.git ~/bnkbot-server
-cd ~/bnkbot-server && ./install.sh
-```
+*(Or with `curl`: `curl -fsSL https://raw.githubusercontent.com/christ-pher/bnkbot-server/main/install.sh | bash`)*
 
 The installer:
-1. Installs dependencies and builds `bnk-pi-agent:latest` (Pi + Playwright stealth Chromium + `cron` + `procps` + `sqlite3`).
-2. Prompts for port, API bearer token, and inference endpoint (auto-imports `~/.pi/agent/models.json` if present).
-3. Installs and enables `bnk-agentd.service` (systemd) and the global `bnkbot-update` command.
-4. Opens UFW on `docker0` and `tailscale0` if UFW is active.
-5. Prints a `bnkbot://pair?...` link (and QR code if `qrencode` is installed) for 1-tap iOS pairing.
+1. Installs missing OS prerequisites (`curl`, `git`, Node.js 24, Docker Engine) and clones into `~/bnkbot-server`.
+2. Builds `bnk-pi-agent:latest` (Pi + Playwright stealth Chromium + `cron` + `procps` + `sqlite3`).
+3. Prompts for port, API bearer token, and inference endpoint (auto-imports `~/.pi/agent/models.json` if present).
+4. Installs and enables `bnk-agentd.service` (systemd) and the global `bnkbot-update` command.
+5. Opens UFW on `docker0` and `tailscale0` if UFW is active.
+6. Prints a `bnkbot://pair?...` link and QR code for 1-tap iOS pairing.
 
 ## One-Command Updates
 

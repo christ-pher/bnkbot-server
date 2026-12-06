@@ -79,11 +79,14 @@ if [[ "$FORCE_IMAGE" -eq 1 ]] || echo "$CHANGED_FILES" | grep -qE '^(Dockerfile\
 fi
 
 # 3. Restart systemd daemon if installed
+SUDO=""
+[[ "${EUID:-$(id -u)}" -ne 0 ]] && command -v sudo >/dev/null 2>&1 && SUDO="sudo"
+
 if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files bnk-agentd.service 2>/dev/null | grep -q bnk-agentd.service; then
   echo "==> Restarting bnk-agentd.service..."
-  sudo systemctl restart bnk-agentd.service
+  $SUDO systemctl restart bnk-agentd.service
   sleep 1
-  sudo systemctl --no-pager --lines=5 status bnk-agentd.service || true
+  $SUDO systemctl --no-pager --lines=5 status bnk-agentd.service || true
 else
   echo "  [info] bnk-agentd.service not installed via systemd — restart your node process manually."
 fi
