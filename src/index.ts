@@ -247,6 +247,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         data?: Array<{
           id?: string;
           context_length?: number;
+          context_window?: number;
           max_model_len?: number;
           n_ctx?: number;
           meta?: { n_ctx_train?: number };
@@ -273,7 +274,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       const liveModelDetails = (json.data || [])
         .filter((m): m is NonNullable<typeof m> & { id: string } => Boolean(m?.id))
         .map((m) => {
-          const rawCtx = m.context_length ?? m.max_model_len ?? m.n_ctx ?? m.meta?.n_ctx_train ?? propsCtx;
+          const rawCtx =
+            m.context_length ?? m.context_window ?? m.max_model_len ?? m.n_ctx ?? m.meta?.n_ctx_train ?? propsCtx;
           return {
             id: m.id,
             ...(typeof rawCtx === "number" && rawCtx >= 4096 ? { contextWindow: Math.round(rawCtx) } : {}),
@@ -554,6 +556,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           patch.models = body.models as InferenceConfig["models"];
         }
         store.updateInferenceConfig(patch);
+        // If no explicit contextWindow override was provided, auto-adopt context_length from the API.
+        if (!patch.contextWindow) {
+          const disc = await discoverRemoteModels();
+          if (disc.reachable && disc.liveModelDetails.length > 0) {
+            store.syncDiscoveredModels(disc.liveModelDetails);
+          }
+        }
         await runtime.stopAll();
         sendJson(res, 200, { inference: store.getPublicInferenceConfig() });
         return;
@@ -1582,6 +1591,17 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
       if (opts.enableCronLoop !== false) {
         cronTimer = setInterval(runCronTick, 15_000);
+        // Auto-sync live model IDs & context_length from inference API on startup if still on placeholder defaults.
+        void discoverRemoteModels().then((disc) => {
+          if (!disc.reachable || disc.liveModelDetails.length === 0) return;
+          const cfg = store.getInferenceConfig();
+          const hasPlaceholder =
+            cfg.defaultModel === "local-model" ||
+            cfg.models.some((m) => m.id === "local-model" || m.contextWindow === 131072);
+          if (hasPlaceholder) {
+            store.syncDiscoveredModels(disc.liveModelDetails);
+          }
+        });
       }
       return { port: actualPort, host };
     },
