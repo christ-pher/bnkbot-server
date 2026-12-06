@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # BNKBot Server Daemon (bnk-agentd) zero-prereq turnkey installer for Debian/Ubuntu/Proxmox VMs.
-# Auto-installs curl, git, Node.js 24, Docker, systemd service, UFW rules, and `bnkbot-update`.
+# Auto-installs curl, git, unzip, Bun, Docker, systemd service, UFW rules, and `bnkbot-update`.
 #
-# One-line install (works even on bare VMs without curl/git/node/docker):
+# One-line install (works even on bare VMs without curl/git/bun/docker):
 #   wget -qO- https://raw.githubusercontent.com/christ-pher/bnkbot-server/main/install.sh | bash
 #   # or with curl:
 #   curl -fsSL https://raw.githubusercontent.com/christ-pher/bnkbot-server/main/install.sh | bash
@@ -47,9 +47,9 @@ apt_install() {
   $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"
 }
 
-# 0. Bootstrap base OS tools (curl, git, ca-certificates, gnupg, openssl) BEFORE cloning
+# 0. Bootstrap base OS tools (curl, git, unzip, ca-certificates, openssl) BEFORE cloning
 MISSING_BASE=()
-for cmd_pkg in "curl:curl" "git:git" "gpg:gnupg" "openssl:openssl"; do
+for cmd_pkg in "curl:curl" "git:git" "unzip:unzip" "openssl:openssl"; do
   cmd="${cmd_pkg%%:*}"
   pkg="${cmd_pkg##*:}"
   command -v "$cmd" >/dev/null 2>&1 || MISSING_BASE+=("$pkg")
@@ -100,35 +100,17 @@ prompt() {
 echo "==> BNKBot Server Installer"
 echo "    Server directory: ${SCRIPT_DIR}"
 
-# 1. Ensure Node.js LTS (>= 22 required for native TypeScript + node:sqlite) via nvm
-export NVM_DIR="${NVM_DIR:-${HOME}/.nvm}"
-[[ -s "${NVM_DIR}/nvm.sh" ]] && source "${NVM_DIR}/nvm.sh"
+# 1. Ensure Bun runtime is installed
+export BUN_INSTALL="${BUN_INSTALL:-${HOME}/.bun}"
+export PATH="${BUN_INSTALL}/bin:${PATH}"
 
-NEED_NODE=0
-if ! command -v node >/dev/null 2>&1; then
-  NEED_NODE=1
-else
-  NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-  if (( NODE_MAJOR < 22 )); then
-    echo "  [info] Found Node $(node -v) (< 22) — installing latest Node.js LTS via nvm..."
-    NEED_NODE=1
-  fi
+if ! command -v bun >/dev/null 2>&1; then
+  echo "==> Installing Bun..."
+  curl -fsSL https://bun.sh/install | bash
+  export PATH="${BUN_INSTALL}/bin:${PATH}"
 fi
-
-if [[ "$NEED_NODE" -eq 1 ]]; then
-  if [[ ! -s "${NVM_DIR}/nvm.sh" ]]; then
-    echo "==> Installing nvm..."
-    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
-  fi
-  # shellcheck disable=SC1091
-  source "${NVM_DIR}/nvm.sh"
-  echo "==> Installing latest Node.js LTS via nvm..."
-  nvm install --lts
-  nvm alias default 'lts/*'
-  nvm use default
-fi
-NODE_BIN="$(command -v node)"
-echo "  [ok] Node $("$NODE_BIN" -v) (${NODE_BIN})"
+RUNTIME_BIN="$(command -v bun)"
+echo "  [ok] Bun $("$RUNTIME_BIN" --version) (${RUNTIME_BIN})"
 
 # 2. Ensure Docker Engine is installed & running
 if ! command -v docker >/dev/null 2>&1; then
@@ -157,13 +139,9 @@ if ! command -v qrencode >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; 
   $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qrencode >/dev/null 2>&1 || true
 fi
 
-# 3. Install server dependencies
-echo "==> Installing Node dependencies..."
-if [[ -f "${SCRIPT_DIR}/package-lock.json" ]]; then
-  npm ci --prefix "${SCRIPT_DIR}" --no-audit --no-fund
-else
-  npm install --prefix "${SCRIPT_DIR}" --no-audit --no-fund
-fi
+# 3. Install server dependencies with Bun
+echo "==> Installing server dependencies (bun install)..."
+(cd "${SCRIPT_DIR}" && "$RUNTIME_BIN" install)
 
 # 4. Build per-agent Docker image (Pi + Playwright stealth Chromium + cron + sqlite3)
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
@@ -175,7 +153,7 @@ fi
 
 # 5. Configuration
 PORT="$(prompt 'Listen port' "${BNK_PORT:-8787}")"
-DEFAULT_TOKEN="${BNK_SERVER_TOKEN:-$(openssl rand -hex 24 2>/dev/null || "$NODE_BIN" -e 'console.log(require("crypto").randomBytes(24).toString("hex"))')}"
+DEFAULT_TOKEN="${BNK_SERVER_TOKEN:-$(openssl rand -hex 24 2>/dev/null || "$RUNTIME_BIN" -e 'console.log(require("crypto").randomBytes(24).toString("hex"))')}"
 TOKEN="$(prompt 'API bearer token (type "none" to disable auth on trusted LAN)' "$DEFAULT_TOKEN")"
 if [[ "$TOKEN" == "none" ]]; then
   TOKEN=""
@@ -184,12 +162,14 @@ fi
 INF_URL=""
 INF_KEY=""
 INF_MODEL=""
+INF_CTX=""
 if [[ -f "${HOME}/.pi/agent/models.json" ]]; then
   echo "  [ok] Detected existing ~/.pi/agent/models.json — bnk-agentd will auto-import inference config."
 else
   INF_URL="$(prompt 'OpenAI-compatible inference base URL (e.g. http://127.0.0.1:8080/v1)' "${BNK_INFERENCE_BASE_URL:-http://127.0.0.1:8080/v1}")"
   INF_KEY="$(prompt 'Inference API key (optional for local Ollama/llama.cpp)' "${BNK_INFERENCE_API_KEY:-}")"
   INF_MODEL="$(prompt 'Default model ID' "${BNK_DEFAULT_MODEL:-local-model}")"
+  INF_CTX="$(prompt 'Model context window (tokens)' "${BNK_CONTEXT_WINDOW:-131072}")"
 fi
 
 # 6. Write env file + systemd unit + global bnkbot-update command
@@ -216,6 +196,7 @@ if [[ "$USE_SYSTEM_SYSTEMD" -eq 1 ]]; then
     [[ -n "$INF_URL" ]] && echo "BNK_INFERENCE_BASE_URL=${INF_URL}"
     [[ -n "$INF_KEY" ]] && echo "BNK_INFERENCE_API_KEY=${INF_KEY}"
     [[ -n "$INF_MODEL" ]] && echo "BNK_DEFAULT_MODEL=${INF_MODEL}"
+    [[ -n "$INF_CTX" ]] && echo "BNK_CONTEXT_WINDOW=${INF_CTX}"
   } > "$TMP_ENV"
   $SUDO install -m 600 -o root -g root "$TMP_ENV" "$ENV_FILE"
   rm -f "$TMP_ENV"
@@ -225,7 +206,7 @@ if [[ "$USE_SYSTEM_SYSTEMD" -eq 1 ]]; then
     -e "s|__USER__|${RUN_USER}|g" \
     -e "s|__SERVER_DIR__|${SCRIPT_DIR}|g" \
     -e "s|__ENV_FILE__|${ENV_FILE}|g" \
-    -e "s|__NODE_BIN__|${NODE_BIN}|g" \
+    -e "s|__NODE_BIN__|${RUNTIME_BIN}|g" \
     "${SCRIPT_DIR}/bnk-agentd.service" > "$TMP_UNIT"
   $SUDO install -m 644 "$TMP_UNIT" /etc/systemd/system/bnk-agentd.service
   rm -f "$TMP_UNIT"
@@ -242,7 +223,7 @@ if [[ "$USE_SYSTEM_SYSTEMD" -eq 1 ]]; then
 
   $SUDO systemctl daemon-reload
   $SUDO systemctl enable --now bnk-agentd.service
-  echo "  [ok] systemd service bnk-agentd.service enabled & started"
+  echo "  [ok] systemd service bnk-agentd.service enabled & started (running on Bun)"
   echo "  [ok] Installed 'bnkbot-update' CLI at /usr/local/bin/bnkbot-update"
 else
   ENV_DIR="${HOME}/.config/bnk-agentd"
@@ -255,10 +236,11 @@ else
     [[ -n "$INF_URL" ]] && echo "BNK_INFERENCE_BASE_URL=${INF_URL}"
     [[ -n "$INF_KEY" ]] && echo "BNK_INFERENCE_API_KEY=${INF_KEY}"
     [[ -n "$INF_MODEL" ]] && echo "BNK_DEFAULT_MODEL=${INF_MODEL}"
+    [[ -n "$INF_CTX" ]] && echo "BNK_CONTEXT_WINDOW=${INF_CTX}"
   } > "$ENV_FILE"
   chmod 600 "$ENV_FILE"
   echo "  [ok] Wrote ${ENV_FILE}"
-  echo "  Start manually with: set -a && source ${ENV_FILE} && set +a && cd ${SCRIPT_DIR} && node src/index.ts"
+  echo "  Start manually with: set -a && source ${ENV_FILE} && set +a && cd ${SCRIPT_DIR} && ${RUNTIME_BIN} src/index.ts"
 fi
 
 # 7. Detect LAN + Tailscale addresses and output pairing link
@@ -267,7 +249,7 @@ TS_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
 LAN_URL="${LAN_IP:+http://${LAN_IP}:${PORT}}"
 TS_URL="${TS_IP:+http://${TS_IP}:${PORT}}"
 
-PAIR_URL="$("$NODE_BIN" -e '
+PAIR_URL="$("$RUNTIME_BIN" -e '
   const u = new URL("bnkbot://pair");
   if (process.argv[1]) u.searchParams.set("lan", process.argv[1]);
   if (process.argv[2]) u.searchParams.set("ts", process.argv[2]);

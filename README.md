@@ -1,6 +1,6 @@
 # BNKBot Server (`bnk-agentd`)
 
-Self-hosted autonomous agent daemon for Linux / Proxmox VMs, built on Node 24, Docker, and the [Pi Coding Agent](https://github.com/earendil-works/pi-coding-agent). Designed to pair with the **BNKBot** native iOS app over Home LAN or Tailscale.
+Self-hosted autonomous agent daemon for Linux / Proxmox VMs, built on **Bun** (also Node 24 compatible), Docker, and the [Pi Coding Agent](https://github.com/earendil-works/pi-coding-agent). Designed to pair with the **BNKBot** native iOS app over Home LAN or Tailscale.
 
 ## Features
 - **Docker-per-agent isolation:** Every agent runs in its own container (`bnk-pi-agent:latest`) with persistent `/workspace`, `/pi-agent`, and `/pi-sessions` volumes and CPU/RAM/PID limits.
@@ -14,7 +14,7 @@ Self-hosted autonomous agent daemon for Linux / Proxmox VMs, built on Node 24, D
 
 ## One-Line Production Install (Bare Debian / Ubuntu / Proxmox VM)
 
-Zero prerequisites required — automatically installs `curl`, `git`, **Node.js LTS (via `nvm`)**, **Docker Engine**, `qrencode`, systemd service, UFW rules, and `bnkbot-update`:
+Zero prerequisites required — automatically installs `curl`, `git`, `unzip`, **Bun**, **Docker Engine**, `qrencode`, systemd service, UFW rules, and `bnkbot-update`:
 
 ```bash
 # Works even on a completely fresh VM without curl:

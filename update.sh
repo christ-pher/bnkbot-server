@@ -37,9 +37,17 @@ done
 echo "==> Updating BNKBot Server in ${SERVER_DIR}"
 cd "${SERVER_DIR}"
 
+export BUN_INSTALL="${BUN_INSTALL:-${HOME}/.bun}"
+export PATH="${BUN_INSTALL}/bin:${PATH}"
 export NVM_DIR="${NVM_DIR:-${HOME}/.nvm}"
 # shellcheck disable=SC1091
 [[ -s "${NVM_DIR}/nvm.sh" ]] && source "${NVM_DIR}/nvm.sh"
+
+JS_BIN="$(command -v bun || command -v node || true)"
+if [[ -z "$JS_BIN" ]]; then
+  echo "ERROR: Neither bun nor node found in PATH."
+  exit 1
+fi
 
 if [[ ! -d .git ]]; then
   echo "ERROR: ${SERVER_DIR} is not a git repository."
@@ -64,10 +72,12 @@ else
   echo "  [ok] Already on latest commit (${NEW_HEAD:0:7})"
 fi
 
-# 1. Reinstall npm deps if package.json / lockfile changed
-if echo "$CHANGED_FILES" | grep -qE '^package(-lock)?\.json$'; then
-  echo "==> Dependencies changed — running npm install..."
-  if [[ -f package-lock.json ]]; then
+# 1. Reinstall dependencies if package.json / lockfile changed
+if echo "$CHANGED_FILES" | grep -qE '^(package(-lock)?\.json|bun\.lockb?)$'; then
+  echo "==> Dependencies changed — installing..."
+  if command -v bun >/dev/null 2>&1; then
+    bun install
+  elif [[ -f package-lock.json ]]; then
     npm ci --no-audit --no-fund
   else
     npm install --no-audit --no-fund
@@ -92,7 +102,7 @@ if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files bnk-agentd.
   sleep 1
   $SUDO systemctl --no-pager --lines=5 status bnk-agentd.service || true
 else
-  echo "  [info] bnk-agentd.service not installed via systemd — restart your node process manually."
+  echo "  [info] bnk-agentd.service not installed via systemd — restart your server process manually."
 fi
 
 # 4. Read port & optional token for health check + optional container rebuilds
@@ -114,7 +124,7 @@ AUTH_HEADER=()
 # 5. Optionally recreate running agent containers on the refreshed image (data preserved!)
 if [[ "$REBUILD_CONTAINERS" -eq 1 ]]; then
   echo "==> Recreating agent containers on bnk-pi-agent:latest (workspaces, brain.db, crontabs, and vault preserved)..."
-  AGENT_IDS="$(curl -sf "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/agents" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); for (const a of d.agents || []) if (a.runtime === "docker") console.log(a.id);')"
+  AGENT_IDS="$(curl -sf "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/agents" | "$JS_BIN" -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); for (const a of d.agents || []) if (a.runtime === "docker") console.log(a.id);')"
   for aid in $AGENT_IDS; do
     echo "  -> Rebuilding container for ${aid}..."
     curl -sf -X POST "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/agents/${aid}/rebuild" >/dev/null
@@ -124,4 +134,4 @@ elif [[ "$IMAGE_REBUILT" -eq 1 ]]; then
 fi
 
 echo "==> Health check:"
-curl -sf "http://127.0.0.1:${PORT}/api/health" | node -e 'const h = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(`  [ok] ${h.service} on ${h.hostname} · Pi ${h.piVersion} · Docker ${h.docker?.imageReady ? "Ready" : "Off"} · Agents: ${h.counts?.agents ?? 0}`);' || echo "  [warn] Health check did not respond yet on port ${PORT}"
+curl -sf "http://127.0.0.1:${PORT}/api/health" | "$JS_BIN" -e 'const h = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(`  [ok] ${h.service} on ${h.hostname} · Pi ${h.piVersion} · Docker ${h.docker?.imageReady ? "Ready" : "Off"} · Agents: ${h.counts?.agents ?? 0}`);' || echo "  [warn] Health check did not respond yet on port ${PORT}"
