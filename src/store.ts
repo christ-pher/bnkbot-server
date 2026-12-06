@@ -778,6 +778,52 @@ export class Store {
     return this.getInferenceConfig();
   }
 
+  removeConfiguredModel(modelId: string): InferenceConfig {
+    const target = modelId.trim();
+    const remaining = this.inference.models.filter((m) => m.id !== target);
+    if (remaining.length === this.inference.models.length) {
+      return this.getInferenceConfig();
+    }
+    if (remaining.length === 0) {
+      throw new Error("Cannot remove the last configured model.");
+    }
+    const nextDefault =
+      this.inference.defaultModel === target ? remaining[0].id : this.inference.defaultModel;
+    return this.updateInferenceConfig({
+      defaultModel: nextDefault,
+      models: remaining,
+    });
+  }
+
+  syncDiscoveredModels(
+    liveModels: Array<{ id: string; contextWindow?: number; maxTokens?: number }>
+  ): InferenceConfig {
+    if (liveModels.length === 0) return this.getInferenceConfig();
+    const prevById = new Map(this.inference.models.map((m) => [m.id, m]));
+    const fallbackCtx = this.inference.models[0]?.contextWindow || 131072;
+    const fallbackMax = this.inference.models[0]?.maxTokens || 32768;
+
+    const nextModels: ModelConfig[] = liveModels.map((lm) => {
+      const existing = prevById.get(lm.id);
+      return {
+        id: lm.id,
+        contextWindow: lm.contextWindow || existing?.contextWindow || fallbackCtx,
+        maxTokens: lm.maxTokens || existing?.maxTokens || fallbackMax,
+        input: existing?.input || ["text", "image"],
+      };
+    });
+
+    const liveIds = new Set(nextModels.map((m) => m.id));
+    const nextDefault = liveIds.has(this.inference.defaultModel)
+      ? this.inference.defaultModel
+      : nextModels[0].id;
+
+    return this.updateInferenceConfig({
+      defaultModel: nextDefault,
+      models: nextModels,
+    });
+  }
+
   getAgentPaths(agentId: string): AgentPaths {
     const root = path.join(this.dataDir, "agents", agentId);
     const workspace = path.join(root, "workspace");

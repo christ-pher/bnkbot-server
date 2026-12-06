@@ -226,30 +226,66 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     return false;
   }
 
-  async function discoverRemoteModels(): Promise<{
+  async function discoverRemoteModels(includeProps = false): Promise<{
     reachable: boolean;
     liveModels: string[];
+    liveModelDetails: Array<{ id: string; contextWindow?: number; maxTokens?: number }>;
     error?: string;
   }> {
     const cfg = store.getInferenceConfig();
     const base = cfg.baseUrl.replace(/\/+$/, "");
+    const headers: Record<string, string> = cfg.apiKey ? { authorization: `Bearer ${cfg.apiKey}` } : {};
     try {
       const res = await fetch(`${base}/models`, {
-        headers: cfg.apiKey ? { authorization: `Bearer ${cfg.apiKey}` } : {},
+        headers,
         signal: AbortSignal.timeout(4000),
       });
       if (!res.ok) {
-        return { reachable: false, liveModels: [], error: `HTTP ${res.status}` };
+        return { reachable: false, liveModels: [], liveModelDetails: [], error: `HTTP ${res.status}` };
       }
-      const json = (await res.json()) as { data?: Array<{ id?: string }> };
-      const liveModels = (json.data || [])
-        .map((m) => m.id)
-        .filter((id): id is string => Boolean(id));
-      return { reachable: true, liveModels };
+      const json = (await res.json()) as {
+        data?: Array<{
+          id?: string;
+          context_length?: number;
+          max_model_len?: number;
+          n_ctx?: number;
+          meta?: { n_ctx_train?: number };
+        }>;
+      };
+
+      // Optional: probe llama.cpp JSON /props for active n_ctx during explicit sync
+      let propsCtx: number | undefined;
+      if (includeProps) {
+        try {
+          const root = base.replace(/\/v1\/?$/, "");
+          const pr = await fetch(`${root}/props`, { headers, signal: AbortSignal.timeout(1500) });
+          const ct = pr.headers.get("content-type") || "";
+          if (pr.ok && ct.includes("application/json")) {
+            const pj = (await pr.json()) as { default_generation_settings?: { n_ctx?: number } };
+            const nCtx = pj?.default_generation_settings?.n_ctx;
+            if (typeof nCtx === "number" && nCtx >= 4096) propsCtx = nCtx;
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
+      const liveModelDetails = (json.data || [])
+        .filter((m): m is NonNullable<typeof m> & { id: string } => Boolean(m?.id))
+        .map((m) => {
+          const rawCtx = m.context_length ?? m.max_model_len ?? m.n_ctx ?? m.meta?.n_ctx_train ?? propsCtx;
+          return {
+            id: m.id,
+            ...(typeof rawCtx === "number" && rawCtx >= 4096 ? { contextWindow: Math.round(rawCtx) } : {}),
+          };
+        });
+      const liveModels = liveModelDetails.map((m) => m.id);
+      return { reachable: true, liveModels, liveModelDetails };
     } catch (err) {
       return {
         reachable: false,
         liveModels: [],
+        liveModelDetails: [],
         error: err instanceof Error ? err.message : String(err),
       };
     }
@@ -520,6 +556,43 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         store.updateInferenceConfig(patch);
         await runtime.stopAll();
         sendJson(res, 200, { inference: store.getPublicInferenceConfig() });
+        return;
+      }
+
+      if (pathname === "/api/models/sync" && method === "POST") {
+        const discovery = await discoverRemoteModels(true);
+        if (!discovery.reachable) {
+          sendJson(res, 502, { error: discovery.error || "Inference endpoint unreachable" });
+          return;
+        }
+        if (discovery.liveModelDetails.length === 0) {
+          sendJson(res, 400, { error: "No live models returned by /v1/models" });
+          return;
+        }
+        store.syncDiscoveredModels(discovery.liveModelDetails);
+        await runtime.stopAll();
+        const cfg = store.getInferenceConfig();
+        sendJson(res, 200, {
+          synced: true,
+          inference: store.getPublicInferenceConfig(),
+          models: cfg.models.map((m) => ({
+            id: m.id,
+            qualified: `${cfg.provider}/${m.id}`,
+            live: discovery.liveModels.includes(m.id),
+          })),
+        });
+        return;
+      }
+
+      const modelDelMatch = pathname.match(/^\/api\/models\/(.+)$/);
+      if (modelDelMatch && method === "DELETE") {
+        const modelId = decodeURIComponent(modelDelMatch[1]);
+        store.removeConfiguredModel(modelId);
+        await runtime.stopAll();
+        sendJson(res, 200, {
+          deleted: true,
+          inference: store.getPublicInferenceConfig(),
+        });
         return;
       }
 
