@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# BNKBot Server 1-command updater (installed globally as `bnkbot-update`).
+# Preserves all agent workspaces, brain.db, encrypted vault, crontabs, and chat history.
+#
+# Usage:
+#   bnkbot-update                       # pull code, install deps if changed, rebuild image if Dockerfile changed, restart daemon
+#   bnkbot-update --rebuild-image       # force rebuild of bnk-pi-agent:latest Docker image
+#   bnkbot-update --rebuild-containers  # also recreate running agent containers on the new image
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+SERVER_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+FORCE_IMAGE=0
+REBUILD_CONTAINERS=0
+BRANCH=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --rebuild-image) FORCE_IMAGE=1 ;;
+    --rebuild-containers) REBUILD_CONTAINERS=1 ;;
+    --branch) BRANCH="$2"; shift ;;
+    -h|--help)
+      echo "Usage: bnkbot-update [--rebuild-image] [--rebuild-containers] [--branch <name>]"
+      exit 0
+      ;;
+  esac
+  shift
+done
+
+echo "==> Updating BNKBot Server in ${SERVER_DIR}"
+cd "${SERVER_DIR}"
+
+if [[ ! -d .git ]]; then
+  echo "ERROR: ${SERVER_DIR} is not a git repository."
+  exit 1
+fi
+
+OLD_HEAD="$(git rev-parse HEAD)"
+if [[ -n "$BRANCH" ]]; then
+  git fetch origin "$BRANCH"
+  git checkout "$BRANCH"
+  git pull --ff-only origin "$BRANCH"
+else
+  git pull --ff-only
+fi
+NEW_HEAD="$(git rev-parse HEAD)"
+
+CHANGED_FILES=""
+if [[ "$OLD_HEAD" != "$NEW_HEAD" ]]; then
+  CHANGED_FILES="$(git diff --name-only "$OLD_HEAD" "$NEW_HEAD")"
+  echo "==> Updated ${OLD_HEAD:0:7} -> ${NEW_HEAD:0:7}"
+else
+  echo "  [ok] Already on latest commit (${NEW_HEAD:0:7})"
+fi
+
+# 1. Reinstall npm deps if package.json / lockfile changed
+if echo "$CHANGED_FILES" | grep -qE '^package(-lock)?\.json$'; then
+  echo "==> Dependencies changed — running npm install..."
+  if [[ -f package-lock.json ]]; then
+    npm ci --no-audit --no-fund
+  else
+    npm install --no-audit --no-fund
+  fi
+fi
+
+# 2. Rebuild Docker image automatically if Dockerfile.pi or docker/ changed (or --rebuild-image)
+IMAGE_REBUILT=0
+if [[ "$FORCE_IMAGE" -eq 1 ]] || echo "$CHANGED_FILES" | grep -qE '^(Dockerfile\.pi|docker/)'; then
+  echo "==> Rebuilding Docker image bnk-pi-agent:latest..."
+  docker build -t bnk-pi-agent:latest -f Dockerfile.pi .
+  IMAGE_REBUILT=1
+fi
+
+# 3. Restart systemd daemon if installed
+if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files bnk-agentd.service 2>/dev/null | grep -q bnk-agentd.service; then
+  echo "==> Restarting bnk-agentd.service..."
+  sudo systemctl restart bnk-agentd.service
+  sleep 1
+  sudo systemctl --no-pager --lines=5 status bnk-agentd.service || true
+else
+  echo "  [info] bnk-agentd.service not installed via systemd — restart your node process manually."
+fi
+
+# 4. Read port & optional token for health check + optional container rebuilds
+PORT="8787"
+TOKEN=""
+for envf in /etc/bnk-agentd/env "${HOME}/.config/bnk-agentd/env"; do
+  if [[ -r "$envf" ]]; then
+    # shellcheck disable=SC1090
+    source "$envf" || true
+    PORT="${BNK_PORT:-$PORT}"
+    TOKEN="${BNK_SERVER_TOKEN:-$TOKEN}"
+    break
+  fi
+done
+
+AUTH_HEADER=()
+[[ -n "$TOKEN" ]] && AUTH_HEADER=(-H "Authorization: Bearer ${TOKEN}")
+
+# 5. Optionally recreate running agent containers on the refreshed image (data preserved!)
+if [[ "$REBUILD_CONTAINERS" -eq 1 ]]; then
+  echo "==> Recreating agent containers on bnk-pi-agent:latest (workspaces, brain.db, crontabs, and vault preserved)..."
+  AGENT_IDS="$(curl -sf "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/agents" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); for (const a of d.agents || []) if (a.runtime === "docker") console.log(a.id);')"
+  for aid in $AGENT_IDS; do
+    echo "  -> Rebuilding container for ${aid}..."
+    curl -sf -X POST "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/agents/${aid}/rebuild" >/dev/null
+  done
+elif [[ "$IMAGE_REBUILT" -eq 1 ]]; then
+  echo "  [tip] Docker image updated. Run 'bnkbot-update --rebuild-containers' (or tap 'Rebuild Docker Container' in the app) to upgrade existing containers."
+fi
+
+echo "==> Health check:"
+curl -sf "http://127.0.0.1:${PORT}/api/health" | node -e 'const h = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(`  [ok] ${h.service} on ${h.hostname} · Pi ${h.piVersion} · Docker ${h.docker?.imageReady ? "Ready" : "Off"} · Agents: ${h.counts?.agents ?? 0}`);' || echo "  [warn] Health check did not respond yet on port ${PORT}"

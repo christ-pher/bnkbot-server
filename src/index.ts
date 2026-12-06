@@ -1,0 +1,1523 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { Readable } from "node:stream";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer, type WebSocket } from "ws";
+import {
+  BRAIN_SCHEMA_SUMMARY,
+  deleteBrainRow,
+  getBrainStats,
+  recordEpisode,
+  recordLesson,
+  runReadOnlyBrainSql,
+  searchBrainFts,
+  upsertEntity,
+  upsertMemory,
+} from "./brain.ts";
+import { matchesCron } from "./cron.ts";
+import { getContainerState, getDockerStatus } from "./docker.ts";
+import { PiRuntimeManager, resolvePiBinary } from "./pi-runtime.ts";
+import { Store } from "./store.ts";
+import type {
+  AgentRuntimeMode,
+  CredentialFieldSpec,
+  FileAttachment,
+  ImageAttachment,
+  InferenceConfig,
+  PendingCredentialRequest,
+  ServerEvent,
+  ThinkingLevel,
+} from "./types.ts";
+import { CredentialVault, redactSecrets, type CredentialMeta } from "./vault.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MB for base64 image attachments
+
+export interface BnkServerOptions {
+  port?: number;
+  host?: string;
+  dataDir?: string;
+  authToken?: string;
+  enableCronLoop?: boolean;
+  defaultRuntime?: AgentRuntimeMode;
+}
+
+function getNetworkAddresses(): { lan: string[]; tailscale: string[] } {
+  const lan: string[] = [];
+  const tailscale: string[] = [];
+  const ifaces = os.networkInterfaces();
+  for (const [name, list] of Object.entries(ifaces)) {
+    for (const addr of list || []) {
+      if (addr.family !== "IPv4" || addr.internal) continue;
+      if (name.startsWith("tailscale") || addr.address.startsWith("100.")) {
+        tailscale.push(addr.address);
+      } else if (!name.startsWith("docker") && !name.startsWith("br-")) {
+        lan.push(addr.address);
+      }
+    }
+  }
+  return { lan, tailscale };
+}
+
+function getPiVersion(): string {
+  try {
+    return execFileSync(resolvePiBinary(), ["--version"], { encoding: "utf8", timeout: 4000 }).trim();
+  } catch {
+    return "unavailable";
+  }
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        reject(new Error("Request body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (chunks.length === 0) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      } catch {
+        reject(new Error("Invalid JSON body"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "access-control-allow-origin": "*",
+    "access-control-allow-headers": "content-type, authorization",
+    "access-control-allow-methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
+  });
+  res.end(JSON.stringify(payload));
+}
+
+async function sendExpoPush(tokens: string[], title: string, body: string, data: Record<string, unknown>) {
+  const valid = tokens.filter((t) => t.startsWith("ExponentPushToken[") || t.startsWith("ExpoPushToken["));
+  if (valid.length === 0) return;
+  try {
+    await fetch("https://exp.host/--/api/v2/push/send", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(
+        valid.map((to) => ({
+          to,
+          sound: "default",
+          title,
+          body: body.slice(0, 180),
+          data,
+        }))
+      ),
+    });
+  } catch {
+    // Non-fatal: push notifications are best-effort on LAN/Tailscale.
+  }
+}
+
+export function createBnkServer(opts: BnkServerOptions = {}) {
+  const host = opts.host ?? process.env.BNK_HOST ?? "0.0.0.0";
+  const port = opts.port ?? Number.parseInt(process.env.BNK_PORT || "8787", 10);
+  const dataDir = opts.dataDir ?? process.env.BNK_DATA_DIR ?? path.resolve(__dirname, "../data");
+  const authToken = (opts.authToken ?? process.env.BNK_SERVER_TOKEN ?? "").trim();
+  const proxySecret = (process.env.BNK_PROXY_SECRET || crypto.randomBytes(24).toString("hex")).trim();
+
+  let actualPort = port;
+  const dockerInfo = getDockerStatus();
+  const defaultRuntime: AgentRuntimeMode =
+    opts.defaultRuntime ?? (dockerInfo.available && dockerInfo.imageReady ? "docker" : "host");
+
+  const store = new Store(dataDir, {
+    defaultRuntime,
+    getDockerInferenceProxy: () => ({
+      baseUrl: `http://host.docker.internal:${actualPort}/internal/v1`,
+      apiKey: proxySecret,
+    }),
+  });
+  const vault = new CredentialVault(dataDir);
+  const clients = new Set<WebSocket>();
+  const runningCrons = new Set<string>();
+  const runningTasks = new Set<string>();
+  const pendingCredRequests = new Map<
+    string,
+    {
+      request: PendingCredentialRequest;
+      resolve: (res: { cancelled: boolean; credential?: CredentialMeta }) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
+
+  const broadcast = (event: ServerEvent) => {
+    const serialized = JSON.stringify(event);
+    let openClients = 0;
+    for (const ws of clients) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(serialized);
+        openClients++;
+      }
+    }
+    // If no mobile client is actively open over WS, push completed chat replies to APNs/Expo Push.
+    if (
+      openClients === 0 &&
+      event.type === "message_final" &&
+      event.message.role === "assistant" &&
+      event.message.source === "chat" &&
+      event.message.text.trim()
+    ) {
+      const agent = store.getAgent(event.agentId);
+      void sendExpoPush(
+        store.getPushTokens(),
+        agent?.name || "BNKBot",
+        event.message.text.trim(),
+        { agentId: event.agentId, type: "chat_reply" }
+      );
+    }
+  };
+
+  const runtime = new PiRuntimeManager({
+    store,
+    emit: broadcast,
+    hasConnectedClients: () => clients.size > 0,
+    getInternalUrl: (forDocker) =>
+      forDocker
+        ? `http://host.docker.internal:${actualPort}`
+        : `http://127.0.0.1:${actualPort}`,
+    authToken,
+  });
+
+  function isAuthorized(req: IncomingMessage, url: URL): boolean {
+    if (!authToken) return true;
+    const header = req.headers.authorization || "";
+    if (header === `Bearer ${authToken}`) return true;
+    if (url.searchParams.get("token") === authToken) return true;
+    return false;
+  }
+
+  async function discoverRemoteModels(): Promise<{
+    reachable: boolean;
+    liveModels: string[];
+    error?: string;
+  }> {
+    const cfg = store.getInferenceConfig();
+    const base = cfg.baseUrl.replace(/\/+$/, "");
+    try {
+      const res = await fetch(`${base}/models`, {
+        headers: cfg.apiKey ? { authorization: `Bearer ${cfg.apiKey}` } : {},
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) {
+        return { reachable: false, liveModels: [], error: `HTTP ${res.status}` };
+      }
+      const json = (await res.json()) as { data?: Array<{ id?: string }> };
+      const liveModels = (json.data || [])
+        .map((m) => m.id)
+        .filter((id): id is string => Boolean(id));
+      return { reachable: true, liveModels };
+    } catch (err) {
+      return {
+        reachable: false,
+        liveModels: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async function executeCronJob(cronId: string): Promise<void> {
+    const cron = store.getCron(cronId);
+    if (!cron || runningCrons.has(cronId)) return;
+    const agent = store.getAgent(cron.agentId);
+    if (!agent) return;
+
+    runningCrons.add(cronId);
+    const startedAt = new Date().toISOString();
+    try {
+      const output = await runtime.promptAndWait(cron.agentId, {
+        message: `[Scheduled Cron: ${cron.name}]\n${cron.prompt}`,
+        source: "cron",
+      });
+      const updated = store.recordCronRun(cronId, {
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        status: "ok",
+        output,
+      });
+      if (updated) {
+        broadcast({ type: "cron_updated", cron: updated });
+        void sendExpoPush(store.getPushTokens(), `${agent.name} · ${cron.name}`, output, {
+          agentId: agent.id,
+          cronId: cron.id,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const updated = store.recordCronRun(cronId, {
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        status: "error",
+        output: msg,
+      });
+      if (updated) {
+        broadcast({ type: "cron_updated", cron: updated });
+      }
+    } finally {
+      runningCrons.delete(cronId);
+    }
+  }
+
+  async function executeTask(taskId: string): Promise<void> {
+    const task = store.getTask(taskId);
+    if (!task || runningTasks.has(taskId)) return;
+    const agent = store.getAgent(task.agentId);
+    if (!agent) return;
+
+    runningTasks.add(taskId);
+    const started = store.updateTask(taskId, { status: "running" });
+    if (started) broadcast({ type: "task_updated", task: started });
+
+    try {
+      const output = await runtime.promptAndWait(task.agentId, {
+        message: `[Task: ${task.title}]\n${task.prompt}`,
+        source: "task",
+      });
+      const done = store.updateTask(taskId, {
+        status: "done",
+        result: output.slice(0, 4000),
+      });
+      if (done) {
+        broadcast({ type: "task_updated", task: done });
+        void sendExpoPush(store.getPushTokens(), `${agent.name} finished "${task.title}"`, output, {
+          agentId: agent.id,
+          taskId: task.id,
+        });
+      }
+    } catch (err) {
+      const failed = store.updateTask(taskId, {
+        status: "failed",
+        result: err instanceof Error ? err.message : String(err),
+      });
+      if (failed) broadcast({ type: "task_updated", task: failed });
+    } finally {
+      runningTasks.delete(taskId);
+    }
+  }
+
+  const piVersion = getPiVersion();
+
+  const server = http.createServer(async (req, res) => {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "access-control-allow-origin": "*",
+        "access-control-allow-headers": "content-type, authorization",
+        "access-control-allow-methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
+      });
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    const pathname = url.pathname;
+    const method = req.method || "GET";
+
+    // Host-side inference proxy for Docker containers so real upstream API keys never enter containers.
+    if (pathname.startsWith("/internal/v1/")) {
+      if (req.headers.authorization !== `Bearer ${proxySecret}`) {
+        sendJson(res, 401, { error: "Invalid proxy credentials" });
+        return;
+      }
+      const cfg = store.getInferenceConfig();
+      const targetUrl = `${cfg.baseUrl.replace(/\/+$/, "")}${pathname.slice("/internal/v1".length)}${url.search}`;
+      try {
+        const bodyChunks: Buffer[] = [];
+        if (method !== "GET" && method !== "HEAD") {
+          for await (const chunk of req) {
+            bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+        }
+        let outboundBody = bodyChunks.length > 0 ? Buffer.concat(bodyChunks) : undefined;
+        // Pi emits mid-session added extension tools (e.g. bnk_manage_cron or newly created
+        // self-extensions on a resumed session) as Kimi-style `{ role: "system", tools: [...] }`
+        // messages. OpenAI-compatible / llama.cpp servers ignore message-level `tools`, so hoist
+        // them into the top-level `tools` array.
+        if (method === "POST" && pathname === "/internal/v1/chat/completions" && outboundBody) {
+          try {
+            const parsed = JSON.parse(outboundBody.toString("utf8")) as {
+              messages?: Array<Record<string, unknown>>;
+              tools?: Array<Record<string, unknown>>;
+            };
+            if (Array.isArray(parsed.messages)) {
+              let hoisted = false;
+              const topTools: Array<Record<string, unknown>> = Array.isArray(parsed.tools)
+                ? [...parsed.tools]
+                : [];
+              const seen = new Set<string>(
+                topTools
+                  .map((t) =>
+                    String((t.function as { name?: string } | undefined)?.name ?? t.name ?? "")
+                  )
+                  .filter(Boolean)
+              );
+              const nextMessages: Array<Record<string, unknown>> = [];
+              for (const m of parsed.messages) {
+                if (m && m.role === "system" && Array.isArray(m.tools)) {
+                  hoisted = true;
+                  for (const t of m.tools as Array<Record<string, unknown>>) {
+                    const name = String(
+                      (t?.function as { name?: string } | undefined)?.name ?? t?.name ?? ""
+                    );
+                    if (name && !seen.has(name)) {
+                      seen.add(name);
+                      topTools.push(t);
+                    }
+                  }
+                  const hasContent =
+                    (typeof m.content === "string" && m.content.length > 0) ||
+                    (Array.isArray(m.content) && m.content.length > 0);
+                  if (hasContent) {
+                    const { tools: _dropped, ...rest } = m;
+                    nextMessages.push(rest);
+                  }
+                } else {
+                  nextMessages.push(m);
+                }
+              }
+              if (hoisted) {
+                parsed.messages = nextMessages;
+                parsed.tools = topTools;
+                outboundBody = Buffer.from(JSON.stringify(parsed), "utf8");
+              }
+            }
+          } catch {
+            // pass through non-JSON bodies unchanged
+          }
+        }
+        const upstream = await fetch(targetUrl, {
+          method,
+          headers: {
+            ...(req.headers["content-type"]
+              ? { "content-type": String(req.headers["content-type"]) }
+              : {}),
+            ...(req.headers.accept ? { accept: String(req.headers.accept) } : {}),
+            ...(cfg.apiKey ? { authorization: `Bearer ${cfg.apiKey}` } : {}),
+          },
+          body: outboundBody,
+        });
+        const respHeaders: Record<string, string> = {};
+        const ct = upstream.headers.get("content-type");
+        if (ct) respHeaders["content-type"] = ct;
+        const cc = upstream.headers.get("cache-control");
+        if (cc) respHeaders["cache-control"] = cc;
+        res.writeHead(upstream.status, respHeaders);
+        if (upstream.body) {
+          Readable.fromWeb(upstream.body as unknown as WebReadableStream).pipe(res);
+        } else {
+          res.end();
+        }
+      } catch (err) {
+        sendJson(res, 502, {
+          error: `Inference proxy error: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      return;
+    }
+
+    if (pathname === "/api/health" && method === "GET") {
+      const discovery = await discoverRemoteModels();
+      sendJson(res, 200, {
+        ok: true,
+        service: "bnk-agentd",
+        hostname: os.hostname(),
+        piVersion,
+        docker: getDockerStatus(),
+        defaultRuntime,
+        authRequired: Boolean(authToken),
+        addresses: getNetworkAddresses(),
+        port: actualPort,
+        inference: {
+          ...store.getPublicInferenceConfig(),
+          reachable: discovery.reachable,
+          liveModels: discovery.liveModels,
+          error: discovery.error,
+        },
+        counts: {
+          agents: store.listAgents().length,
+          crons: store.listCrons().length,
+          tasks: store.listTasks().length,
+        },
+      });
+      return;
+    }
+
+    if (!isAuthorized(req, url)) {
+      sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+
+    try {
+      // --- Inference Config & Models ---
+      if (pathname === "/api/config/inference" && method === "GET") {
+        sendJson(res, 200, { inference: store.getPublicInferenceConfig() });
+        return;
+      }
+
+      if (pathname === "/api/config/inference" && (method === "PUT" || method === "PATCH")) {
+        const body = await readJsonBody(req);
+        const patch: Partial<InferenceConfig> = {};
+        if (typeof body.provider === "string" && body.provider.trim()) patch.provider = body.provider.trim();
+        if (typeof body.baseUrl === "string" && body.baseUrl.trim()) patch.baseUrl = body.baseUrl.trim();
+        if (
+          body.api === "openai-completions" ||
+          body.api === "openai-responses" ||
+          body.api === "anthropic-messages"
+        ) {
+          patch.api = body.api;
+        }
+        if (typeof body.apiKey === "string") patch.apiKey = body.apiKey.trim();
+        if (typeof body.defaultModel === "string" && body.defaultModel.trim()) {
+          patch.defaultModel = body.defaultModel.trim();
+        }
+        if (Array.isArray(body.models)) {
+          patch.models = body.models as InferenceConfig["models"];
+        }
+        store.updateInferenceConfig(patch);
+        await runtime.stopAll();
+        sendJson(res, 200, { inference: store.getPublicInferenceConfig() });
+        return;
+      }
+
+      if (pathname === "/api/models" && method === "GET") {
+        const cfg = store.getInferenceConfig();
+        const discovery = await discoverRemoteModels();
+        const configuredIds = cfg.models.map((m) => m.id);
+        const merged = Array.from(new Set([...discovery.liveModels, ...configuredIds]));
+        sendJson(res, 200, {
+          provider: cfg.provider,
+          baseUrl: cfg.baseUrl,
+          reachable: discovery.reachable,
+          error: discovery.error,
+          models: merged.map((id) => ({
+            id,
+            qualified: `${cfg.provider}/${id}`,
+            live: discovery.liveModels.includes(id),
+          })),
+        });
+        return;
+      }
+
+      // --- Agents ---
+      if (pathname === "/api/agents" && method === "GET") {
+        const agents = store.listAgents().map((a) => ({
+          ...a,
+          isStreaming: runtime.isStreaming(a.id),
+          statusText: runtime.getStatusText(a.id),
+          context: runtime.getContextStats(a.id),
+          containerState: a.runtime === "docker" ? getContainerState(a.id) : undefined,
+        }));
+        sendJson(res, 200, { agents });
+        return;
+      }
+
+      if (pathname === "/api/agents" && method === "POST") {
+        const body = await readJsonBody(req);
+        const name = typeof body.name === "string" ? body.name.trim() : "";
+        if (!name) {
+          sendJson(res, 400, { error: "Agent name is required" });
+          return;
+        }
+        const requestedRuntime: AgentRuntimeMode | undefined =
+          body.runtime === "docker" || body.runtime === "host" ? body.runtime : undefined;
+        const agent = store.createAgent({
+          name,
+          description: typeof body.description === "string" ? body.description : undefined,
+          symbol: typeof body.symbol === "string" ? body.symbol : undefined,
+          color: typeof body.color === "string" ? body.color : undefined,
+          systemPrompt: typeof body.systemPrompt === "string" ? body.systemPrompt : undefined,
+          model: typeof body.model === "string" ? body.model : undefined,
+          thinkingLevel:
+            typeof body.thinkingLevel === "string" ? (body.thinkingLevel as ThinkingLevel) : undefined,
+          tools: typeof body.tools === "string" ? body.tools : undefined,
+          runtime: requestedRuntime,
+        });
+        broadcast({ type: "agent_updated", agent });
+        sendJson(res, 201, { agent });
+        return;
+      }
+
+      const uploadMatch = pathname.match(/^\/api\/agents\/([^/]+)\/uploads\/([^/]+)$/);
+      if (uploadMatch && method === "GET") {
+        const agentId = decodeURIComponent(uploadMatch[1]);
+        const fileName = decodeURIComponent(uploadMatch[2]);
+        const filePath = store.getUploadPath(agentId, fileName);
+        if (!filePath) {
+          sendJson(res, 404, { error: "Upload not found" });
+          return;
+        }
+        const ext = path.extname(fileName).toLowerCase();
+        const mime =
+          ext === ".png"
+            ? "image/png"
+            : ext === ".webp"
+            ? "image/webp"
+            : ext === ".gif"
+            ? "image/gif"
+            : "image/jpeg";
+        const buf = fs.readFileSync(filePath);
+        res.writeHead(200, {
+          "content-type": mime,
+          "content-length": String(buf.length),
+          "cache-control": "public, max-age=31536000, immutable",
+          "access-control-allow-origin": "*",
+        });
+        res.end(buf);
+        return;
+      }
+
+      // --- Agent SQLite Brain endpoints ---
+      const brainMatch = pathname.match(/^\/api\/agents\/([^/]+)\/brain\/(stats|query|write)$/);
+      if (brainMatch) {
+        const agentId = decodeURIComponent(brainMatch[1]);
+        const op = brainMatch[2];
+        if (!store.getAgent(agentId)) {
+          sendJson(res, 404, { error: "Agent not found" });
+          return;
+        }
+        const brainDb = store.getAgentPaths(agentId).brainDb;
+
+        if (op === "stats" && method === "GET") {
+          sendJson(res, 200, { stats: getBrainStats(brainDb), schema: BRAIN_SCHEMA_SUMMARY });
+          return;
+        }
+        if (op === "query" && method === "POST") {
+          const body = await readJsonBody(req);
+          const mode = typeof body.mode === "string" ? body.mode : "fts";
+          if (mode === "schema") {
+            sendJson(res, 200, { schema: BRAIN_SCHEMA_SUMMARY });
+            return;
+          }
+          if (mode === "stats") {
+            sendJson(res, 200, { stats: getBrainStats(brainDb) });
+            return;
+          }
+          if (mode === "sql") {
+            const sql = typeof body.query === "string" ? body.query : "";
+            const limit = typeof body.limit === "number" ? body.limit : 50;
+            const rows = runReadOnlyBrainSql(brainDb, sql, limit);
+            sendJson(res, 200, { rows, count: rows.length });
+            return;
+          }
+          const query = typeof body.query === "string" ? body.query : "";
+          const table = typeof body.table === "string" ? body.table : undefined;
+          const limit = typeof body.limit === "number" ? body.limit : 10;
+          const hits = searchBrainFts(brainDb, query, { limit, table });
+          sendJson(res, 200, { hits, count: hits.length });
+          return;
+        }
+        if (op === "write" && method === "POST") {
+          const body = await readJsonBody(req);
+          const action = typeof body.action === "string" ? body.action : "";
+          if (action === "memory") {
+            const content = typeof body.content === "string" ? body.content : "";
+            if (!content.trim()) {
+              sendJson(res, 400, { error: "content is required" });
+              return;
+            }
+            const out = upsertMemory(brainDb, {
+              category: typeof body.category === "string" ? body.category : "fact",
+              topic: typeof body.topic === "string" ? body.topic : "",
+              content,
+              confidence: typeof body.confidence === "number" ? body.confidence : 1.0,
+            });
+            sendJson(res, 200, out);
+            return;
+          }
+          if (action === "lesson") {
+            const triggerPattern = typeof body.triggerPattern === "string" ? body.triggerPattern : "";
+            const takeaway = typeof body.takeaway === "string" ? body.takeaway : "";
+            if (!triggerPattern.trim() || !takeaway.trim()) {
+              sendJson(res, 400, { error: "triggerPattern and takeaway are required" });
+              return;
+            }
+            const out = recordLesson(brainDb, {
+              domain: typeof body.domain === "string" ? body.domain : "general",
+              triggerPattern,
+              mistakeOrContext: typeof body.mistakeOrContext === "string" ? body.mistakeOrContext : "",
+              takeaway,
+              skillRef: typeof body.skillRef === "string" ? body.skillRef : "",
+            });
+            sendJson(res, 200, out);
+            return;
+          }
+          if (action === "episode") {
+            const title = typeof body.title === "string" ? body.title : "";
+            const summary = typeof body.summary === "string" ? body.summary : "";
+            if (!title.trim() || !summary.trim()) {
+              sendJson(res, 400, { error: "title and summary are required" });
+              return;
+            }
+            const out = recordEpisode(brainDb, {
+              title,
+              summary,
+              outcome: typeof body.outcome === "string" ? body.outcome : "done",
+              tags: typeof body.tags === "string" ? body.tags : "",
+            });
+            sendJson(res, 200, out);
+            return;
+          }
+          if (action === "entity") {
+            const name = typeof body.name === "string" ? body.name : "";
+            if (!name.trim()) {
+              sendJson(res, 400, { error: "name is required" });
+              return;
+            }
+            const out = upsertEntity(brainDb, {
+              kind: typeof body.kind === "string" ? body.kind : "service",
+              name,
+              attributes:
+                body.attributes && typeof body.attributes === "object"
+                  ? (body.attributes as Record<string, unknown>)
+                  : undefined,
+              notes: typeof body.notes === "string" ? body.notes : "",
+            });
+            sendJson(res, 200, out);
+            return;
+          }
+          if (action === "delete") {
+            const table = typeof body.table === "string" ? body.table : "";
+            const rowId = typeof body.rowId === "number" ? body.rowId : -1;
+            const deleted = deleteBrainRow(brainDb, table, rowId);
+            sendJson(res, 200, { deleted });
+            return;
+          }
+          sendJson(res, 400, { error: "Unsupported brain write action" });
+          return;
+        }
+      }
+
+      // --- Agent Encrypted Credential Vault endpoints (zero secrets in chat) ---
+      const credSubMatch = pathname.match(
+        /^\/api\/agents\/([^/]+)\/credentials(?:\/([^/]+))?$/
+      );
+      if (credSubMatch) {
+        const agentId = decodeURIComponent(credSubMatch[1]);
+        const subOp = credSubMatch[2] ? decodeURIComponent(credSubMatch[2]) : undefined;
+        if (!store.getAgent(agentId)) {
+          sendJson(res, 404, { error: "Agent not found" });
+          return;
+        }
+
+        if (!subOp && method === "GET") {
+          const pending = [...pendingCredRequests.values()]
+            .filter((p) => p.request.agentId === agentId)
+            .map((p) => p.request);
+          sendJson(res, 200, {
+            credentials: vault.listMetadata(agentId),
+            pendingRequests: pending,
+          });
+          return;
+        }
+
+        if (!subOp && method === "POST") {
+          const body = await readJsonBody(req);
+          const key = typeof body.key === "string" ? body.key : "";
+          const fields =
+            body.fields && typeof body.fields === "object"
+              ? (body.fields as Record<string, string>)
+              : {};
+          const meta = vault.setCredential(agentId, {
+            key,
+            label: typeof body.label === "string" ? body.label : undefined,
+            service: typeof body.service === "string" ? body.service : undefined,
+            fields,
+          });
+          sendJson(res, 201, { credential: meta });
+          return;
+        }
+
+        if (subOp === "request" && method === "POST") {
+          const body = await readJsonBody(req);
+          const key = typeof body.key === "string" ? body.key.trim() : "";
+          if (!key) {
+            sendJson(res, 400, { error: "key is required" });
+            return;
+          }
+          const hasPush = store.getPushTokens().length > 0;
+          if (clients.size === 0 && !hasPush) {
+            sendJson(res, 200, {
+              cancelled: true,
+              reason: "No mobile client connected and no push token registered to complete secure credential prompt.",
+            });
+            return;
+          }
+          const rawFields = Array.isArray(body.fields)
+            ? (body.fields as CredentialFieldSpec[])
+            : [{ name: "token", label: "Token / Secret", secret: true }];
+          const request: PendingCredentialRequest = {
+            id: crypto.randomUUID(),
+            agentId,
+            key,
+            label: typeof body.label === "string" && body.label.trim() ? body.label.trim() : key,
+            service: typeof body.service === "string" && body.service.trim() ? body.service.trim() : undefined,
+            reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : undefined,
+            fields: rawFields.map((f) => ({
+              name: String(f.name || "value"),
+              label: String(f.label || f.name || "Value"),
+              secret: f.secret !== false,
+              placeholder: typeof f.placeholder === "string" ? f.placeholder : undefined,
+            })),
+            createdAt: new Date().toISOString(),
+          };
+          const outcome = await new Promise<{ cancelled: boolean; credential?: CredentialMeta }>(
+            (resolve) => {
+              const timer = setTimeout(() => {
+                pendingCredRequests.delete(request.id);
+                broadcast({ type: "credential_resolved", agentId, requestId: request.id });
+                resolve({ cancelled: true });
+              }, 300_000);
+              pendingCredRequests.set(request.id, { request, resolve, timer });
+              broadcast({ type: "credential_request", request });
+              if (clients.size === 0) {
+                const ag = store.getAgent(agentId);
+                void sendExpoPush(
+                  store.getPushTokens(),
+                  `${ag?.name || "BNKBot"} needs a credential`,
+                  `Tap to securely enter "${request.label}" in your encrypted vault.`,
+                  { agentId, requestId: request.id, type: "credential_request" }
+                );
+              }
+            }
+          );
+          sendJson(res, 200, outcome);
+          return;
+        }
+
+        if (subOp === "respond" && method === "POST") {
+          const body = await readJsonBody(req);
+          const requestId = typeof body.requestId === "string" ? body.requestId : "";
+          const waiter = pendingCredRequests.get(requestId);
+          if (!waiter || waiter.request.agentId !== agentId) {
+            sendJson(res, 404, { error: "Credential request not found or expired" });
+            return;
+          }
+          clearTimeout(waiter.timer);
+          pendingCredRequests.delete(requestId);
+          broadcast({ type: "credential_resolved", agentId, requestId });
+
+          if (body.cancelled) {
+            waiter.resolve({ cancelled: true });
+            sendJson(res, 200, { ok: true, cancelled: true });
+            return;
+          }
+
+          const fields =
+            body.fields && typeof body.fields === "object"
+              ? (body.fields as Record<string, string>)
+              : {};
+          const meta = vault.setCredential(agentId, {
+            key: waiter.request.key,
+            label: waiter.request.label,
+            service: waiter.request.service,
+            fields,
+          });
+          waiter.resolve({ cancelled: false, credential: meta });
+          sendJson(res, 200, { ok: true, credential: meta });
+          return;
+        }
+
+        if (subOp === "run" && method === "POST") {
+          const body = await readJsonBody(req);
+          const keys = Array.isArray(body.keys) ? body.keys.map(String) : [];
+          const command = typeof body.command === "string" ? body.command : "";
+          const timeoutMs =
+            typeof body.timeoutMs === "number"
+              ? Math.max(1000, Math.min(180_000, body.timeoutMs))
+              : 60_000;
+          if (!command.trim() || keys.length === 0) {
+            sendJson(res, 400, { error: "keys and command are required" });
+            return;
+          }
+          const resolved = vault.resolveForExec(agentId, keys);
+          if (resolved.missing.length > 0) {
+            sendJson(res, 404, {
+              error: `Stored credential(s) not found: ${resolved.missing.join(", ")}. Request them via bnk_credentials(action="request") first.`,
+            });
+            return;
+          }
+          const execRes = await runtime.execWithEnv(agentId, command, resolved.envVars, timeoutMs);
+          sendJson(res, 200, {
+            exitCode: execRes.exitCode,
+            stdout: redactSecrets(execRes.stdout, resolved.secretValues),
+            stderr: redactSecrets(execRes.stderr, resolved.secretValues),
+          });
+          return;
+        }
+
+        if (subOp && method === "DELETE") {
+          const deleted = vault.deleteCredential(agentId, subOp);
+          sendJson(res, deleted ? 200 : 404, { deleted });
+          return;
+        }
+      }
+
+      const agentMatch = pathname.match(/^\/api\/agents\/([^/]+)(?:\/([^/]+))?$/);
+      if (agentMatch) {
+        const agentId = decodeURIComponent(agentMatch[1]);
+        const sub = agentMatch[2];
+        const agent = store.getAgent(agentId);
+        if (!agent) {
+          sendJson(res, 404, { error: "Agent not found" });
+          return;
+        }
+
+        if (!sub && method === "GET") {
+          sendJson(res, 200, {
+            agent: {
+              ...agent,
+              isStreaming: runtime.isStreaming(agentId),
+              statusText: runtime.getStatusText(agentId),
+              containerState: agent.runtime === "docker" ? getContainerState(agentId) : undefined,
+              pendingUi: runtime.getPendingUiRequests(agentId),
+            },
+          });
+          return;
+        }
+
+        if (!sub && method === "PATCH") {
+          const body = await readJsonBody(req);
+          if (typeof body.name === "string" && !body.name.trim()) {
+            sendJson(res, 400, { error: "Agent name cannot be empty" });
+            return;
+          }
+          const prevRuntime = agent.runtime;
+          const nextRuntime: AgentRuntimeMode | undefined =
+            body.runtime === "docker" || body.runtime === "host" ? body.runtime : undefined;
+          const updated = store.updateAgent(agentId, {
+            ...(typeof body.name === "string" ? { name: body.name.trim() } : {}),
+            ...(typeof body.description === "string" ? { description: body.description.trim() } : {}),
+            ...(typeof body.symbol === "string" ? { symbol: body.symbol } : {}),
+            ...(typeof body.color === "string" ? { color: body.color } : {}),
+            ...(typeof body.systemPrompt === "string" ? { systemPrompt: body.systemPrompt } : {}),
+            ...(typeof body.model === "string" ? { model: body.model } : {}),
+            ...(typeof body.thinkingLevel === "string"
+              ? { thinkingLevel: body.thinkingLevel as ThinkingLevel }
+              : {}),
+            ...(typeof body.tools === "string" ? { tools: body.tools } : {}),
+            ...(nextRuntime ? { runtime: nextRuntime } : {}),
+          });
+          if (updated) {
+            const runtimeChanged = Boolean(nextRuntime && nextRuntime !== prevRuntime);
+            if (runtimeChanged) {
+              await runtime.stopAgent(agentId, prevRuntime === "docker");
+            } else {
+              const needsReload =
+                typeof body.name === "string" ||
+                typeof body.description === "string" ||
+                typeof body.systemPrompt === "string" ||
+                typeof body.tools === "string";
+              if (needsReload) {
+                await runtime.reloadAgent(agentId, runtime.isStreaming(agentId));
+              } else {
+                if (typeof body.model === "string") {
+                  await runtime.setModel(agentId, body.model).catch(() => runtime.reloadAgent(agentId));
+                }
+                if (typeof body.thinkingLevel === "string") {
+                  await runtime
+                    .setThinkingLevel(agentId, body.thinkingLevel as ThinkingLevel)
+                    .catch(() => {});
+                }
+              }
+            }
+            broadcast({ type: "agent_updated", agent: updated });
+          }
+          sendJson(res, 200, {
+            agent: updated
+              ? {
+                  ...updated,
+                  containerState:
+                    updated.runtime === "docker" ? getContainerState(agentId) : undefined,
+                }
+              : updated,
+          });
+          return;
+        }
+
+        if (!sub && method === "DELETE") {
+          await runtime.stopAgent(agentId, true);
+          store.deleteAgent(agentId);
+          broadcast({ type: "agent_deleted", agentId });
+          sendJson(res, 200, { deleted: true });
+          return;
+        }
+
+        if (sub === "messages" && method === "GET") {
+          const pendingCredentials = [...pendingCredRequests.values()]
+            .filter((p) => p.request.agentId === agentId)
+            .map((p) => p.request);
+          sendJson(res, 200, {
+            messages: store.getMessages(agentId),
+            isStreaming: runtime.isStreaming(agentId),
+            pendingUi: runtime.getPendingUiRequests(agentId),
+            pendingCredentials,
+            context: runtime.getContextStats(agentId),
+          });
+          return;
+        }
+
+        if (sub === "compact" && method === "POST") {
+          const context = await runtime.compact(agentId);
+          sendJson(res, 200, { compacted: true, context });
+          return;
+        }
+
+        if (sub === "prompt" && method === "POST") {
+          const body = await readJsonBody(req);
+          const message = typeof body.message === "string" ? body.message : "";
+          const images = Array.isArray(body.images) ? (body.images as ImageAttachment[]) : undefined;
+          const files = Array.isArray(body.files) ? (body.files as FileAttachment[]) : undefined;
+          const hasImages = Boolean(images && images.length > 0);
+          const hasFiles = Boolean(files && files.length > 0);
+          if (!message.trim() && !hasImages && !hasFiles) {
+            sendJson(res, 400, { error: "Message, image, or file is required" });
+            return;
+          }
+          const streamingBehavior =
+            body.streamingBehavior === "followUp" ? "followUp" : "steer";
+          const defaultPrompt =
+            hasFiles && !hasImages
+              ? "Please inspect the attached file(s)."
+              : "Describe the attached image.";
+          const result = await runtime.prompt(agentId, {
+            message: message.trim() || defaultPrompt,
+            images,
+            files,
+            streamingBehavior,
+          });
+          sendJson(res, 202, result);
+          return;
+        }
+
+        if (sub === "abort" && method === "POST") {
+          await runtime.abort(agentId);
+          sendJson(res, 200, { aborted: true });
+          return;
+        }
+
+        if (sub === "reset" && method === "POST") {
+          await runtime.newSession(agentId);
+          sendJson(res, 200, { reset: true });
+          return;
+        }
+
+        if (sub === "reload" && method === "POST") {
+          const deferred = url.searchParams.get("deferred") === "1";
+          await runtime.reloadAgent(agentId, deferred);
+          sendJson(res, 200, { reloaded: true, deferred });
+          return;
+        }
+
+        if (sub === "rebuild" && method === "POST") {
+          await runtime.rebuildContainer(agentId);
+          sendJson(res, 200, {
+            rebuilt: true,
+            containerState: getContainerState(agentId),
+          });
+          return;
+        }
+
+        if (sub === "ui-response" && method === "POST") {
+          const body = await readJsonBody(req);
+          const id = typeof body.id === "string" ? body.id : "";
+          const ok = runtime.respondUi(agentId, {
+            id,
+            value: typeof body.value === "string" ? body.value : undefined,
+            confirmed: typeof body.confirmed === "boolean" ? body.confirmed : undefined,
+            cancelled: typeof body.cancelled === "boolean" ? body.cancelled : undefined,
+          });
+          sendJson(res, ok ? 200 : 404, { ok });
+          return;
+        }
+
+        if (sub === "packages" && method === "GET") {
+          sendJson(res, 200, {
+            packages: store.listAgentPackages(agentId),
+            builtInExtensions: store.inspectAgentWorkspace(agentId).builtInExtensions,
+          });
+          return;
+        }
+
+        if (sub === "packages" && method === "POST") {
+          const body = await readJsonBody(req);
+          const source = typeof body.source === "string" ? body.source.trim() : "";
+          if (!source || !/^[A-Za-z0-9@._:/+-]+$/.test(source)) {
+            sendJson(res, 400, {
+              error:
+                "Valid Pi package source is required (e.g. npm:@scope/pkg, git:github.com/org/repo, or https://...).",
+            });
+            return;
+          }
+          const piDir = agent.runtime === "docker" ? "/pi-agent" : store.getAgentPaths(agentId).agentDir;
+          const resExec = await runtime.execWithEnv(
+            agentId,
+            `pi install "${source}"`,
+            { PI_CODING_AGENT_DIR: piDir },
+            120_000
+          );
+          if (resExec.exitCode !== 0) {
+            sendJson(res, 400, {
+              error: (resExec.stderr || resExec.stdout || `pi install exited ${resExec.exitCode}`).trim(),
+            });
+            return;
+          }
+          await runtime.reloadAgent(agentId, runtime.isStreaming(agentId));
+          sendJson(res, 200, {
+            installed: true,
+            source,
+            output: (resExec.stdout || resExec.stderr).trim(),
+            packages: store.listAgentPackages(agentId),
+          });
+          return;
+        }
+
+        if (sub === "packages" && method === "DELETE") {
+          const source = (url.searchParams.get("source") || "").trim();
+          if (!source || !/^[A-Za-z0-9@._:/+-]+$/.test(source)) {
+            sendJson(res, 400, { error: "Valid ?source=... query parameter is required." });
+            return;
+          }
+          const piDir = agent.runtime === "docker" ? "/pi-agent" : store.getAgentPaths(agentId).agentDir;
+          const resExec = await runtime.execWithEnv(
+            agentId,
+            `pi remove "${source}"`,
+            { PI_CODING_AGENT_DIR: piDir },
+            60_000
+          );
+          if (resExec.exitCode !== 0) {
+            sendJson(res, 400, {
+              error: (resExec.stderr || resExec.stdout || `pi remove exited ${resExec.exitCode}`).trim(),
+            });
+            return;
+          }
+          await runtime.reloadAgent(agentId, runtime.isStreaming(agentId));
+          sendJson(res, 200, {
+            removed: true,
+            source,
+            output: (resExec.stdout || resExec.stderr).trim(),
+            packages: store.listAgentPackages(agentId),
+          });
+          return;
+        }
+
+        if (sub === "extensions" && method === "PATCH") {
+          const body = await readJsonBody(req);
+          const extId = typeof body.id === "string" ? body.id.trim() : "";
+          const enabled = typeof body.enabled === "boolean" ? body.enabled : undefined;
+          if (!extId || enabled === undefined) {
+            sendJson(res, 400, { error: "id (string) and enabled (boolean) are required." });
+            return;
+          }
+          const updated = store.setBuiltInExtensionEnabled(agentId, extId, enabled);
+          await runtime.reloadAgent(agentId, runtime.isStreaming(agentId));
+          if (updated) broadcast({ type: "agent_updated", agent: updated });
+          sendJson(res, 200, {
+            builtInExtensions: store.inspectAgentWorkspace(agentId).builtInExtensions,
+          });
+          return;
+        }
+
+        if (sub === "notify" && method === "POST") {
+          const body = await readJsonBody(req);
+          const message = typeof body.body === "string" ? body.body.trim() : typeof body.message === "string" ? body.message.trim() : "";
+          const title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : agent.name;
+          if (!message) {
+            sendJson(res, 400, { error: "body is required" });
+            return;
+          }
+          const tokens = store.getPushTokens();
+          await sendExpoPush(tokens, title, message, { agentId, type: "agent_notify" });
+          broadcast({ type: "extension_notify", agentId, message: `${title}: ${message}`, notifyType: "info" });
+          sendJson(res, 200, { sent: true, deviceCount: tokens.length });
+          return;
+        }
+
+        if (sub === "workspace" && method === "GET") {
+          sendJson(res, 200, {
+            ...store.inspectAgentWorkspace(agentId),
+            credentials: vault.listMetadata(agentId),
+            context: runtime.getContextStats(agentId),
+            crons: store.listCrons(agentId),
+            tasks: store.listTasks(agentId),
+          });
+          return;
+        }
+
+        if (sub === "crontab" && method === "DELETE") {
+          const rawLine = url.searchParams.get("line");
+          if (rawLine) {
+            const paths = store.getAgentPaths(agentId);
+            const file = path.join(paths.agentDir, "crontab.txt");
+            const cur = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+            const kept = cur
+              .split(/\r?\n/)
+              .filter((l) => l.trim() !== rawLine.trim())
+              .join("\n")
+              .trim();
+            if (kept) {
+              fs.writeFileSync(file, kept + "\n", "utf8");
+              await runtime.execWithEnv(agentId, "crontab /pi-agent/crontab.txt", {}, 15_000).catch(() => {});
+            } else {
+              fs.rmSync(file, { force: true });
+              await runtime.execWithEnv(agentId, "crontab -r 2>/dev/null || true", {}, 15_000).catch(() => {});
+            }
+          } else {
+            fs.rmSync(path.join(store.getAgentPaths(agentId).agentDir, "crontab.txt"), { force: true });
+            await runtime.execWithEnv(agentId, "crontab -r 2>/dev/null || true", {}, 15_000).catch(() => {});
+          }
+          sendJson(res, 200, { containerCrontab: store.readContainerCrontab(agentId) });
+          return;
+        }
+      }
+
+      // --- Crons ---
+      if (pathname === "/api/crons" && method === "GET") {
+        const agentId = url.searchParams.get("agentId") || undefined;
+        sendJson(res, 200, { crons: store.listCrons(agentId) });
+        return;
+      }
+
+      if (pathname === "/api/crons" && method === "POST") {
+        const body = await readJsonBody(req);
+        const agentId = typeof body.agentId === "string" ? body.agentId : "";
+        const name = typeof body.name === "string" ? body.name.trim() : "";
+        const schedule = typeof body.schedule === "string" ? body.schedule.trim() : "";
+        const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+        if (!agentId || !store.getAgent(agentId)) {
+          sendJson(res, 400, { error: "Valid agentId is required" });
+          return;
+        }
+        if (!name || !schedule || !prompt) {
+          sendJson(res, 400, { error: "name, schedule, and prompt are required" });
+          return;
+        }
+        const cron = store.createCron({
+          agentId,
+          name,
+          schedule,
+          prompt,
+          enabled: typeof body.enabled === "boolean" ? body.enabled : true,
+        });
+        broadcast({ type: "cron_updated", cron });
+        sendJson(res, 201, { cron });
+        return;
+      }
+
+      const cronMatch = pathname.match(/^\/api\/crons\/([^/]+)(?:\/([^/]+))?$/);
+      if (cronMatch) {
+        const cronId = decodeURIComponent(cronMatch[1]);
+        const sub = cronMatch[2];
+        if (!store.getCron(cronId)) {
+          sendJson(res, 404, { error: "Cron job not found" });
+          return;
+        }
+        if (!sub && method === "PATCH") {
+          const body = await readJsonBody(req);
+          const cron = store.updateCron(cronId, {
+            ...(typeof body.name === "string" ? { name: body.name } : {}),
+            ...(typeof body.schedule === "string" ? { schedule: body.schedule } : {}),
+            ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
+            ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+            ...(typeof body.agentId === "string" ? { agentId: body.agentId } : {}),
+          });
+          if (cron) broadcast({ type: "cron_updated", cron });
+          sendJson(res, 200, { cron });
+          return;
+        }
+        if (!sub && method === "DELETE") {
+          store.deleteCron(cronId);
+          broadcast({ type: "cron_deleted", cronId });
+          sendJson(res, 200, { deleted: true });
+          return;
+        }
+        if (sub === "run" && method === "POST") {
+          void executeCronJob(cronId);
+          sendJson(res, 202, { started: true });
+          return;
+        }
+      }
+
+      // --- Tasks ---
+      if (pathname === "/api/tasks" && method === "GET") {
+        const agentId = url.searchParams.get("agentId") || undefined;
+        sendJson(res, 200, { tasks: store.listTasks(agentId) });
+        return;
+      }
+
+      if (pathname === "/api/tasks" && method === "POST") {
+        const body = await readJsonBody(req);
+        const agentId = typeof body.agentId === "string" ? body.agentId : "";
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        const prompt = typeof body.prompt === "string" ? body.prompt.trim() : title;
+        if (!agentId || !store.getAgent(agentId)) {
+          sendJson(res, 400, { error: "Valid agentId is required" });
+          return;
+        }
+        if (!title) {
+          sendJson(res, 400, { error: "Task title is required" });
+          return;
+        }
+        const task = store.createTask({ agentId, title, prompt });
+        broadcast({ type: "task_updated", task });
+        if (body.runNow === true) {
+          void executeTask(task.id);
+        }
+        sendJson(res, 201, { task });
+        return;
+      }
+
+      const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/([^/]+))?$/);
+      if (taskMatch) {
+        const taskId = decodeURIComponent(taskMatch[1]);
+        const sub = taskMatch[2];
+        if (!store.getTask(taskId)) {
+          sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+        if (!sub && method === "PATCH") {
+          const body = await readJsonBody(req);
+          const task = store.updateTask(taskId, {
+            ...(typeof body.title === "string" ? { title: body.title } : {}),
+            ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
+            ...(body.status === "pending" ||
+            body.status === "running" ||
+            body.status === "done" ||
+            body.status === "failed"
+              ? { status: body.status }
+              : {}),
+            ...(typeof body.result === "string" ? { result: body.result } : {}),
+          });
+          if (task) broadcast({ type: "task_updated", task });
+          sendJson(res, 200, { task });
+          return;
+        }
+        if (!sub && method === "DELETE") {
+          store.deleteTask(taskId);
+          broadcast({ type: "task_deleted", taskId });
+          sendJson(res, 200, { deleted: true });
+          return;
+        }
+        if (sub === "run" && method === "POST") {
+          void executeTask(taskId);
+          sendJson(res, 202, { started: true });
+          return;
+        }
+      }
+
+      // --- Apple Shortcuts / Action Button Prompt Endpoint ---
+      if (pathname === "/api/shortcut/prompt" && method === "POST") {
+        const body = await readJsonBody(req);
+        const message = typeof body.message === "string" ? body.message.trim() : "";
+        if (!message) {
+          sendJson(res, 400, { error: "message is required" });
+          return;
+        }
+        const query = typeof body.agent === "string" ? body.agent.trim().toLowerCase() : "";
+        const allAgents = store.listAgents();
+        const target =
+          (query
+            ? allAgents.find((a) => a.id.toLowerCase() === query || a.name.toLowerCase() === query)
+            : allAgents[0]) || allAgents[0];
+        if (!target) {
+          sendJson(res, 404, { error: "No agent available" });
+          return;
+        }
+        if (body.wait === true) {
+          const reply = await runtime.promptAndWait(target.id, {
+            message,
+            source: "task",
+          });
+          sendJson(res, 200, {
+            ok: true,
+            agentId: target.id,
+            agentName: target.name,
+            reply,
+          });
+          return;
+        }
+        await runtime.prompt(target.id, {
+          message,
+        });
+        sendJson(res, 202, {
+          ok: true,
+          agentId: target.id,
+          agentName: target.name,
+          queued: true,
+        });
+        return;
+      }
+
+      // --- Push Tokens ---
+      if (pathname === "/api/push-tokens" && method === "GET") {
+        sendJson(res, 200, { count: store.getPushTokens().length });
+        return;
+      }
+
+      if (pathname === "/api/push-tokens" && method === "POST") {
+        const body = await readJsonBody(req);
+        if (typeof body.token === "string") {
+          store.addPushToken(body.token);
+        }
+        sendJson(res, 200, { registered: true, count: store.getPushTokens().length });
+        return;
+      }
+
+      if (pathname === "/api/push-tokens/test" && method === "POST") {
+        const tokens = store.getPushTokens();
+        if (tokens.length === 0) {
+          sendJson(res, 400, { error: "No iOS push token registered yet (requires TestFlight/dev build)." });
+          return;
+        }
+        await sendExpoPush(
+          tokens,
+          "BNKBot",
+          "Push notifications from your VM are working!",
+          { type: "test" }
+        );
+        sendJson(res, 200, { sent: true, deviceCount: tokens.length });
+        return;
+      }
+
+      sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      sendJson(res, 400, { error: message });
+    }
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on("upgrade", (req, socket, head) => {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    if (url.pathname !== "/ws" || !isAuthorized(req, url)) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit("connection", ws, req);
+    });
+  });
+
+  wss.on("connection", (ws) => {
+    clients.add(ws);
+    ws.on("close", () => clients.delete(ws));
+    ws.on("error", () => clients.delete(ws));
+    ws.on("message", async (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+        if (msg.type === "ping") {
+          ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+        } else if (msg.type === "ui_response" && typeof msg.agentId === "string" && typeof msg.id === "string") {
+          runtime.respondUi(msg.agentId, {
+            id: msg.id,
+            value: typeof msg.value === "string" ? msg.value : undefined,
+            confirmed: typeof msg.confirmed === "boolean" ? msg.confirmed : undefined,
+            cancelled: typeof msg.cancelled === "boolean" ? msg.cancelled : undefined,
+          });
+        }
+      } catch {
+        // ignore malformed client frames
+      }
+    });
+  });
+
+  // Cron scheduler: checks once per minute aligned to minute boundaries.
+  let cronTimer: NodeJS.Timeout | null = null;
+  let lastTickMinute = "";
+
+  const runCronTick = (now: Date = new Date()): Promise<void>[] => {
+    const key = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
+    if (key === lastTickMinute) return [];
+    lastTickMinute = key;
+
+    const triggered: Promise<void>[] = [];
+    for (const cron of store.listCrons()) {
+      if (!cron.enabled) continue;
+      try {
+        if (matchesCron(cron.schedule, now)) {
+          triggered.push(executeCronJob(cron.id));
+        }
+      } catch {
+        // invalid expression already prevented on write
+      }
+    }
+    return triggered;
+  };
+
+  return {
+    store,
+    runtime,
+    server,
+    runCronTick,
+    async start(): Promise<{ port: number; host: string }> {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, host, () => {
+          server.off("error", reject);
+          const addr = server.address();
+          if (addr && typeof addr === "object") {
+            actualPort = addr.port;
+          }
+          resolve();
+        });
+      });
+
+      if (opts.enableCronLoop !== false) {
+        cronTimer = setInterval(runCronTick, 15_000);
+      }
+      return { port: actualPort, host };
+    },
+    async close(): Promise<void> {
+      if (cronTimer) {
+        clearInterval(cronTimer);
+        cronTimer = null;
+      }
+      for (const ws of clients) ws.close();
+      clients.clear();
+      wss.close();
+      await runtime.stopAll();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+// Direct CLI entry point
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const app = createBnkServer();
+  const { port, host } = await app.start();
+  const addrs = getNetworkAddresses();
+  const inf = app.store.getPublicInferenceConfig();
+  console.log(`bnk-agentd listening on http://${host}:${port}`);
+  if (addrs.lan.length) console.log(`  LAN:       http://${addrs.lan[0]}:${port}`);
+  if (addrs.tailscale.length) console.log(`  Tailscale: http://${addrs.tailscale[0]}:${port}`);
+  console.log(`  Inference: ${inf.baseUrl} (${inf.provider}/${inf.defaultModel})`);
+
+  const shutdown = async () => {
+    console.log("\nShutting down bnk-agentd...");
+    await app.close();
+    process.exit(0);
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+}

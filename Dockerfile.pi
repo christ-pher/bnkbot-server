@@ -1,0 +1,44 @@
+FROM node:24-bookworm-slim
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+ENV NODE_PATH=/usr/local/lib/node_modules
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    git \
+    jq \
+    openssh-client \
+    python3 \
+    python3-pip \
+    python3-venv \
+    ripgrep \
+    sqlite3 \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent playwright \
+  && npx playwright install --with-deps chromium \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends cron procps \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY docker/stealth.mjs /usr/local/lib/bnk-browser/stealth.mjs
+COPY docker/bnk-browse.mjs /usr/local/lib/bnk-browser/bnk-browse.mjs
+RUN chmod +x /usr/local/lib/bnk-browser/bnk-browse.mjs \
+  && ln -sf /usr/local/lib/bnk-browser/bnk-browse.mjs /usr/local/bin/bnk-browse
+
+COPY docker/entrypoint.sh /usr/local/bin/bnk-entrypoint.sh
+COPY docker/crontab-wrapper.sh /usr/local/bin/bnk-crontab-wrapper.sh
+RUN chmod +x /usr/local/bin/bnk-entrypoint.sh /usr/local/bin/bnk-crontab-wrapper.sh \
+  && mv /usr/bin/crontab /usr/bin/crontab.real \
+  && ln -sf /usr/local/bin/bnk-crontab-wrapper.sh /usr/bin/crontab
+
+RUN mkdir -p /workspace /pi-agent/extensions /pi-agent/skills /pi-sessions
+WORKDIR /workspace
+
+ENTRYPOINT ["/usr/local/bin/bnk-entrypoint.sh"]
+CMD ["sleep", "infinity"]

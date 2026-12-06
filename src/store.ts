@@ -1,0 +1,1290 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { closeBrain, getBrainStats, openBrain, type BrainStats } from "./brain.ts";
+import { computeNextRun } from "./cron.ts";
+import {
+  BUILT_IN_EXTENSION_FILES,
+  DEFAULT_BNK_EXTENSIONS,
+  syncDefaultExtensions,
+} from "./default-extensions.ts";
+import { syncDefaultSkills } from "./default-skills.ts";
+import type {
+  AgentRecord,
+  AgentRuntimeMode,
+  ChatMessage,
+  CronJob,
+  FileAttachment,
+  InferenceConfig,
+  ModelConfig,
+  TaskItem,
+  ThinkingLevel,
+} from "./types.ts";
+
+export interface StoreOptions {
+  defaultRuntime?: AgentRuntimeMode;
+  getDockerInferenceProxy?: () => { baseUrl: string; apiKey: string } | null;
+}
+
+export interface AgentPaths {
+  root: string;
+  workspace: string;
+  agentDir: string;
+  extensionsDir: string;
+  skillsDir: string;
+  sessionsDir: string;
+  agentsMd: string;
+  messagesFile: string;
+  uploadsDir: string;
+  brainDb: string;
+}
+
+interface PiModelsFile {
+  providers?: Record<
+    string,
+    {
+      baseUrl?: string;
+      api?: "openai-completions" | "openai-responses" | "anthropic-messages";
+      apiKey?: string;
+      models?: ModelConfig[];
+    }
+  >;
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+function readJson<T>(filePath: string, fallback: T): T {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function slugId(prefix: string, name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24);
+  const rand = crypto.randomBytes(3).toString("hex");
+  return `${base || prefix}-${rand}`;
+}
+
+function renderBnkBridgeExtension(): string {
+  return `import fs from "node:fs";
+import path from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+const serverUrl = process.env.BNK_INTERNAL_URL || "http://127.0.0.1:8787";
+const agentId = process.env.BNK_AGENT_ID || "";
+const authToken = process.env.BNK_SERVER_TOKEN || "";
+const workspaceDir = process.env.BNK_WORKSPACE_DIR || process.cwd();
+const agentDir = process.env.PI_CODING_AGENT_DIR || "/pi-agent";
+const skillsDir = path.join(agentDir, "skills");
+
+async function apiFetch(pathname: string, init: RequestInit = {}) {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    ...(authToken ? { authorization: \`Bearer \${authToken}\` } : {}),
+  };
+  const res = await fetch(\`\${serverUrl}\${pathname}\`, { ...init, headers });
+  const text = await res.text();
+  if (!res.ok) throw new Error(\`HTTP \${res.status}: \${text}\`);
+  return text ? JSON.parse(text) : {};
+}
+
+export default function (pi: ExtensionAPI) {
+  pi.registerTool({
+    name: "bnk_manage_cron",
+    label: "Manage Scheduled Prompts",
+    description:
+      "Create, list, toggle, or delete recurring scheduled prompt automations run by the host daemon (wakes you up with a prompt on a 5-field cron schedule).",
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("list"),
+        Type.Literal("create"),
+        Type.Literal("toggle"),
+        Type.Literal("delete"),
+      ]),
+      cronId: Type.Optional(Type.String({ description: "Cron ID for toggle/delete" })),
+      name: Type.Optional(Type.String({ description: "Human label for create" })),
+      schedule: Type.Optional(
+        Type.String({ description: "5-field cron expression, e.g. '0 8 * * *' or '*/30 * * * *'" })
+      ),
+      prompt: Type.Optional(Type.String({ description: "Prompt to execute on schedule" })),
+      enabled: Type.Optional(Type.Boolean({ description: "Enable/disable flag" })),
+    }),
+    async execute(_id, params) {
+      if (params.action === "list") {
+        const data = await apiFetch(\`/api/crons?agentId=\${encodeURIComponent(agentId)}\`);
+        return { content: [{ type: "text", text: JSON.stringify(data.crons, null, 2) }], details: {} };
+      }
+      if (params.action === "create") {
+        const data = await apiFetch("/api/crons", {
+          method: "POST",
+          body: JSON.stringify({
+            agentId,
+            name: params.name || "Scheduled job",
+            schedule: params.schedule,
+            prompt: params.prompt,
+            enabled: params.enabled ?? true,
+          }),
+        });
+        return { content: [{ type: "text", text: \`Created cron \${data.cron.id} (next: \${data.cron.nextRunAt})\` }], details: data };
+      }
+      if (params.action === "toggle" && params.cronId) {
+        const data = await apiFetch(\`/api/crons/\${encodeURIComponent(params.cronId)}\`, {
+          method: "PATCH",
+          body: JSON.stringify({ enabled: params.enabled }),
+        });
+        return { content: [{ type: "text", text: \`Updated cron \${data.cron.id}: enabled=\${data.cron.enabled}\` }], details: data };
+      }
+      if (params.action === "delete" && params.cronId) {
+        await apiFetch(\`/api/crons/\${encodeURIComponent(params.cronId)}\`, { method: "DELETE" });
+        return { content: [{ type: "text", text: \`Deleted cron \${params.cronId}\` }], details: {} };
+      }
+      return { content: [{ type: "text", text: "Invalid action or missing parameters." }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "bnk_manage_tasks",
+    label: "Manage Tasks",
+    description: "List, create, or update tasks for this agent.",
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal("list"), Type.Literal("create"), Type.Literal("complete")]),
+      taskId: Type.Optional(Type.String()),
+      title: Type.Optional(Type.String()),
+      prompt: Type.Optional(Type.String()),
+      result: Type.Optional(Type.String()),
+    }),
+    async execute(_id, params) {
+      if (params.action === "list") {
+        const data = await apiFetch(\`/api/tasks?agentId=\${encodeURIComponent(agentId)}\`);
+        return { content: [{ type: "text", text: JSON.stringify(data.tasks, null, 2) }], details: {} };
+      }
+      if (params.action === "create") {
+        const data = await apiFetch("/api/tasks", {
+          method: "POST",
+          body: JSON.stringify({
+            agentId,
+            title: params.title || "Untitled task",
+            prompt: params.prompt || params.title || "",
+          }),
+        });
+        return { content: [{ type: "text", text: \`Created task \${data.task.id}\` }], details: data };
+      }
+      if (params.action === "complete" && params.taskId) {
+        const data = await apiFetch(\`/api/tasks/\${encodeURIComponent(params.taskId)}\`, {
+          method: "PATCH",
+          body: JSON.stringify({ status: "done", result: params.result || "Completed by agent" }),
+        });
+        return { content: [{ type: "text", text: \`Completed task \${data.task.id}\` }], details: data };
+      }
+      return { content: [{ type: "text", text: "Invalid action or missing taskId." }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "bnk_brain_query",
+    label: "Query Brain DB",
+    description:
+      "Search or query your persistent SQLite + FTS5 brain database (memories, lessons, past episodes/turns, entities). Use BEFORE asking the user to repeat themselves or guessing prior context.",
+    parameters: Type.Object({
+      mode: Type.Union(
+        [Type.Literal("fts"), Type.Literal("sql"), Type.Literal("schema"), Type.Literal("stats")],
+        { description: "fts = full-text BM25 search, sql = read-only SELECT, schema = table schema, stats = row counts" }
+      ),
+      query: Type.Optional(Type.String({ description: "Search terms for fts, or read-only SELECT statement for sql" })),
+      table: Type.Optional(Type.String({ description: "Optional filter for fts: memories | lessons | episodes | entities" })),
+      limit: Type.Optional(Type.Number({ description: "Max rows to return (default 10 for fts, 50 for sql)" })),
+    }),
+    async execute(_id, params) {
+      const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/brain/query\`, {
+        method: "POST",
+        body: JSON.stringify(params),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], details: data };
+    },
+  });
+
+  pi.registerTool({
+    name: "bnk_brain_write",
+    label: "Write Brain DB",
+    description:
+      "Store structured long-term knowledge into your SQLite brain database (memories, lessons learned, episode summaries, entities) or delete stale rows.",
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("memory"),
+        Type.Literal("lesson"),
+        Type.Literal("episode"),
+        Type.Literal("entity"),
+        Type.Literal("delete"),
+      ]),
+      category: Type.Optional(Type.String({ description: "For memory: preference | fact | infra | rule | project" })),
+      topic: Type.Optional(Type.String({ description: "Short topic/key for memory" })),
+      content: Type.Optional(Type.String({ description: "Fact or preference text for memory" })),
+      domain: Type.Optional(Type.String({ description: "For lesson: domain such as docker, browser, git, infra" })),
+      triggerPattern: Type.Optional(Type.String({ description: "For lesson: when this lesson applies" })),
+      mistakeOrContext: Type.Optional(Type.String({ description: "For lesson: what went wrong or was tricky" })),
+      takeaway: Type.Optional(Type.String({ description: "For lesson: reusable fix, rule, or recipe" })),
+      skillRef: Type.Optional(Type.String({ description: "Optional related skill name in /pi-agent/skills/" })),
+      title: Type.Optional(Type.String({ description: "For episode: concise task title" })),
+      summary: Type.Optional(Type.String({ description: "For episode: concise outcome summary" })),
+      outcome: Type.Optional(Type.String({ description: "For episode: done | error | partial" })),
+      tags: Type.Optional(Type.String({ description: "Comma-separated tags" })),
+      kind: Type.Optional(Type.String({ description: "For entity: server | repo | service | url | person | credential_ref" })),
+      name: Type.Optional(Type.String({ description: "For entity: unique name" })),
+      attributes: Type.Optional(Type.Record(Type.String(), Type.Any())),
+      notes: Type.Optional(Type.String({ description: "For entity: concise notes (never store raw secrets)" })),
+      table: Type.Optional(Type.String({ description: "For delete: memories | lessons | episodes | entities" })),
+      rowId: Type.Optional(Type.Number({ description: "For delete: numeric row id" })),
+    }),
+    async execute(_id, params) {
+      const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/brain/write\`, {
+        method: "POST",
+        body: JSON.stringify(params),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], details: data };
+    },
+  });
+
+  pi.registerTool({
+    name: "bnk_save_memory",
+    label: "Quick Save Memory",
+    description:
+      "Quick shorthand to save a single durable fact or user preference to brain.db (use pin=true ONLY for critical always-on rules that belong in AGENTS.md; use bnk_brain_write for lessons, entities, or deletes).",
+    parameters: Type.Object({
+      note: Type.String({ description: "Concise fact, preference, or rule to remember" }),
+      category: Type.Optional(Type.String({ description: "preference | fact | infra | rule | project" })),
+      topic: Type.Optional(Type.String({ description: "Short topic label" })),
+      pin: Type.Optional(Type.Boolean({ description: "Only true for critical always-on rules to pin into AGENTS.md" })),
+    }),
+    async execute(_id, params) {
+      const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/brain/write\`, {
+        method: "POST",
+        body: JSON.stringify({
+          action: "memory",
+          category: params.category || "preference",
+          topic: params.topic || "general",
+          content: params.note.trim(),
+        }),
+      });
+      if (params.pin) {
+        const agentsMd = path.join(workspaceDir, "AGENTS.md");
+        const stamp = new Date().toISOString().slice(0, 10);
+        fs.appendFileSync(agentsMd, \`- [\${stamp}] \${params.note.trim()}\\n\`, "utf8");
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: \`Saved to brain.db (id=\${data.id})\${params.pin ? " and pinned to AGENTS.md" : ""}: \${params.note.trim()}\`,
+          },
+        ],
+        details: data,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "bnk_manage_skill",
+    label: "Manage Procedural Skills",
+    description:
+      "Hermes-style procedural skill manager: list, read, create, patch, or delete reusable skills in /pi-agent/skills/<name>/SKILL.md with audit logging.",
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("list"),
+        Type.Literal("read"),
+        Type.Literal("create"),
+        Type.Literal("patch"),
+        Type.Literal("delete"),
+      ]),
+      name: Type.Optional(Type.String({ description: "Lowercase hyphenated skill name (e.g. proxmox-ops)" })),
+      description: Type.Optional(Type.String({ description: "Routing description for create: what it does and when to trigger" })),
+      body: Type.Optional(Type.String({ description: "Markdown body for create" })),
+      oldText: Type.Optional(Type.String({ description: "Exact substring to replace for patch" })),
+      newText: Type.Optional(Type.String({ description: "Replacement text for patch" })),
+      reason: Type.Optional(Type.String({ description: "Short audit note explaining why the skill was created/updated" })),
+    }),
+    async execute(_id, params) {
+      fs.mkdirSync(skillsDir, { recursive: true });
+      const ledgerPath = path.join(skillsDir, ".skill_ledger.jsonl");
+      const logLedger = (entry: Record<string, unknown>) => {
+        try {
+          fs.appendFileSync(ledgerPath, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\\n", "utf8");
+        } catch {}
+      };
+      const safeName = (raw?: string) => {
+        const n = (raw || "").trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+        if (!n) throw new Error("Valid lowercase hyphenated skill name is required");
+        return n;
+      };
+
+      if (params.action === "list") {
+        const names = fs
+          .readdirSync(skillsDir)
+          .filter((d) => !d.startsWith(".") && fs.existsSync(path.join(skillsDir, d, "SKILL.md")));
+        return { content: [{ type: "text", text: JSON.stringify(names, null, 2) }], details: { skills: names } };
+      }
+
+      const name = safeName(params.name);
+      const skillFile = path.join(skillsDir, name, "SKILL.md");
+
+      if (params.action === "read") {
+        if (!fs.existsSync(skillFile)) {
+          return { content: [{ type: "text", text: \`Skill '\${name}' not found.\` }], details: {} };
+        }
+        return { content: [{ type: "text", text: fs.readFileSync(skillFile, "utf8") }], details: { name } };
+      }
+
+      if (params.action === "create") {
+        if (!params.description?.trim() || !params.body?.trim()) {
+          return { content: [{ type: "text", text: "Both description and body are required to create a skill." }], details: {} };
+        }
+        fs.mkdirSync(path.dirname(skillFile), { recursive: true });
+        const content = \`---\\nname: \${name}\\ndescription: \${params.description.trim().replace(/\\n+/g, " ")}\\n---\\n\\n\${params.body.trim()}\\n\`;
+        fs.writeFileSync(skillFile, content, "utf8");
+        logLedger({ action: "create", name, reason: params.reason || "" });
+        return {
+          content: [{ type: "text", text: \`Created skill '\${name}' at \${skillFile}. Call bnk_reload_self so it appears in future system prompts.\` }],
+          details: { name, path: skillFile },
+        };
+      }
+
+      if (params.action === "patch") {
+        if (!fs.existsSync(skillFile)) {
+          return { content: [{ type: "text", text: \`Skill '\${name}' not found.\` }], details: {} };
+        }
+        if (!params.oldText || params.newText === undefined) {
+          return { content: [{ type: "text", text: "oldText and newText are required for patch." }], details: {} };
+        }
+        const cur = fs.readFileSync(skillFile, "utf8");
+        if (!cur.includes(params.oldText)) {
+          return { content: [{ type: "text", text: "oldText not found in SKILL.md. Read the skill first to match exact text." }], details: {} };
+        }
+        fs.writeFileSync(skillFile, cur.replace(params.oldText, params.newText), "utf8");
+        logLedger({ action: "patch", name, reason: params.reason || "" });
+        return { content: [{ type: "text", text: \`Patched skill '\${name}'.\` }], details: { name } };
+      }
+
+      if (params.action === "delete") {
+        if (name.startsWith("bnk-")) {
+          return { content: [{ type: "text", text: "Built-in bnk-* skills cannot be deleted." }], details: {} };
+        }
+        fs.rmSync(path.join(skillsDir, name), { recursive: true, force: true });
+        logLedger({ action: "delete", name, reason: params.reason || "" });
+        return { content: [{ type: "text", text: \`Deleted skill '\${name}'.\` }], details: { name } };
+      }
+
+      return { content: [{ type: "text", text: "Unsupported action." }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "bnk_credentials",
+    label: "Secure Credential Vault",
+    description:
+      "Securely list, request (via a private iOS modal — NEVER stored in chat), or run commands using stored credentials injected only as ephemeral env vars with automatic output redaction.",
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal("list"), Type.Literal("request"), Type.Literal("run")]),
+      key: Type.Optional(Type.String({ description: "For request: lowercase slug, e.g. github, proxmox_api" })),
+      label: Type.Optional(Type.String({ description: "For request: human label shown in secure iOS prompt" })),
+      service: Type.Optional(Type.String({ description: "For request: optional service/domain e.g. github.com" })),
+      reason: Type.Optional(Type.String({ description: "For request: why the agent needs this credential" })),
+      fields: Type.Optional(
+        Type.Array(
+          Type.Object({
+            name: Type.String({ description: "Field key e.g. username, password, token, api_key" }),
+            label: Type.String({ description: "Human label e.g. Username, API Token" }),
+            secret: Type.Optional(Type.Boolean({ description: "True to mask input (default true)" })),
+            placeholder: Type.Optional(Type.String()),
+          })
+        )
+      ),
+      keys: Type.Optional(Type.Array(Type.String(), { description: "For run: credential keys to inject as CRED_<KEY>_<FIELD> env vars" })),
+      command: Type.Optional(Type.String({ description: "For run: bash command executed with ephemeral CRED_* env vars (secrets redacted from output)" })),
+      timeoutMs: Type.Optional(Type.Number({ description: "Optional timeout in ms (default 60000)" })),
+    }),
+    async execute(_id, params) {
+      if (params.action === "list") {
+        const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/credentials\`);
+        return { content: [{ type: "text", text: JSON.stringify(data.credentials, null, 2) }], details: data };
+      }
+      if (params.action === "request") {
+        if (!params.key) {
+          return { content: [{ type: "text", text: "key is required to request a credential." }], details: {} };
+        }
+        const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/credentials/request\`, {
+          method: "POST",
+          body: JSON.stringify({
+            key: params.key,
+            label: params.label || params.key,
+            service: params.service,
+            reason: params.reason,
+            fields: params.fields && params.fields.length > 0
+              ? params.fields
+              : [{ name: "token", label: "Token / Secret", secret: true }],
+          }),
+        });
+        if (data.cancelled) {
+          return { content: [{ type: "text", text: \`User cancelled credential request for '\${params.key}'.\` }], details: data };
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: \`Credential '\${data.credential.key}' saved securely in host vault (fields: \${data.credential.fields.join(", ")}). Use bnk_credentials(action="run", keys=["\${data.credential.key}"], command=...) to use it without exposing secrets.\`,
+            },
+          ],
+          details: data,
+        };
+      }
+      if (params.action === "run") {
+        if (!params.command || !params.keys || params.keys.length === 0) {
+          return { content: [{ type: "text", text: "keys and command are required for action='run'." }], details: {} };
+        }
+        const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/credentials/run\`, {
+          method: "POST",
+          body: JSON.stringify({
+            keys: params.keys,
+            command: params.command,
+            timeoutMs: params.timeoutMs,
+          }),
+        });
+        const out = [
+          \`exitCode: \${data.exitCode}\`,
+          data.stdout ? \`stdout:\\n\${data.stdout}\` : "",
+          data.stderr ? \`stderr:\\n\${data.stderr}\` : "",
+        ]
+          .filter(Boolean)
+          .join("\\n\\n");
+        return { content: [{ type: "text", text: out }], details: data };
+      }
+      return { content: [{ type: "text", text: "Unsupported action." }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "bnk_notify",
+    label: "Send Push Notification",
+    description:
+      "Send a direct iOS push notification to the user's phone (e.g. alert on a new job posting match, completed background check, or urgent error).",
+    parameters: Type.Object({
+      title: Type.Optional(Type.String({ description: "Short notification title (defaults to your agent name)" })),
+      body: Type.String({ description: "Concise notification body shown on lock screen" }),
+    }),
+    async execute(_id, params) {
+      const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/notify\`, {
+        method: "POST",
+        body: JSON.stringify({ title: params.title, body: params.body }),
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: \`Notification sent to \${data.deviceCount} registered device(s).\`,
+          },
+        ],
+        details: data,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "bnk_reload_self",
+    label: "Reload Extensions & Skills",
+    description:
+      "Schedule a graceful reload of this agent's Pi runtime after creating/updating extensions or skills in /pi-agent.",
+    parameters: Type.Object({
+      reason: Type.Optional(Type.String()),
+    }),
+    async execute(_id, params) {
+      await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/reload?deferred=1\`, {
+        method: "POST",
+        body: JSON.stringify({ reason: params.reason || "Self-extension reload" }),
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: "Reload scheduled. Your newly written extensions and skills will be active on the next turn.",
+          },
+        ],
+        details: {},
+      };
+    },
+  });
+}
+`;
+}
+
+function renderAgentsMd(agent: AgentRecord, paths: AgentPaths): string {
+  const isDocker = agent.runtime === "docker";
+  const wsPath = isDocker ? "/workspace" : paths.workspace;
+  const extPath = isDocker ? "/pi-agent/extensions" : paths.extensionsDir;
+  const skillsPath = isDocker ? "/pi-agent/skills" : paths.skillsDir;
+  const brainPath = isDocker ? "/pi-agent/brain.db" : paths.brainDb;
+  const envLine = isDocker
+    ? "Isolated Linux **Docker container** with persistent \`/workspace\` (uploads in \`/workspace/uploads/\`) and \`/pi-agent\`."
+    : `Dedicated host workspace at \`${wsPath}\` (uploads in \`${wsPath}/uploads/\`).`;
+
+  return `# ${agent.name}
+
+${agent.description}
+
+## Role & Goals
+${agent.systemPrompt}
+
+## Built-In Platform Capabilities & Tool Discovery
+Do not wait to be told which tool or skill to use. Before guessing, improvising, or asking the user to do manual work, **inspect your available tools and skills and choose the best fit automatically**:
+- **Skills first (progressive disclosure):** Check the available skills listed in your system prompt (in \`${skillsPath}\`). Whenever a task matches a built-in or custom skill, read its \`SKILL.md\` (via \`read\` or \`bnk_manage_skill(action="read")\`) before acting.
+- **Environment & shell:** ${envLine} You can run commands, edit files, write scripts, and install packages to get work done.
+- **SQLite FTS5 Brain (\`${brainPath}\`):** Use \`bnk_brain_query\` (BM25 \`fts\` or read-only \`sql\`) **before** asking the user to repeat prior context or guessing server/project details. Store durable facts, entities, and lessons with \`bnk_brain_write\` (keep \`AGENTS.md\` pinned memory minimal).
+- **Stealth Web Browser (\`bnk-browse\`):** Built-in stealth Chromium + Playwright with persistent cookies for live JS-rendered pages, forms, and screenshots (see \`bnk-browser\` skill).
+- **Encrypted Credential Vault (\`bnk_credentials\`):** **Never** ask for passwords, tokens, or API keys in chat. Check \`list\`, request via the private iOS modal (\`request\`), and execute with auto-redacted ephemeral env vars (\`run\`).
+- **Continuous Learning & Self-Extension:** After non-trivial fixes or user corrections, record a concise lesson in \`brain.db\`, promote repeatable workflows into skills via \`bnk_manage_skill\`, or add permanent TypeScript tools in \`${extPath}\` + \`bnk_reload_self\`.
+- **Scheduling & Notifications:** Use \`bnk_manage_cron\` for recurring LLM prompt automations, container \`cron\` for lightweight shell-only jobs, and \`bnk_notify\` whenever an important background result should ping the user's phone.
+- **Autonomy & Follow-Ups:** Make routine decisions yourself. Use \`ask_user\` only when genuinely blocked by an ambiguous requirement, irreversible decision, or missing user preference.
+
+Keep replies crisp and mobile-friendly unless the user asks for full detail.
+
+## Memory
+`;
+}
+
+export class Store {
+  readonly dataDir: string;
+  readonly defaultRuntime: AgentRuntimeMode;
+  private readonly getDockerInferenceProxy?: () => { baseUrl: string; apiKey: string } | null;
+  private inference: InferenceConfig;
+  private agents: AgentRecord[];
+  private crons: CronJob[];
+  private tasks: TaskItem[];
+  private pushTokens: Set<string>;
+
+  constructor(dataDir: string, options: StoreOptions = {}) {
+    this.dataDir = dataDir;
+    this.defaultRuntime = options.defaultRuntime ?? "docker";
+    this.getDockerInferenceProxy = options.getDockerInferenceProxy;
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.inference = this.loadInitialInferenceConfig();
+    this.agents = readJson<AgentRecord[]>(this.file("agents.json"), []);
+    this.crons = readJson<CronJob[]>(this.file("crons.json"), []);
+    this.tasks = readJson<TaskItem[]>(this.file("tasks.json"), []);
+    this.pushTokens = new Set(readJson<string[]>(this.file("push-tokens.json"), []));
+
+    if (this.agents.length === 0) {
+      this.createAgent({
+        name: "Hermes",
+        description: "General-purpose personal assistant.",
+        symbol: "sparkles",
+        color: "#0A84FF",
+        systemPrompt:
+          "You are Hermes, the user's personal assistant. Be proactive, resourceful, and concise—figure out what needs doing and get it done cleanly.",
+        model: this.defaultQualifiedModel(),
+        thinkingLevel: "off",
+        runtime: this.defaultRuntime,
+      });
+    } else {
+      let migrated = false;
+      for (const agent of this.agents) {
+        if (!agent.runtime) {
+          agent.runtime = this.defaultRuntime;
+          migrated = true;
+          this.syncAgentsMd(agent);
+        }
+        this.ensureAgentFilesystem(agent);
+      }
+      if (migrated) this.saveAgents();
+    }
+
+    // Recompute nextRunAt on boot for enabled crons
+    for (const cron of this.crons) {
+      try {
+        cron.nextRunAt = cron.enabled ? computeNextRun(cron.schedule) : null;
+      } catch {
+        cron.nextRunAt = null;
+      }
+    }
+    this.saveCrons();
+  }
+
+  private file(name: string): string {
+    return path.join(this.dataDir, name);
+  }
+
+  private loadInitialInferenceConfig(): InferenceConfig {
+    const saved = readJson<InferenceConfig | null>(this.file("inference.json"), null);
+    if (saved) return saved;
+
+    // Auto-bootstrap from ~/.pi/agent/models.json if present so local home server works out of the box.
+    const hostModelsPath = path.join(os.homedir(), ".pi", "agent", "models.json");
+    const hostModels = readJson<PiModelsFile | null>(hostModelsPath, null);
+    if (hostModels?.providers) {
+      const entries = Object.entries(hostModels.providers);
+      if (entries.length > 0) {
+        const [provider, cfg] = entries[0];
+        const models: ModelConfig[] =
+          cfg.models && cfg.models.length > 0
+            ? cfg.models
+            : [{ id: "Qwen4-35B-A3B", contextWindow: 262144, maxTokens: 65536, input: ["text", "image"] }];
+        const defaultModel =
+          models.find((m) => m.id === "Qwen4-35B-A3B")?.id ?? models[0].id;
+        const bootstrapped: InferenceConfig = {
+          provider,
+          baseUrl: process.env.BNK_LOCAL_API_URL || cfg.baseUrl || "http://127.0.0.1:8080/v1",
+          api: cfg.api || "openai-completions",
+          apiKey: process.env.BNK_LOCAL_API_KEY || cfg.apiKey || "",
+          defaultModel,
+          models,
+        };
+        writeJsonAtomic(this.file("inference.json"), bootstrapped);
+        return bootstrapped;
+      }
+    }
+
+    const fallback: InferenceConfig = {
+      provider: "my-local-api",
+      baseUrl: process.env.BNK_LOCAL_API_URL || "http://127.0.0.1:8080/v1",
+      api: "openai-completions",
+      apiKey: process.env.BNK_LOCAL_API_KEY || "",
+      defaultModel: process.env.BNK_DEFAULT_MODEL || "local-model",
+      models: [
+        {
+          id: process.env.BNK_DEFAULT_MODEL || "local-model",
+          contextWindow: 131072,
+          maxTokens: 32768,
+          input: ["text", "image"],
+        },
+      ],
+    };
+    writeJsonAtomic(this.file("inference.json"), fallback);
+    return fallback;
+  }
+
+  defaultQualifiedModel(): string {
+    return `${this.inference.provider}/${this.inference.defaultModel}`;
+  }
+
+  getInferenceConfig(): InferenceConfig {
+    return { ...this.inference, models: [...this.inference.models] };
+  }
+
+  getPublicInferenceConfig(): Omit<InferenceConfig, "apiKey"> & { hasApiKey: boolean; apiKeyPreview: string } {
+    const key = this.inference.apiKey;
+    return {
+      provider: this.inference.provider,
+      baseUrl: this.inference.baseUrl,
+      api: this.inference.api,
+      defaultModel: this.inference.defaultModel,
+      models: [...this.inference.models],
+      hasApiKey: Boolean(key),
+      apiKeyPreview: key ? `${key.slice(0, 6)}...${key.slice(-4)}` : "",
+    };
+  }
+
+  updateInferenceConfig(patch: Partial<InferenceConfig>): InferenceConfig {
+    const next: InferenceConfig = {
+      ...this.inference,
+      ...patch,
+      apiKey:
+        patch.apiKey !== undefined && patch.apiKey !== ""
+          ? patch.apiKey
+          : this.inference.apiKey,
+      models: patch.models && patch.models.length > 0 ? patch.models : this.inference.models,
+    };
+    this.inference = next;
+    writeJsonAtomic(this.file("inference.json"), this.inference);
+    for (const agent of this.agents) {
+      this.syncAgentPiConfig(agent);
+    }
+    return this.getInferenceConfig();
+  }
+
+  getAgentPaths(agentId: string): AgentPaths {
+    const root = path.join(this.dataDir, "agents", agentId);
+    const workspace = path.join(root, "workspace");
+    const agentDir = path.join(root, "agent-dir");
+    return {
+      root,
+      workspace,
+      agentDir,
+      extensionsDir: path.join(agentDir, "extensions"),
+      skillsDir: path.join(agentDir, "skills"),
+      sessionsDir: path.join(root, "sessions"),
+      agentsMd: path.join(workspace, "AGENTS.md"),
+      messagesFile: path.join(root, "messages.json"),
+      uploadsDir: path.join(root, "uploads"),
+      brainDb: path.join(agentDir, "brain.db"),
+    };
+  }
+
+  syncAgentPiConfig(agent: AgentRecord): void {
+    const paths = this.getAgentPaths(agent.id);
+    fs.mkdirSync(paths.agentDir, { recursive: true });
+    fs.mkdirSync(paths.extensionsDir, { recursive: true });
+    fs.mkdirSync(paths.skillsDir, { recursive: true });
+    fs.mkdirSync(paths.sessionsDir, { recursive: true });
+    fs.mkdirSync(paths.workspace, { recursive: true });
+
+    const proxy = agent.runtime === "docker" ? this.getDockerInferenceProxy?.() : null;
+    const baseUrl = proxy ? proxy.baseUrl : this.inference.baseUrl;
+    const apiKey = proxy ? proxy.apiKey : this.inference.apiKey || "local-no-key";
+
+    const modelsPayload = {
+      $schema: "https://pi.dev/schemas/models.schema.json",
+      providers: {
+        [this.inference.provider]: {
+          baseUrl,
+          api: this.inference.api,
+          apiKey,
+          models: this.inference.models,
+        },
+      },
+    };
+    writeJsonAtomic(path.join(paths.agentDir, "models.json"), modelsPayload);
+
+    const settingsPath = path.join(paths.agentDir, "settings.json");
+    if (!fs.existsSync(settingsPath)) {
+      writeJsonAtomic(settingsPath, {
+        enableInstallTelemetry: false,
+        defaultProjectTrust: "trust",
+        compaction: {
+          enabled: true,
+          reserveTokens: 32768,
+          keepRecentTokens: 24000,
+        },
+      });
+    }
+
+    // Always keep built-in extensions and skills up to date.
+    fs.writeFileSync(path.join(paths.extensionsDir, "bnk-bridge.ts"), renderBnkBridgeExtension(), "utf8");
+    syncDefaultExtensions(paths.extensionsDir, agent.disabledExtensions || []);
+    syncDefaultSkills(paths.skillsDir);
+  }
+
+  private syncAgentsMd(agent: AgentRecord): void {
+    const paths = this.getAgentPaths(agent.id);
+    let existingMemory = "";
+    if (fs.existsSync(paths.agentsMd)) {
+      const current = fs.readFileSync(paths.agentsMd, "utf8");
+      const marker = "\n## Memory\n";
+      const idx = current.indexOf(marker);
+      if (idx !== -1) {
+        existingMemory = current.slice(idx + marker.length);
+      }
+    }
+    const next = renderAgentsMd(agent, paths) + existingMemory;
+    fs.mkdirSync(paths.workspace, { recursive: true });
+    fs.writeFileSync(paths.agentsMd, next, "utf8");
+  }
+
+  ensureAgentFilesystem(agent: AgentRecord): AgentPaths {
+    const paths = this.getAgentPaths(agent.id);
+    this.syncAgentPiConfig(agent);
+    this.syncAgentsMd(agent);
+    openBrain(paths.brainDb);
+    return paths;
+  }
+
+  listAgents(): AgentRecord[] {
+    return [...this.agents].sort((a, b) =>
+      (b.lastActivityAt || b.updatedAt).localeCompare(a.lastActivityAt || a.updatedAt)
+    );
+  }
+
+  getAgent(id: string): AgentRecord | undefined {
+    return this.agents.find((a) => a.id === id);
+  }
+
+  createAgent(input: {
+    name: string;
+    description?: string;
+    symbol?: string;
+    color?: string;
+    systemPrompt?: string;
+    model?: string;
+    thinkingLevel?: ThinkingLevel;
+    tools?: string;
+    runtime?: AgentRuntimeMode;
+  }): AgentRecord {
+    const now = new Date().toISOString();
+    const agent: AgentRecord = {
+      id: slugId("agent", input.name),
+      name: input.name.trim(),
+      description: input.description?.trim() || "Personal assistant.",
+      symbol: input.symbol || "cpu",
+      color: input.color || "#0A84FF",
+      systemPrompt:
+        input.systemPrompt?.trim() ||
+        `You are ${input.name.trim()}. Focus on the user's goals and communicate clearly.`,
+      model: input.model?.trim() || this.defaultQualifiedModel(),
+      thinkingLevel: input.thinkingLevel || "off",
+      tools: input.tools?.trim() || "read,bash,edit,write,grep,find,ls",
+      runtime: input.runtime || this.defaultRuntime,
+      createdAt: now,
+      updatedAt: now,
+      lastActivityAt: now,
+    };
+    this.agents.push(agent);
+    this.saveAgents();
+    this.ensureAgentFilesystem(agent);
+    return agent;
+  }
+
+  updateAgent(
+    id: string,
+    patch: Partial<
+      Pick<
+        AgentRecord,
+        | "name"
+        | "description"
+        | "symbol"
+        | "color"
+        | "systemPrompt"
+        | "model"
+        | "thinkingLevel"
+        | "tools"
+        | "runtime"
+        | "lastMessagePreview"
+        | "lastActivityAt"
+      >
+    >
+  ): AgentRecord | undefined {
+    const idx = this.agents.findIndex((a) => a.id === id);
+    if (idx === -1) return undefined;
+    if (patch.name !== undefined && !patch.name.trim()) {
+      throw new Error("Agent name cannot be empty");
+    }
+    const prev = this.agents[idx];
+    const updated: AgentRecord = {
+      ...prev,
+      ...patch,
+      name: patch.name !== undefined ? patch.name.trim() : prev.name,
+      description: patch.description !== undefined ? patch.description.trim() : prev.description,
+      tools: patch.tools !== undefined ? patch.tools.trim() : prev.tools,
+      updatedAt: new Date().toISOString(),
+    };
+    this.agents[idx] = updated;
+    this.saveAgents();
+    if (
+      patch.name !== undefined ||
+      patch.description !== undefined ||
+      patch.systemPrompt !== undefined ||
+      patch.runtime !== undefined
+    ) {
+      this.syncAgentsMd(updated);
+    }
+    if (patch.runtime !== undefined) {
+      this.syncAgentPiConfig(updated);
+    }
+    return updated;
+  }
+
+  deleteAgent(id: string): boolean {
+    const idx = this.agents.findIndex((a) => a.id === id);
+    if (idx === -1) return false;
+    this.agents.splice(idx, 1);
+    this.saveAgents();
+    this.crons = this.crons.filter((c) => c.agentId !== id);
+    this.saveCrons();
+    this.tasks = this.tasks.filter((t) => t.agentId !== id);
+    this.saveTasks();
+    const paths = this.getAgentPaths(id);
+    closeBrain(paths.brainDb);
+    fs.rmSync(paths.root, { recursive: true, force: true });
+    return true;
+  }
+
+  private saveAgents(): void {
+    writeJsonAtomic(this.file("agents.json"), this.agents);
+  }
+
+  private externalizeMessageImages(agentId: string, msg: ChatMessage): { msg: ChatMessage; changed: boolean } {
+    if (!msg.images || msg.images.length === 0) return { msg, changed: false };
+    const paths = this.getAgentPaths(agentId);
+    let changed = false;
+    const nextImages = msg.images.map((img) => {
+      if (!img.data) return img;
+      fs.mkdirSync(paths.uploadsDir, { recursive: true });
+      const ext =
+        img.mimeType === "image/png"
+          ? "png"
+          : img.mimeType === "image/webp"
+          ? "webp"
+          : img.mimeType === "image/gif"
+          ? "gif"
+          : "jpg";
+      const fileName = `${crypto.randomUUID()}.${ext}`;
+      const filePath = path.join(paths.uploadsDir, fileName);
+      fs.writeFileSync(filePath, Buffer.from(img.data, "base64"));
+      changed = true;
+      return {
+        type: "image" as const,
+        mimeType: img.mimeType,
+        url: `/api/agents/${encodeURIComponent(agentId)}/uploads/${fileName}`,
+      };
+    });
+    return {
+      msg: changed ? { ...msg, images: nextImages } : msg,
+      changed,
+    };
+  }
+
+  getUploadPath(agentId: string, fileName: string): string | null {
+    const safe = path.basename(fileName);
+    if (!safe || safe !== fileName || safe.startsWith(".")) return null;
+    const full = path.join(this.getAgentPaths(agentId).uploadsDir, safe);
+    return fs.existsSync(full) ? full : null;
+  }
+
+  saveWorkspaceFiles(agentId: string, files: FileAttachment[]): FileAttachment[] {
+    const agent = this.getAgent(agentId);
+    const paths = this.getAgentPaths(agentId);
+    const dir = path.join(paths.workspace, "uploads");
+    fs.mkdirSync(dir, { recursive: true });
+    const isDocker = (agent?.runtime ?? this.defaultRuntime) === "docker";
+
+    return files
+      .filter((f) => f && typeof f.name === "string" && typeof f.data === "string" && f.data.length > 0)
+      .map((f) => {
+        const rawBase = path.basename(f.name).replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+/, "");
+        const base = rawBase || `file-${crypto.randomBytes(3).toString("hex")}`;
+        const ext = path.extname(base);
+        const stem = ext ? base.slice(0, -ext.length) : base;
+        let finalName = base;
+        if (fs.existsSync(path.join(dir, finalName))) {
+          finalName = `${stem}-${crypto.randomBytes(2).toString("hex")}${ext}`;
+        }
+        const hostPath = path.join(dir, finalName);
+        const buf = Buffer.from(f.data!, "base64");
+        fs.writeFileSync(hostPath, buf);
+        return {
+          name: f.name,
+          mimeType: f.mimeType || "application/octet-stream",
+          size: buf.length,
+          path: isDocker ? `/workspace/uploads/${finalName}` : hostPath,
+        };
+      });
+  }
+
+  getMessages(agentId: string): ChatMessage[] {
+    const paths = this.getAgentPaths(agentId);
+    const messages = readJson<ChatMessage[]>(paths.messagesFile, []);
+    let migrated = false;
+    const next = messages.map((m) => {
+      const res = this.externalizeMessageImages(agentId, m);
+      if (res.changed) migrated = true;
+      return res.msg;
+    });
+    if (migrated) {
+      writeJsonAtomic(paths.messagesFile, next);
+    }
+    return next;
+  }
+
+  appendMessage(agentId: string, msg: ChatMessage): ChatMessage {
+    const paths = this.getAgentPaths(agentId);
+    const storedMsg = this.externalizeMessageImages(agentId, msg).msg;
+    const messages = this.getMessages(agentId);
+    // Keep last 400 messages per agent to bound JSON size on mobile sync.
+    messages.push(storedMsg);
+    const trimmed = messages.length > 400 ? messages.slice(-400) : messages;
+    writeJsonAtomic(paths.messagesFile, trimmed);
+    const preview = (storedMsg.text || (storedMsg.toolCalls?.length ? `Used ${storedMsg.toolCalls[0].name}` : ""))
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 110);
+    this.updateAgent(agentId, {
+      lastMessagePreview: preview || undefined,
+      lastActivityAt: new Date(storedMsg.timestamp).toISOString(),
+    });
+    return storedMsg;
+  }
+
+  clearMessages(agentId: string): void {
+    const paths = this.getAgentPaths(agentId);
+    writeJsonAtomic(paths.messagesFile, []);
+    this.updateAgent(agentId, { lastMessagePreview: undefined });
+  }
+
+  readContainerCrontab(agentId: string): Array<{ schedule: string; command: string; raw: string }> {
+    const paths = this.getAgentPaths(agentId);
+    const file = path.join(paths.agentDir, "crontab.txt");
+    if (!fs.existsSync(file)) return [];
+    const text = fs.readFileSync(file, "utf8");
+    const entries: Array<{ schedule: string; command: string; raw: string }> = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(line)) continue;
+      if (line.startsWith("@")) {
+        const m = line.match(/^(@\S+)\s+(.+)$/);
+        if (m) entries.push({ schedule: m[1], command: m[2].trim(), raw: line });
+        continue;
+      }
+      const m = line.match(/^(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+(.+)$/);
+      if (m) entries.push({ schedule: m[1], command: m[2].trim(), raw: line });
+    }
+    return entries;
+  }
+
+  setBuiltInExtensionEnabled(agentId: string, extId: string, enabled: boolean): AgentRecord | undefined {
+    const idx = this.agents.findIndex((a) => a.id === agentId);
+    if (idx === -1) return undefined;
+    const valid = DEFAULT_BNK_EXTENSIONS.find((e) => e.id === extId || e.fileName === extId);
+    if (!valid) {
+      throw new Error(`Unknown built-in extension: ${extId}`);
+    }
+    const cur = new Set(this.agents[idx].disabledExtensions || []);
+    if (enabled) {
+      cur.delete(valid.id);
+      cur.delete(valid.fileName);
+    } else {
+      cur.add(valid.id);
+    }
+    const updated: AgentRecord = {
+      ...this.agents[idx],
+      disabledExtensions: [...cur],
+      updatedAt: new Date().toISOString(),
+    };
+    this.agents[idx] = updated;
+    this.saveAgents();
+    this.syncAgentPiConfig(updated);
+    return updated;
+  }
+
+  listAgentPackages(agentId: string): string[] {
+    const paths = this.getAgentPaths(agentId);
+    const settingsPath = path.join(paths.agentDir, "settings.json");
+    if (!fs.existsSync(settingsPath)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+        packages?: Array<string | { source?: string }>;
+      };
+      if (!Array.isArray(parsed.packages)) return [];
+      return parsed.packages
+        .map((p) => (typeof p === "string" ? p : typeof p?.source === "string" ? p.source : ""))
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  inspectAgentWorkspace(agentId: string): {
+    extensions: Array<{ name: string; builtIn: boolean; sizeBytes: number }>;
+    builtInExtensions: Array<{
+      id: string;
+      fileName: string;
+      label: string;
+      description: string;
+      enabled: boolean;
+    }>;
+    packages: string[];
+    skills: string[];
+    files: string[];
+    memory: string;
+    brainStats: BrainStats;
+    containerCrontab: Array<{ schedule: string; command: string; raw: string }>;
+  } {
+    const agent = this.getAgent(agentId);
+    const disabled = new Set(agent?.disabledExtensions || []);
+    const paths = this.getAgentPaths(agentId);
+    const extensions: Array<{ name: string; builtIn: boolean; sizeBytes: number }> = [];
+    if (fs.existsSync(paths.extensionsDir)) {
+      for (const entry of fs.readdirSync(paths.extensionsDir)) {
+        const full = path.join(paths.extensionsDir, entry);
+        const st = fs.statSync(full);
+        extensions.push({
+          name: entry,
+          builtIn: BUILT_IN_EXTENSION_FILES.has(entry),
+          sizeBytes: st.isFile() ? st.size : 0,
+        });
+      }
+    }
+    const builtInExtensions = DEFAULT_BNK_EXTENSIONS.map((e) => ({
+      id: e.id,
+      fileName: e.fileName,
+      label: e.label,
+      description: e.description,
+      enabled: !disabled.has(e.id) && !disabled.has(e.fileName),
+    }));
+    const packages = this.listAgentPackages(agentId);
+    const skills = fs.existsSync(paths.skillsDir)
+      ? fs.readdirSync(paths.skillsDir).filter((s) => !s.startsWith("."))
+      : [];
+    const files = fs.existsSync(paths.workspace)
+      ? fs.readdirSync(paths.workspace).filter((f) => !f.startsWith("."))
+      : [];
+    const memory = fs.existsSync(paths.agentsMd) ? fs.readFileSync(paths.agentsMd, "utf8") : "";
+    const brainStats = getBrainStats(paths.brainDb);
+    const containerCrontab = this.readContainerCrontab(agentId);
+    return {
+      extensions,
+      builtInExtensions,
+      packages,
+      skills,
+      files,
+      memory,
+      brainStats,
+      containerCrontab,
+    };
+  }
+
+  // --- Crons ---
+  listCrons(agentId?: string): CronJob[] {
+    const list = agentId ? this.crons.filter((c) => c.agentId === agentId) : [...this.crons];
+    return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  getCron(id: string): CronJob | undefined {
+    return this.crons.find((c) => c.id === id);
+  }
+
+  createCron(input: {
+    agentId: string;
+    name: string;
+    schedule: string;
+    prompt: string;
+    enabled?: boolean;
+  }): CronJob {
+    const nextRunAt = computeNextRun(input.schedule);
+    const enabled = input.enabled ?? true;
+    const cron: CronJob = {
+      id: slugId("cron", input.name),
+      agentId: input.agentId,
+      name: input.name.trim(),
+      schedule: input.schedule.trim(),
+      prompt: input.prompt.trim(),
+      enabled,
+      createdAt: new Date().toISOString(),
+      nextRunAt: enabled ? nextRunAt : null,
+      history: [],
+    };
+    this.crons.push(cron);
+    this.saveCrons();
+    return cron;
+  }
+
+  updateCron(
+    id: string,
+    patch: Partial<Pick<CronJob, "name" | "schedule" | "prompt" | "enabled" | "agentId">>
+  ): CronJob | undefined {
+    const idx = this.crons.findIndex((c) => c.id === id);
+    if (idx === -1) return undefined;
+    const merged: CronJob = { ...this.crons[idx], ...patch };
+    const next = computeNextRun(merged.schedule);
+    merged.nextRunAt = merged.enabled ? next : null;
+    this.crons[idx] = merged;
+    this.saveCrons();
+    return merged;
+  }
+
+  recordCronRun(
+    id: string,
+    run: { startedAt: string; finishedAt: string; status: "ok" | "error"; output: string }
+  ): CronJob | undefined {
+    const cron = this.crons.find((c) => c.id === id);
+    if (!cron) return undefined;
+    cron.lastRunAt = run.finishedAt;
+    cron.lastStatus = run.status;
+    cron.lastOutput = run.output.slice(0, 2000);
+    cron.history = [run, ...cron.history].slice(0, 20);
+    try {
+      cron.nextRunAt = cron.enabled ? computeNextRun(cron.schedule) : null;
+    } catch {
+      cron.nextRunAt = null;
+    }
+    this.saveCrons();
+    return cron;
+  }
+
+  deleteCron(id: string): boolean {
+    const idx = this.crons.findIndex((c) => c.id === id);
+    if (idx === -1) return false;
+    this.crons.splice(idx, 1);
+    this.saveCrons();
+    return true;
+  }
+
+  private saveCrons(): void {
+    writeJsonAtomic(this.file("crons.json"), this.crons);
+  }
+
+  // --- Tasks ---
+  listTasks(agentId?: string): TaskItem[] {
+    const list = agentId ? this.tasks.filter((t) => t.agentId === agentId) : [...this.tasks];
+    return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  getTask(id: string): TaskItem | undefined {
+    return this.tasks.find((t) => t.id === id);
+  }
+
+  createTask(input: { agentId: string; title: string; prompt: string }): TaskItem {
+    const now = new Date().toISOString();
+    const task: TaskItem = {
+      id: slugId("task", input.title),
+      agentId: input.agentId,
+      title: input.title.trim(),
+      prompt: input.prompt.trim(),
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.tasks.push(task);
+    this.saveTasks();
+    return task;
+  }
+
+  updateTask(
+    id: string,
+    patch: Partial<Pick<TaskItem, "title" | "prompt" | "status" | "result" | "completedAt">>
+  ): TaskItem | undefined {
+    const idx = this.tasks.findIndex((t) => t.id === id);
+    if (idx === -1) return undefined;
+    const updated: TaskItem = {
+      ...this.tasks[idx],
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    if ((patch.status === "done" || patch.status === "failed") && !updated.completedAt) {
+      updated.completedAt = updated.updatedAt;
+    }
+    this.tasks[idx] = updated;
+    this.saveTasks();
+    return updated;
+  }
+
+  deleteTask(id: string): boolean {
+    const idx = this.tasks.findIndex((t) => t.id === id);
+    if (idx === -1) return false;
+    this.tasks.splice(idx, 1);
+    this.saveTasks();
+    return true;
+  }
+
+  private saveTasks(): void {
+    writeJsonAtomic(this.file("tasks.json"), this.tasks);
+  }
+
+  // --- Push Tokens ---
+  addPushToken(token: string): void {
+    if (!token.trim()) return;
+    this.pushTokens.add(token.trim());
+    writeJsonAtomic(this.file("push-tokens.json"), [...this.pushTokens]);
+  }
+
+  getPushTokens(): string[] {
+    return [...this.pushTokens];
+  }
+}

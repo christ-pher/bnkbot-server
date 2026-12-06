@@ -1,0 +1,17 @@
+node_modules/
+data/
+dist/
+.env
+.env.*
+*.log
+*.p8
+*.p12
+*.pem
+*.key
+*.mobileprovision
+vault.enc
+.vault.key
+brain.db
+brain.db-shm
+brain.db-wal
+.DS_Store

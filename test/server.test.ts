@@ -1,0 +1,480 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import WebSocket from "ws";
+import {
+  closeBrain,
+  deleteBrainRow,
+  getBrainStats,
+  openBrain,
+  recordEpisode,
+  recordLesson,
+  runReadOnlyBrainSql,
+  searchBrainFts,
+  upsertEntity,
+  upsertMemory,
+} from "../src/brain.ts";
+import { computeNextRun, matchesCron } from "../src/cron.ts";
+import { getContainerState, getDockerStatus } from "../src/docker.ts";
+import { createBnkServer } from "../src/index.ts";
+import { LfLineSplitter } from "../src/pi-runtime.ts";
+import { CredentialVault, redactSecrets } from "../src/vault.ts";
+
+test("cron parser matches schedules and computes next runs", () => {
+  assert.equal(matchesCron("30 8 * * 1-5", new Date("2026-12-07T08:30:00")), true); // Monday
+  assert.equal(matchesCron("30 8 * * 1-5", new Date("2026-12-06T08:30:00")), false); // Sunday
+  assert.equal(matchesCron("*/15 * * * *", new Date("2026-12-07T10:45:00")), true);
+  assert.equal(matchesCron("*/15 * * * *", new Date("2026-12-07T10:44:00")), false);
+
+  const next = computeNextRun("0 9 * * *", new Date("2026-12-07T08:15:00Z"));
+  assert.ok(next);
+  assert.equal(new Date(next).getMinutes(), 0);
+  assert.throws(() => computeNextRun("bad cron"));
+});
+
+test("LF line splitter preserves Unicode line separators inside JSON strings", () => {
+  const splitter = new LfLineSplitter();
+  const payload = JSON.stringify({ text: "hello\u2028world\u2029!" });
+  const lines = splitter.push(payload.slice(0, 10));
+  assert.deepEqual(lines, []);
+  const lines2 = splitter.push(payload.slice(10) + "\r\n{\"ok\":true}\n");
+  assert.equal(lines2.length, 2);
+  assert.equal(JSON.parse(lines2[0]).text, "hello\u2028world\u2029!");
+  assert.equal(JSON.parse(lines2[1]).ok, true);
+});
+
+test("SQLite FTS5 brain stores, searches, queries read-only SQL, and cleans up rows", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-brain-test-"));
+  const dbPath = path.join(tmpDir, "brain.db");
+  try {
+    openBrain(dbPath);
+    const mem = upsertMemory(dbPath, {
+      category: "preference",
+      topic: "Proxmox VM network layout",
+      content: "Proxmox host runs on VLAN 20 at 192.0.2.10 with Tailscale subnet routing.",
+      confidence: 0.95,
+    });
+    const lesson = recordLesson(dbPath, {
+      domain: "pi-extensions",
+      triggerPattern: "pi --tools allowlist hid custom extension tools",
+      mistakeOrContext: "Used --tools read,bash instead of additive --tools +grep,+find,+ls",
+      takeaway: "Always pass additive +tool syntax when loading extensions",
+      skillRef: "bnk-self-extend",
+    });
+    recordEpisode(dbPath, {
+      title: "Disk usage check",
+      userPrompt: "Check disk usage on Proxmox",
+      summary: "Verified NVMe pool at 42% utilization.",
+      outcome: "success",
+      toolsUsed: ["bash"],
+    });
+    upsertEntity(dbPath, {
+      name: "proxmox-main",
+      kind: "server",
+      attributes: { ip: "192.0.2.10", os: "Debian" },
+      notes: "Primary virtualization node",
+    });
+
+    const stats = getBrainStats(dbPath);
+    assert.equal(stats.memories, 1);
+    assert.equal(stats.lessons, 1);
+    assert.equal(stats.episodes, 1);
+    assert.equal(stats.entities, 1);
+    assert.ok(stats.dbSizeBytes > 0);
+
+    const hits = searchBrainFts(dbPath, "Proxmox VLAN", { limit: 5 });
+    assert.ok(hits.length >= 1);
+    assert.ok(hits.some((h) => h.title.includes("Proxmox")));
+
+    const sqlRows = runReadOnlyBrainSql(dbPath, "SELECT name, kind FROM entities WHERE kind = 'server'");
+    assert.equal(sqlRows.length, 1);
+    assert.equal(sqlRows[0].name, "proxmox-main");
+
+    // Mutating SQL must be rejected
+    assert.throws(() => runReadOnlyBrainSql(dbPath, "DELETE FROM memories"));
+    assert.throws(() => runReadOnlyBrainSql(dbPath, "DROP TABLE lessons"));
+
+    assert.equal(deleteBrainRow(dbPath, "memories", mem.id), true);
+    assert.equal(deleteBrainRow(dbPath, "lessons", lesson.id), true);
+    const afterStats = getBrainStats(dbPath);
+    assert.equal(afterStats.memories, 0);
+    assert.equal(afterStats.lessons, 0);
+  } finally {
+    closeBrain(dbPath);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("AES-256-GCM credential vault encrypts at rest, injects env vars, and redacts secrets", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-vault-test-"));
+  try {
+    const vault = new CredentialVault(tmpDir);
+    vault.setCredential("agent-1", {
+      key: "github",
+      label: "GitHub PAT",
+      service: "github.com",
+      fields: { token: "tok_example_secret_987654321", username: "octocat" },
+    });
+
+    // Disk file must NOT contain plaintext secret
+    const encPath = path.join(tmpDir, "agents", "agent-1", "vault.enc");
+    const rawDisk = fs.readFileSync(encPath, "utf8");
+    assert.equal(rawDisk.includes("tok_example_secret_987654321"), false);
+    assert.equal(rawDisk.includes("octocat"), false);
+
+    // Metadata listing omits values
+    const meta = vault.listMetadata("agent-1");
+    assert.equal(meta.length, 1);
+    assert.equal(meta[0].key, "github");
+    assert.deepEqual(meta[0].fields.sort(), ["token", "username"]);
+    assert.equal(JSON.stringify(meta).includes("tok_example_secret_987654321"), false);
+
+    // Resolve for exec maps env vars and collects secret strings
+    const resolved = vault.resolveForExec("agent-1", ["github"]);
+    assert.equal(resolved.envVars.CRED_GITHUB_TOKEN, "tok_example_secret_987654321");
+    assert.equal(resolved.envVars.CRED_GITHUB_USERNAME, "octocat");
+    assert.ok(resolved.secretValues.includes("tok_example_secret_987654321"));
+
+    // Redaction strips raw, URL-encoded, and base64 forms
+    const b64 = Buffer.from("tok_example_secret_987654321", "utf8").toString("base64");
+    const leaked = `raw=tok_example_secret_987654321 b64=${b64}`;
+    const cleaned = redactSecrets(leaked, resolved.secretValues);
+    assert.equal(cleaned.includes("tok_example_secret_987654321"), false);
+    assert.equal(cleaned.includes(b64), false);
+    assert.ok(cleaned.includes("[REDACTED]"));
+
+    assert.equal(vault.deleteCredential("agent-1", "github"), true);
+    assert.equal(vault.listMetadata("agent-1").length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker Pi RPC roundtrip", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-server-test-"));
+  const dockerStatus = getDockerStatus();
+  const app = createBnkServer({
+    port: 0,
+    host: "0.0.0.0",
+    dataDir: tmpDir,
+    authToken: "test-secret",
+    enableCronLoop: false,
+  });
+
+  try {
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    const headers = {
+      authorization: "Bearer test-secret",
+      "content-type": "application/json",
+    };
+
+    // Unauthenticated request blocked on protected endpoints
+    const unauth = await fetch(`${base}/api/agents`);
+    assert.equal(unauth.status, 401);
+
+    // Health endpoint reports Pi + inference config
+    const healthRes = await fetch(`${base}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const health = (await healthRes.json()) as {
+      ok: boolean;
+      piVersion: string;
+      inference: { reachable: boolean; baseUrl: string };
+    };
+    assert.equal(health.ok, true);
+    assert.notEqual(health.piVersion, "unavailable");
+
+    // Default Hermes agent exists with bnk-bridge extension + AGENTS.md
+    const agentsRes = await fetch(`${base}/api/agents`, { headers });
+    const { agents } = (await agentsRes.json()) as { agents: Array<{ id: string; name: string }> };
+    assert.equal(agents.length, 1);
+    assert.equal(agents[0].name, "Hermes");
+
+    const wsInfoRes = await fetch(`${base}/api/agents/${agents[0].id}/workspace`, { headers });
+    const wsInfo = (await wsInfoRes.json()) as {
+      extensions: Array<{ name: string; builtIn: boolean }>;
+      builtInExtensions: Array<{ id: string; enabled: boolean }>;
+      packages: string[];
+      skills: string[];
+      brainStats: { memories: number; lessons: number; episodes: number; entities: number };
+      credentials: Array<{ key: string }>;
+      memory: string;
+    };
+    assert.ok(wsInfo.extensions.some((e) => e.name === "bnk-bridge.ts" && e.builtIn));
+    assert.ok(wsInfo.extensions.some((e) => e.name === "bnk-ask-user.ts" && e.builtIn));
+    assert.ok(wsInfo.extensions.some((e) => e.name === "bnk-safety-gate.ts" && e.builtIn));
+    assert.ok(wsInfo.extensions.some((e) => e.name === "bnk-secret-guard.ts" && e.builtIn));
+    assert.ok(wsInfo.extensions.some((e) => e.name === "bnk-context-guard.ts" && e.builtIn));
+    assert.equal(wsInfo.builtInExtensions.length, 4);
+    assert.ok(wsInfo.builtInExtensions.every((e) => e.enabled));
+    assert.deepEqual(wsInfo.packages, []);
+
+    // Toggle a built-in extension off and back on cleanly
+    const toggleOff = await fetch(`${base}/api/agents/${agents[0].id}/extensions`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ id: "bnk-ask-user", enabled: false }),
+    });
+    assert.equal(toggleOff.status, 200);
+    const offData = (await toggleOff.json()) as {
+      builtInExtensions: Array<{ id: string; enabled: boolean }>;
+    };
+    assert.equal(offData.builtInExtensions.find((e) => e.id === "bnk-ask-user")?.enabled, false);
+    const toggleOn = await fetch(`${base}/api/agents/${agents[0].id}/extensions`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ id: "bnk-ask-user", enabled: true }),
+    });
+    assert.equal(toggleOn.status, 200);
+    assert.ok(wsInfo.memory.includes("bnk_brain_query"));
+    assert.ok(wsInfo.skills.includes("bnk-brain"));
+    assert.ok(wsInfo.skills.includes("bnk-browser"));
+    assert.ok(wsInfo.skills.includes("bnk-learning"));
+    assert.ok(wsInfo.skills.includes("bnk-credentials"));
+    assert.equal(wsInfo.brainStats.memories, 0);
+    assert.deepEqual(wsInfo.credentials, []);
+
+    // Brain HTTP API write + FTS query
+    const brainWriteRes = await fetch(`${base}/api/agents/${agents[0].id}/brain/write`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "memory",
+        category: "fact",
+        topic: "NAS Backup Path",
+        content: "Backups go to /mnt/nas/backups nightly.",
+      }),
+    });
+    assert.equal(brainWriteRes.status, 200);
+    const brainQueryRes = await fetch(`${base}/api/agents/${agents[0].id}/brain/query`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ mode: "fts", query: "NAS backup" }),
+    });
+    assert.equal(brainQueryRes.status, 200);
+    const brainQueryData = (await brainQueryRes.json()) as { hits: Array<{ title: string }> };
+    assert.ok(brainQueryData.hits.some((r) => r.title === "NAS Backup Path"));
+
+    // Vault HTTP API save + list metadata + delete (never returns secret values)
+    const credSaveRes = await fetch(`${base}/api/agents/${agents[0].id}/credentials`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        key: "demo_api",
+        label: "Demo API Key",
+        fields: { token: "tok_secret_value_12345" },
+      }),
+    });
+    assert.equal(credSaveRes.status, 201);
+    const credListRes = await fetch(`${base}/api/agents/${agents[0].id}/credentials`, { headers });
+    const credListText = await credListRes.text();
+    assert.ok(credListText.includes("demo_api"));
+    assert.equal(credListText.includes("tok_secret_value_12345"), false);
+    const credDelRes = await fetch(`${base}/api/agents/${agents[0].id}/credentials/demo_api`, {
+      method: "DELETE",
+      headers,
+    });
+    assert.equal(credDelRes.status, 200);
+
+    // Create, rename/edit (preserving AGENTS.md memory), and delete a secondary agent
+    const createdRes = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "Ops Bot", description: "Initial desc" }),
+    });
+    assert.equal(createdRes.status, 201);
+    const { agent: opsAgent } = (await createdRes.json()) as { agent: { id: string; name: string } };
+    const opsMdPath = app.store.getAgentPaths(opsAgent.id).agentsMd;
+    fs.appendFileSync(opsMdPath, "- [2026-12-05] Keep this memory line\n", "utf8");
+
+    const patchRes = await fetch(`${base}/api/agents/${opsAgent.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        name: "Homelab Ops",
+        description: "Updated desc",
+        systemPrompt: "Monitor Proxmox nodes.",
+        symbol: "server.rack",
+        color: "#30D158",
+        tools: "read,bash,grep",
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const { agent: patched } = (await patchRes.json()) as { agent: { name: string; tools: string } };
+    assert.equal(patched.name, "Homelab Ops");
+    assert.equal(patched.tools, "read,bash,grep");
+    const updatedMd = fs.readFileSync(opsMdPath, "utf8");
+    assert.ok(updatedMd.includes("# Homelab Ops"));
+    assert.ok(updatedMd.includes("Monitor Proxmox nodes."));
+    assert.ok(updatedMd.includes("Keep this memory line"));
+
+    const delRes = await fetch(`${base}/api/agents/${opsAgent.id}`, { method: "DELETE", headers });
+    assert.equal(delRes.status, 200);
+    const afterDel = await fetch(`${base}/api/agents/${opsAgent.id}`, { headers });
+    assert.equal(afterDel.status, 404);
+
+    // Create cron & task
+    const cronRes = await fetch(`${base}/api/crons`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        agentId: agents[0].id,
+        name: "Morning check",
+        schedule: "0 8 * * *",
+        prompt: "Reply with the exact word CRON_OK and nothing else. Do not call tools.",
+      }),
+    });
+    assert.equal(cronRes.status, 201);
+    const { cron } = (await cronRes.json()) as { cron: { id: string; nextRunAt: string | null } };
+    assert.ok(cron.nextRunAt);
+
+    const taskRes = await fetch(`${base}/api/tasks`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        agentId: agents[0].id,
+        title: "Ping test",
+        prompt: "Reply with PONG only. Do not call tools.",
+      }),
+    });
+    assert.equal(taskRes.status, 201);
+
+    // Workspace endpoint exposes crons, tasks, and parsed containerCrontab
+    const crontabPath = path.join(app.store.getAgentPaths(agents[0].id).agentDir, "crontab.txt");
+    fs.writeFileSync(crontabPath, "# comment\n*/5 * * * * /workspace/scripts/health.sh\n", "utf8");
+    const wsSchedRes = await fetch(`${base}/api/agents/${agents[0].id}/workspace`, { headers });
+    const wsSched = (await wsSchedRes.json()) as {
+      crons: Array<{ id: string }>;
+      tasks: Array<{ title: string }>;
+      containerCrontab: Array<{ schedule: string; command: string }>;
+    };
+    assert.equal(wsSched.crons.length, 1);
+    assert.equal(wsSched.tasks.length, 1);
+    assert.equal(wsSched.containerCrontab.length, 1);
+    assert.equal(wsSched.containerCrontab[0].schedule, "*/5 * * * *");
+    assert.equal(wsSched.containerCrontab[0].command, "/workspace/scripts/health.sh");
+    fs.rmSync(crontabPath, { force: true });
+
+    // If local inference server is live, test an end-to-end Pi RPC streaming chat + cron tick + overlap serialization!
+    if (health.inference.reachable) {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=test-secret`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+      });
+
+      const received: Array<{ type: string; delta?: string; message?: { role: string; text: string } }> = [];
+      const settled = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Pi streaming timeout")), 45_000);
+        ws.on("message", (buf) => {
+          const ev = JSON.parse(buf.toString("utf8"));
+          received.push(ev);
+          if (ev.type === "run_settled") {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      const promptRes = await fetch(`${base}/api/agents/${agents[0].id}/prompt`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          message: "Reply with the exact word PINEAPPLE and nothing else. Do not call tools.",
+        }),
+      });
+      assert.equal(promptRes.status, 202);
+
+      // Trigger the host cron tick WHILE the chat prompt above is still streaming!
+      // promptAndWait must wait until the chat settles and then capture the cron's OWN output.
+      const cronPromises = app.runCronTick(new Date("2026-12-07T08:00:00"));
+      assert.equal(cronPromises.length, 1);
+
+      await settled;
+      await Promise.all(cronPromises);
+      ws.close();
+
+      const extErrors = received.filter((e) => e.type === "error");
+      assert.deepEqual(extErrors, [], `Expected zero extension load errors, got: ${JSON.stringify(extErrors)}`);
+      const finals = received.filter((e) => e.type === "message_final");
+      assert.ok(finals.length >= 1, "Expected at least one message_final event from Pi");
+      const fullText = finals.map((f) => f.message?.text || "").join(" ");
+      assert.ok(fullText.length > 0, "Expected non-empty response from local inference engine");
+
+      // Verify cron execution recorded history with its own output (not mixed with chat)
+      const cronsAfterRes = await fetch(`${base}/api/crons?agentId=${encodeURIComponent(agents[0].id)}`, {
+        headers,
+      });
+      const cronsAfter = (await cronsAfterRes.json()) as {
+        crons: Array<{ id: string; history: Array<{ status: string; output: string }> }>;
+      };
+      const ranCron = cronsAfter.crons.find((c) => c.id === cron.id);
+      assert.ok(ranCron && ranCron.history.length >= 1, "Expected cron history entry after tick");
+      assert.equal(ranCron.history[0].status, "ok");
+      assert.ok(
+        ranCron.history[0].output.includes("CRON_OK"),
+        `Expected cron output to contain CRON_OK, got: ${ranCron.history[0].output}`
+      );
+
+      // Push token + agent notify + Apple Shortcut prompt (resolve by agent name + wait: true)
+      const ptRes = await fetch(`${base}/api/push-tokens`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ token: "ExponentPushToken[test-token]" }),
+      });
+      assert.equal(ptRes.status, 200);
+      const ptGetRes = await fetch(`${base}/api/push-tokens`, { headers });
+      const ptGet = (await ptGetRes.json()) as { count: number };
+      assert.equal(ptGet.count, 1);
+
+      const notifyRes = await fetch(`${base}/api/agents/${agents[0].id}/notify`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ title: "Alert", body: "Job check complete" }),
+      });
+      assert.equal(notifyRes.status, 200);
+
+      const shortcutRes = await fetch(`${base}/api/shortcut/prompt`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          agent: "Hermes",
+          message: "Reply with the exact word SHORTCUT_OK and nothing else. Do not call tools.",
+          wait: true,
+        }),
+      });
+      assert.equal(shortcutRes.status, 200);
+      const shortcutData = (await shortcutRes.json()) as { ok: boolean; agentName: string; reply: string };
+      assert.equal(shortcutData.ok, true);
+      assert.equal(shortcutData.agentName, "Hermes");
+      assert.ok(shortcutData.reply.includes("SHORTCUT_OK"));
+
+      if (dockerStatus.available && dockerStatus.imageReady) {
+        // Verify container is running and real upstream API key was NOT written into container models.json
+        assert.equal(getContainerState(agents[0].id), "running");
+        const containerModels = fs.readFileSync(
+          path.join(app.store.getAgentPaths(agents[0].id).agentDir, "models.json"),
+          "utf8"
+        );
+        assert.ok(containerModels.includes("/internal/v1"));
+        const realKey = app.store.getInferenceConfig().apiKey;
+        if (realKey) {
+          assert.equal(containerModels.includes(realKey), false);
+        }
+
+        // Deleting the agent removes its Docker container cleanly
+        const delHermes = await fetch(`${base}/api/agents/${agents[0].id}`, {
+          method: "DELETE",
+          headers,
+        });
+        assert.equal(delHermes.status, 200);
+        assert.equal(getContainerState(agents[0].id), "missing");
+      }
+    }
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
