@@ -13,6 +13,68 @@ export function getContainerName(agentId: string): string {
   return `bnk-agent-${safe}`;
 }
 
+export function getGroupVolumeName(groupId: string): string {
+  const safe = groupId.toLowerCase().replace(/[^a-z0-9_.-]/g, "-").slice(0, 48);
+  return `bnk-group-${safe}`;
+}
+
+export function ensureGroupVolume(groupId: string): string {
+  const vol = getGroupVolumeName(groupId);
+  try {
+    execFileSync("docker", ["volume", "inspect", vol], {
+      stdio: ["ignore", "ignore", "ignore"],
+      timeout: 5_000,
+    });
+    return vol;
+  } catch {
+    execFileSync(
+      "docker",
+      [
+        "volume",
+        "create",
+        "--label",
+        "bnk.managed=true",
+        "--label",
+        `bnk.group=${groupId}`,
+        vol,
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 10_000,
+      }
+    );
+    return vol;
+  }
+}
+
+export function removeGroupVolume(groupId: string): void {
+  const vol = getGroupVolumeName(groupId);
+  try {
+    execFileSync("docker", ["volume", "rm", "-f", vol], {
+      stdio: ["ignore", "ignore", "ignore"],
+      timeout: 10_000,
+    });
+  } catch {
+    // Volume already absent or Docker unavailable.
+  }
+}
+
+function getContainerGroupLabel(name: string): string | null {
+  try {
+    return execFileSync(
+      "docker",
+      ["inspect", "-f", '{{index .Config.Labels "bnk.groups"}}', name],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 3000,
+      }
+    ).trim();
+  } catch {
+    return null;
+  }
+}
+
 export function getDockerStatus(image = DEFAULT_DOCKER_IMAGE): {
   available: boolean;
   imageReady: boolean;
@@ -55,19 +117,35 @@ export function getContainerState(agentId: string): ContainerState {
 export function ensureContainerRunning(
   agentId: string,
   paths: AgentPaths,
-  image = DEFAULT_DOCKER_IMAGE
+  image = DEFAULT_DOCKER_IMAGE,
+  groupIds: string[] = []
 ): string {
   const name = getContainerName(agentId);
   const state = getContainerState(agentId);
+  const sortedGroups = [...new Set(groupIds)].sort();
+  const desiredLabel = sortedGroups.join(",");
 
-  if (state === "running") return name;
+  if (state !== "missing") {
+    const existingLabel = getContainerGroupLabel(name);
+    if (existingLabel !== null && existingLabel !== desiredLabel) {
+      // Group memberships changed: recreate container cleanly so Docker mounts match.
+      // Private /workspace, /pi-agent, /pi-sessions, and crontab all persist automatically.
+      removeContainer(agentId);
+    } else if (state === "running") {
+      return name;
+    } else if (state === "stopped") {
+      execFileSync("docker", ["start", name], {
+        stdio: ["ignore", "ignore", "pipe"],
+        timeout: 15_000,
+      });
+      return name;
+    }
+  }
 
-  if (state === "stopped") {
-    execFileSync("docker", ["start", name], {
-      stdio: ["ignore", "ignore", "pipe"],
-      timeout: 15_000,
-    });
-    return name;
+  const volumeArgs: string[] = [];
+  for (const gid of sortedGroups) {
+    const vol = ensureGroupVolume(gid);
+    volumeArgs.push("-v", `${vol}:/groups/${gid}`);
   }
 
   execFileSync(
@@ -95,10 +173,13 @@ export function ensureContainerRunning(
       `${paths.agentDir}:/pi-agent`,
       "-v",
       `${paths.sessionsDir}:/pi-sessions`,
+      ...volumeArgs,
       "--label",
       "bnk.managed=true",
       "--label",
       `bnk.agent=${agentId}`,
+      "--label",
+      `bnk.groups=${desiredLabel}`,
       image,
     ],
     {

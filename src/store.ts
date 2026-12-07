@@ -299,6 +299,75 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
+    name: "bnk_group_brain",
+    label: "Group Brain & Whiteboard",
+    description:
+      "Read, search, or update the active group chat's shared long-term SQLite FTS5 brain and shared GROUP.md whiteboard (only available inside a group chat turn).",
+    parameters: Type.Object({
+      action: Type.Union(
+        [
+          Type.Literal("search"),
+          Type.Literal("write"),
+          Type.Literal("whiteboard_read"),
+          Type.Literal("whiteboard_write"),
+          Type.Literal("stats"),
+        ],
+        {
+          description:
+            "search = FTS5 search across group memories/lessons/episodes/entities, write = save a shared memory/lesson/entity, whiteboard_read/whiteboard_write = read or update the shared GROUP.md whiteboard",
+        }
+      ),
+      query: Type.Optional(Type.String({ description: "Search query for action=search" })),
+      kind: Type.Optional(Type.String({ description: "For write: memory | lesson | entity" })),
+      topic: Type.Optional(Type.String({ description: "Short topic/name" })),
+      content: Type.Optional(Type.String({ description: "Fact text for write, or full markdown for whiteboard_write" })),
+      category: Type.Optional(Type.String({ description: "Optional category (decision | fact | infra | plan)" })),
+    }),
+    async execute(_id, params) {
+      const groupId = process.env.BNK_GROUP_ID || "";
+      if (!groupId) {
+        return { content: [{ type: "text", text: "Not currently inside a group chat turn." }], details: {} };
+      }
+      if (params.action === "whiteboard_read") {
+        const data = await apiFetch(\`/api/groups/\${encodeURIComponent(groupId)}/info\`);
+        return { content: [{ type: "text", text: data.whiteboard || "(whiteboard is empty)" }], details: data };
+      }
+      if (params.action === "whiteboard_write") {
+        const data = await apiFetch(\`/api/groups/\${encodeURIComponent(groupId)}/whiteboard\`, {
+          method: "PUT",
+          body: JSON.stringify({ content: params.content || "" }),
+        });
+        return { content: [{ type: "text", text: "Updated shared group whiteboard." }], details: data };
+      }
+      if (params.action === "search" || params.action === "stats") {
+        const data = await apiFetch(\`/api/groups/\${encodeURIComponent(groupId)}/brain/query\`, {
+          method: "POST",
+          body: JSON.stringify({
+            mode: params.action === "stats" ? "stats" : "fts",
+            query: params.query || "",
+          }),
+        });
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], details: data };
+      }
+      const data = await apiFetch(\`/api/groups/\${encodeURIComponent(groupId)}/brain/write\`, {
+        method: "POST",
+        body: JSON.stringify({
+          action: params.kind || "memory",
+          category: params.category || "decision",
+          topic: params.topic || "group",
+          content: params.content || "",
+          name: params.topic || "item",
+          notes: params.content || "",
+          domain: params.category || "group",
+          triggerPattern: params.topic || "group",
+          takeaway: params.content || "",
+        }),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], details: data };
+    },
+  });
+
+  pi.registerTool({
     name: "bnk_manage_skill",
     label: "Manage Procedural Skills",
     description:
@@ -1450,6 +1519,10 @@ export class Store {
     );
   }
 
+  getAgentGroupIds(agentId: string): string[] {
+    return this.groups.filter((g) => g.memberIds.includes(agentId)).map((g) => g.id);
+  }
+
   getGroup(id: string): GroupRecord | undefined {
     return this.groups.find((g) => g.id === id);
   }
@@ -1460,6 +1533,76 @@ export class Store {
 
   private getGroupMessagesFile(groupId: string): string {
     return path.join(this.getGroupDir(groupId), "messages.json");
+  }
+
+  getGroupBrainPath(groupId: string): string {
+    const dir = this.getGroupDir(groupId);
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, "brain.db");
+  }
+
+  private getGroupWhiteboardFile(groupId: string): string {
+    return path.join(this.getGroupDir(groupId), "whiteboard.md");
+  }
+
+  private getGroupCursorsFile(groupId: string): string {
+    return path.join(this.getGroupDir(groupId), "cursors.json");
+  }
+
+  getGroupWhiteboard(groupId: string): string {
+    const f = this.getGroupWhiteboardFile(groupId);
+    try {
+      return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
+    } catch {
+      return "";
+    }
+  }
+
+  setGroupWhiteboard(groupId: string, content: string): string {
+    const dir = this.getGroupDir(groupId);
+    fs.mkdirSync(dir, { recursive: true });
+    const clean = content.replace(/\r\n/g, "\n").trim();
+    fs.writeFileSync(this.getGroupWhiteboardFile(groupId), clean ? `${clean}\n` : "", "utf8");
+    return clean;
+  }
+
+  getGroupCursors(groupId: string): Record<string, { lastTimestamp: number; whiteboardHash?: string }> {
+    return readJson<Record<string, { lastTimestamp: number; whiteboardHash?: string }>>(
+      this.getGroupCursorsFile(groupId),
+      {}
+    );
+  }
+
+  setGroupAgentCursor(
+    groupId: string,
+    agentId: string,
+    cursor: { lastTimestamp: number; whiteboardHash?: string }
+  ): void {
+    const cursors = this.getGroupCursors(groupId);
+    cursors[agentId] = cursor;
+    writeJsonAtomic(this.getGroupCursorsFile(groupId), cursors);
+  }
+
+  clearGroupCursors(groupId: string): void {
+    writeJsonAtomic(this.getGroupCursorsFile(groupId), {});
+  }
+
+  clearGroupAgentSessions(groupId: string, agentIds?: string[]): void {
+    const targetIds = agentIds ?? this.agents.map((a) => a.id);
+    const prefix = `group-${groupId}-`;
+    for (const aid of targetIds) {
+      const paths = this.getAgentPaths(aid);
+      try {
+        if (!fs.existsSync(paths.sessionsDir)) continue;
+        for (const entry of fs.readdirSync(paths.sessionsDir)) {
+          if (entry.includes(prefix)) {
+            fs.rmSync(path.join(paths.sessionsDir, entry), { force: true });
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    }
   }
 
   createGroup(input: {
@@ -1486,6 +1629,7 @@ export class Store {
     this.groups.push(group);
     this.saveGroups();
     fs.mkdirSync(this.getGroupDir(group.id), { recursive: true });
+    openBrain(this.getGroupBrainPath(group.id));
     return group;
   }
 
@@ -1522,8 +1666,11 @@ export class Store {
   deleteGroup(id: string): boolean {
     const idx = this.groups.findIndex((g) => g.id === id);
     if (idx === -1) return false;
+    const memberIds = [...this.groups[idx].memberIds];
     this.groups.splice(idx, 1);
     this.saveGroups();
+    closeBrain(path.join(this.getGroupDir(id), "brain.db"));
+    this.clearGroupAgentSessions(id, memberIds);
     fs.rmSync(this.getGroupDir(id), { recursive: true, force: true });
     return true;
   }
@@ -1551,7 +1698,10 @@ export class Store {
   }
 
   clearGroupMessages(groupId: string): void {
+    const group = this.getGroup(groupId);
     writeJsonAtomic(this.getGroupMessagesFile(groupId), []);
+    this.clearGroupCursors(groupId);
+    if (group) this.clearGroupAgentSessions(groupId, group.memberIds);
     this.updateGroup(groupId, {
       lastMessagePreview: undefined,
       lastActivityAt: new Date().toISOString(),

@@ -566,6 +566,48 @@ test("group chats support CRUD, @mention parsing, and member cleanup", async () 
     const { groups } = (await listRes.json()) as { groups: Array<{ id: string; memberIds: string[] }> };
     assert.deepEqual(groups.find((g) => g.id === group.id)?.memberIds, [a1.id]);
 
+    // Whiteboard + shared SQLite FTS5 Group Brain + Info
+    const wbRes = await fetch(`${base}/api/groups/${group.id}/whiteboard`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ content: "# Homelab Goals\n- Keep nginx on port 8787\n" }),
+    });
+    assert.equal(wbRes.status, 200);
+
+    const gbWrite = await fetch(`${base}/api/groups/${group.id}/brain/write`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "memory",
+        category: "decision",
+        topic: "Reverse Proxy Port",
+        content: "Always forward nginx upstream to 127.0.0.1:8787.",
+      }),
+    });
+    assert.equal(gbWrite.status, 200);
+
+    const gbQuery = await fetch(`${base}/api/groups/${group.id}/brain/query`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ mode: "fts", query: "nginx upstream" }),
+    });
+    assert.equal(gbQuery.status, 200);
+    const gbHits = (await gbQuery.json()) as { hits: Array<{ title: string }> };
+    assert.ok(gbHits.hits.some((h) => h.title === "Reverse Proxy Port"));
+
+    const infoRes = await fetch(`${base}/api/groups/${group.id}/info`, { headers });
+    assert.equal(infoRes.status, 200);
+    const infoJson = (await infoRes.json()) as {
+      whiteboard: string;
+      volumeName: string;
+      sharedDir: string;
+      brainStats: { memories: number };
+    };
+    assert.ok(infoJson.whiteboard.includes("Homelab Goals"));
+    assert.ok(infoJson.volumeName.startsWith("bnk-group-"));
+    assert.equal(infoJson.sharedDir, `/groups/${group.id}`);
+    assert.equal(infoJson.brainStats.memories, 1);
+
     // Exercise prompt orchestration path (including getUserProfile + prompt builder) then abort cleanly
     app.store.updateUserProfile({ name: "Chris" });
     const promptRes = await fetch(`${base}/api/groups/${group.id}/prompt`, {

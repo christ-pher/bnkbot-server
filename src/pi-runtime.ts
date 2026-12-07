@@ -190,7 +190,12 @@ class AgentProcess {
     let child: ChildProcessWithoutNullStreams;
 
     if (agent.runtime === "docker") {
-      const containerName = ensureContainerRunning(agent.id, paths);
+      const containerName = ensureContainerRunning(
+        agent.id,
+        paths,
+        undefined,
+        this.store.getAgentGroupIds(agent.id)
+      );
       const dockerArgs = [
         "exec",
         "-i",

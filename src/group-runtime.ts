@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
+import { recordEpisode } from "./brain.ts";
 import { ensureContainerRunning } from "./docker.ts";
 import { buildPiToolFlags, LfLineSplitter, resolvePiBinary } from "./pi-runtime.ts";
 import type { Store } from "./store.ts";
@@ -181,11 +182,65 @@ export class GroupRuntimeManager {
     return { userMessage, queuedAgentIds };
   }
 
-  private buildAgentPrompt(group: GroupRecord, agent: AgentRecord, members: AgentRecord[]): string {
+  private formatMessageLine(m: GroupMessage, userName: string): string {
+    const who = m.role === "user" ? userName : m.agentName || "Assistant";
+    const body = (m.text || "").trim();
+    if (m.toolCalls && m.toolCalls.length > 0) {
+      const toolSummary = `[Used tools: ${m.toolCalls.map((t) => t.name).join(", ")}]`;
+      if (body) return `${who}: ${toolSummary} ${body}`;
+      // Include a compact snippet of tool output when a bot ran a tool without writing text
+      const snippet = m.toolCalls
+        .map((t) => (t.output || "").trim())
+        .filter(Boolean)
+        .join(" | ")
+        .replace(/\s+/g, " ")
+        .slice(0, 360);
+      return snippet ? `${who}: ${toolSummary} -> ${snippet}` : `${who}: ${toolSummary}`;
+    }
+    return body ? `${who}: ${body}` : "";
+  }
+
+  private buildAgentPrompt(
+    group: GroupRecord,
+    agent: AgentRecord,
+    members: AgentRecord[]
+  ): { promptText: string; latestTimestamp: number; whiteboardHash: string } {
     const profile = this.store.getUserProfile();
     const userName = profile.name?.trim() || "User";
-    const history = this.store.getGroupMessages(group.id).slice(-24);
+    const allMessages = this.store.getGroupMessages(group.id);
+    const latestTimestamp = allMessages.length > 0 ? allMessages[allMessages.length - 1].timestamp : Date.now();
+    const whiteboard = this.store.getGroupWhiteboard(group.id);
+    const whiteboardHash = crypto.createHash("sha1").update(whiteboard).digest("hex").slice(0, 12);
+    const cursors = this.store.getGroupCursors(group.id);
+    const prevCursor = cursors[agent.id];
 
+    // Subsequent turns in this bot's persistent group session receive ONLY the delta
+    // of new messages since its last turn so BNK's KV prefix cache stays hot.
+    if (prevCursor) {
+      const deltaMessages = allMessages.filter(
+        (m) => m.timestamp > prevCursor.lastTimestamp && !(m.role === "assistant" && m.agentId === agent.id)
+      );
+      const deltaLines = deltaMessages
+        .map((m) => this.formatMessageLine(m, userName))
+        .filter(Boolean)
+        .join("\n\n");
+
+      const parts: string[] = [];
+      if (whiteboard && prevCursor.whiteboardHash !== whiteboardHash) {
+        parts.push("Updated shared group whiteboard (GROUP.md):", whiteboard, "");
+      }
+      parts.push(
+        deltaLines
+          ? `New messages in "${group.name}" since your last turn:\n${deltaLines}`
+          : `It is your turn in "${group.name}".`,
+        "",
+        `Reply concisely as ${agent.name} (no "${agent.name}:" prefix). Mention @Name to hand off, or reply exactly [PASS] if you have nothing new to add.`
+      );
+      return { promptText: parts.join("\n"), latestTimestamp, whiteboardHash };
+    }
+
+    // First turn for this bot in this group: full onboarding + recent context.
+    const history = allMessages.slice(-24);
     const rosterLines = members
       .map((m) => {
         const tag = m.id === agent.id ? " (YOU)" : "";
@@ -194,29 +249,28 @@ export class GroupRuntimeManager {
       .join("\n");
 
     const transcriptLines = history
-      .map((m) => {
-        const who = m.role === "user" ? userName : m.agentName || "Assistant";
-        const toolSummary =
-          m.toolCalls && m.toolCalls.length > 0
-            ? `[Used tools: ${m.toolCalls.map((t) => t.name).join(", ")}] `
-            : "";
-        const body = (m.text || "").trim();
-        return `${who}: ${toolSummary}${body}`.trim();
-      })
+      .map((m) => this.formatMessageLine(m, userName))
       .filter(Boolean)
       .join("\n\n");
 
-    return [
-      `You are participating in a multi-agent group chat named "${group.name}".`,
+    const sharedDirNote =
+      agent.runtime === "docker"
+        ? `- Shared group workspace: /groups/${group.id} (isolated Docker volume shared only with members of this group; your current working directory). Your private files remain at /workspace.`
+        : "- Your private workspace is available for tools.";
+
+    const promptText = [
+      `You are participating in a long-running multi-agent group chat named "${group.name}".`,
       group.description ? `Group topic: ${group.description}` : "",
       "",
       `Participants (besides ${userName}):`,
       rosterLines,
       "",
+      ...(whiteboard ? ["Shared group whiteboard (GROUP.md):", whiteboard, ""] : []),
       "Group chat rules:",
       `- Speak strictly as ${agent.name} — never prefix your message with "${agent.name}:" or speak on behalf of another agent.`,
       "- Be concise, collaborative, and avoid repeating points another participant already covered.",
-      "- You have full access to your own tools, workspace, skills, and brain if needed to verify facts or take action.",
+      sharedDirNote,
+      "- Shared long-term memory: use the `bnk_group_brain` tool to search past group decisions/episodes, save durable group facts, or update the shared GROUP.md whiteboard.",
       "- If you want another participant to follow up next, explicitly @mention them by name (e.g., @Name).",
       "- If you were not directly addressed and have nothing meaningful to add beyond what's already been said, reply with exactly: [PASS]",
       "",
@@ -227,6 +281,8 @@ export class GroupRuntimeManager {
     ]
       .filter((line) => line !== "")
       .join("\n");
+
+    return { promptText, latestTimestamp, whiteboardHash };
   }
 
   private async runOrchestration(
@@ -245,6 +301,10 @@ export class GroupRuntimeManager {
     const queue: AgentRecord[] = [...initialQueue];
     const maxTurns = Math.min(8, Math.max(4, members.length * 2));
     let turnsExecuted = 0;
+    const roundReplies: string[] = [];
+    const roundTools = new Set<string>();
+    const allBefore = this.store.getGroupMessages(group.id);
+    const triggerUserMsg = [...allBefore].reverse().find((m) => m.role === "user");
 
     try {
       while (queue.length > 0 && turnsExecuted < maxTurns && !run.aborted) {
@@ -260,8 +320,8 @@ export class GroupRuntimeManager {
           activeAgentName: agent.name,
         });
 
-        const promptText = this.buildAgentPrompt(group, agent, members);
-        const replyText = await this.executeSingleAgentTurn(
+        const { promptText, whiteboardHash } = this.buildAgentPrompt(group, agent, members);
+        const turnResult = await this.executeSingleAgentTurn(
           run,
           group.id,
           agent,
@@ -271,9 +331,19 @@ export class GroupRuntimeManager {
 
         if (run.aborted) break;
 
-        // If this bot explicitly @mentioned another member in the group, enqueue them to collaborate.
-        if (replyText) {
-          const handoffs = parseMentionedAgents(replyText, members).filter(
+        // Advance this bot's cursor past its own turn so next time it only gets new deltas.
+        const latestMsgs = this.store.getGroupMessages(group.id);
+        const newLastTs = latestMsgs.length > 0 ? latestMsgs[latestMsgs.length - 1].timestamp : Date.now();
+        this.store.setGroupAgentCursor(group.id, agent.id, {
+          lastTimestamp: newLastTs,
+          whiteboardHash,
+        });
+
+        for (const tn of turnResult.toolsUsed) roundTools.add(tn);
+
+        if (turnResult.replyText) {
+          roundReplies.push(`${agent.name}: ${turnResult.replyText}`);
+          const handoffs = parseMentionedAgents(turnResult.replyText, members).filter(
             (target) => target.id !== agent.id && !queue.some((q) => q.id === target.id)
           );
           for (const target of handoffs) {
@@ -281,6 +351,22 @@ export class GroupRuntimeManager {
               queue.push(target);
             }
           }
+        }
+      }
+
+      // Auto-index settled group rounds into the shared SQLite FTS5 group brain.
+      if (!run.aborted && roundReplies.length > 0 && triggerUserMsg?.text) {
+        try {
+          recordEpisode(this.store.getGroupBrainPath(group.id), {
+            title: triggerUserMsg.text.replace(/\s+/g, " ").slice(0, 90),
+            userPrompt: triggerUserMsg.text,
+            summary: roundReplies.join("\n").slice(0, 1400),
+            outcome: "done",
+            tags: "group",
+            toolsUsed: [...roundTools],
+          });
+        } catch {
+          // non-fatal
         }
       }
     } catch (err) {
@@ -306,28 +392,31 @@ export class GroupRuntimeManager {
     }
   }
 
-  private executeSingleAgentTurn(
-    run: ActiveGroupRun,
-    groupId: string,
-    agent: AgentRecord,
-    promptText: string,
-    images?: ImageAttachment[]
-  ): Promise<string> {
+  private spawnGroupPi(groupId: string, agent: AgentRecord): ChildProcessWithoutNullStreams {
     const paths = this.store.ensureAgentFilesystem(agent);
     this.store.syncAgentPiConfig(agent);
+    const sessionId = `group-${groupId}-${agent.id}`;
 
-    let child: ChildProcessWithoutNullStreams;
     if (agent.runtime === "docker") {
-      const containerName = ensureContainerRunning(agent.id, paths);
+      const containerName = ensureContainerRunning(
+        agent.id,
+        paths,
+        undefined,
+        this.store.getAgentGroupIds(agent.id)
+      );
       const dockerArgs = [
         "exec",
         "-i",
         "-w",
-        "/workspace",
+        `/groups/${groupId}`,
         "-e",
         `BNK_INTERNAL_URL=${this.getInternalUrl(true)}`,
         "-e",
         `BNK_AGENT_ID=${agent.id}`,
+        "-e",
+        `BNK_GROUP_ID=${groupId}`,
+        "-e",
+        `BNK_GROUP_DIR=/groups/${groupId}`,
         "-e",
         "BNK_WORKSPACE_DIR=/workspace",
         "-e",
@@ -336,9 +425,12 @@ export class GroupRuntimeManager {
         "pi",
         "--mode",
         "rpc",
-        "--no-session",
         "--agent-dir",
         "/pi-agent",
+        "--session-dir",
+        "/pi-sessions",
+        "--session-id",
+        sessionId,
         "--model",
         agent.model,
         "--thinking",
@@ -347,44 +439,126 @@ export class GroupRuntimeManager {
         "--approve",
         "--offline",
       ];
-      child = spawn("docker", dockerArgs, { stdio: ["pipe", "pipe", "pipe"] });
-    } else {
-      const piBin = resolvePiBinary();
-      const args = [
-        "--mode",
-        "rpc",
-        "--no-session",
-        "--agent-dir",
-        paths.agentDir,
-        "--model",
-        agent.model,
-        "--thinking",
-        agent.thinkingLevel || "off",
-        ...buildPiToolFlags(agent.tools),
-        "--approve",
-        "--offline",
-      ];
-      child = spawn(piBin, args, {
-        cwd: paths.workspace,
-        stdio: ["pipe", "pipe", "pipe"],
-        env: {
-          ...process.env,
-          BNK_INTERNAL_URL: this.getInternalUrl(false),
-          BNK_AGENT_ID: agent.id,
-          BNK_WORKSPACE_DIR: paths.workspace,
-          BNK_SERVER_TOKEN: this.authToken,
-        },
-      });
+      return spawn("docker", dockerArgs, { stdio: ["pipe", "pipe", "pipe"] });
     }
 
+    const piBin = resolvePiBinary();
+    const args = [
+      "--mode",
+      "rpc",
+      "--agent-dir",
+      paths.agentDir,
+      "--session-dir",
+      paths.sessionsDir,
+      "--session-id",
+      sessionId,
+      "--model",
+      agent.model,
+      "--thinking",
+      agent.thinkingLevel || "off",
+      ...buildPiToolFlags(agent.tools),
+      "--approve",
+      "--offline",
+    ];
+    return spawn(piBin, args, {
+      cwd: paths.workspace,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        BNK_INTERNAL_URL: this.getInternalUrl(false),
+        BNK_AGENT_ID: agent.id,
+        BNK_GROUP_ID: groupId,
+        BNK_WORKSPACE_DIR: paths.workspace,
+        BNK_SERVER_TOKEN: this.authToken,
+      },
+    });
+  }
+
+  async compactGroup(groupId: string): Promise<{ compacted: number; errors: string[] }> {
+    const group = this.store.getGroup(groupId);
+    if (!group) throw new Error(`Group not found: ${groupId}`);
+    if (this.runs.has(groupId)) this.abort(groupId);
+
+    const members = group.memberIds
+      .map((id) => this.store.getAgent(id))
+      .filter((a): a is AgentRecord => Boolean(a));
+    let compacted = 0;
+    const errors: string[] = [];
+
+    for (const agent of members) {
+      const ok = await new Promise<boolean>((resolve) => {
+        const child = this.spawnGroupPi(groupId, agent);
+        const splitter = new LfLineSplitter();
+        const cmdId = crypto.randomUUID();
+        let done = false;
+        const finish = (success: boolean) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          try {
+            if (!child.killed && child.exitCode === null) child.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+          resolve(success);
+        };
+        const timer = setTimeout(() => {
+          errors.push(`${agent.name}: compact timed out`);
+          finish(false);
+        }, 90_000);
+
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+          for (const line of splitter.push(chunk)) {
+            try {
+              const rec = JSON.parse(line) as Record<string, unknown>;
+              if (rec.type === "response" && rec.id === cmdId) {
+                if (rec.success === false) {
+                  errors.push(`${agent.name}: ${String(rec.error || "compact failed")}`);
+                  finish(false);
+                } else {
+                  finish(true);
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }
+        });
+        child.on("error", (err) => {
+          errors.push(`${agent.name}: ${err.message}`);
+          finish(false);
+        });
+        child.on("exit", () => finish(false));
+        try {
+          child.stdin.write(JSON.stringify({ id: cmdId, type: "compact" }) + "\n");
+        } catch {
+          finish(false);
+        }
+      });
+      if (ok) compacted += 1;
+    }
+
+    return { compacted, errors };
+  }
+
+  private executeSingleAgentTurn(
+    run: ActiveGroupRun,
+    groupId: string,
+    agent: AgentRecord,
+    promptText: string,
+    images?: ImageAttachment[]
+  ): Promise<{ replyText: string; toolsUsed: string[] }> {
+    const child = this.spawnGroupPi(groupId, agent);
     run.proc = child;
     const splitter = new LfLineSplitter();
 
-    return new Promise<string>((resolve) => {
+    return new Promise<{ replyText: string; toolsUsed: string[] }>((resolve) => {
       let settled = false;
       let draft: { text: string; thinking: string; tools: Map<string, ToolCallItem>; error?: string } | null =
         null;
       const runOutputs: string[] = [];
+      const toolsUsed = new Set<string>();
       let stderrBuf = "";
 
       const finish = (finalText: string) => {
@@ -398,7 +572,7 @@ export class GroupRuntimeManager {
           // ignore
         }
         this.emit({ type: "group_turn_done", groupId, agentId: agent.id });
-        resolve(finalText);
+        resolve({ replyText: finalText, toolsUsed: [...toolsUsed] });
       };
 
       const timeout = setTimeout(() => {
@@ -471,6 +645,7 @@ export class GroupRuntimeManager {
             status: "running",
           };
           draft.tools.set(toolCall.id, toolCall);
+          toolsUsed.add(toolCall.name);
           this.emit({
             type: "group_tool_start",
             groupId,

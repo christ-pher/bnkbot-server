@@ -20,7 +20,7 @@ import {
   upsertMemory,
 } from "./brain.ts";
 import { matchesCron } from "./cron.ts";
-import { getContainerState, getDockerStatus } from "./docker.ts";
+import { getContainerState, getDockerStatus, getGroupVolumeName, removeGroupVolume } from "./docker.ts";
 import { GroupRuntimeManager } from "./group-runtime.ts";
 import { PiRuntimeManager, resolvePiBinary } from "./pi-runtime.ts";
 import { Store } from "./store.ts";
@@ -1536,12 +1536,15 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           color: typeof body.color === "string" ? body.color : undefined,
           memberIds,
         });
+        for (const aid of group.memberIds) {
+          void runtime.stopAgent(aid).catch(() => {});
+        }
         broadcast({ type: "group_updated", group });
         sendJson(res, 201, { group });
         return;
       }
 
-      const groupMatch = pathname.match(/^\/api\/groups\/([^/]+)(?:\/([^/]+))?$/);
+      const groupMatch = pathname.match(/^\/api\/groups\/([^/]+)(?:\/(.+))?$/);
       if (groupMatch) {
         const groupId = decodeURIComponent(groupMatch[1]);
         const sub = groupMatch[2];
@@ -1558,6 +1561,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
 
         if (!sub && method === "PATCH") {
+          const prevMemberIds = [...group.memberIds];
           const body = await readJsonBody(req);
           const updated = store.updateGroup(groupId, {
             name: typeof body.name === "string" ? body.name : undefined,
@@ -1571,16 +1575,138 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             sendJson(res, 404, { error: `Group not found: ${groupId}` });
             return;
           }
+          // If membership changed, stop affected agents so Docker updates their /groups/<id> volume mounts.
+          const changedMembers = new Set<string>();
+          for (const id of prevMemberIds) {
+            if (!updated.memberIds.includes(id)) changedMembers.add(id);
+          }
+          for (const id of updated.memberIds) {
+            if (!prevMemberIds.includes(id)) changedMembers.add(id);
+          }
+          for (const aid of changedMembers) {
+            void runtime.stopAgent(aid).catch(() => {});
+          }
           broadcast({ type: "group_updated", group: updated });
           sendJson(res, 200, { group: updated });
           return;
         }
 
         if (!sub && method === "DELETE") {
+          const prevMemberIds = [...group.memberIds];
           groupRuntime.abort(groupId);
           store.deleteGroup(groupId);
+          for (const aid of prevMemberIds) {
+            void runtime.stopAgent(aid).catch(() => {});
+          }
+          removeGroupVolume(groupId);
           broadcast({ type: "group_deleted", groupId });
           sendJson(res, 200, { deleted: true });
+          return;
+        }
+
+        if (sub === "info" && method === "GET") {
+          const brainPath = store.getGroupBrainPath(groupId);
+          sendJson(res, 200, {
+            group: { ...group, ...groupRuntime.getStatus(groupId) },
+            whiteboard: store.getGroupWhiteboard(groupId),
+            brainStats: getBrainStats(brainPath),
+            volumeName: getGroupVolumeName(groupId),
+            sharedDir: `/groups/${groupId}`,
+          });
+          return;
+        }
+
+        if (sub === "whiteboard" && method === "PUT") {
+          const body = await readJsonBody(req);
+          const content = typeof body.content === "string" ? body.content : "";
+          const saved = store.setGroupWhiteboard(groupId, content);
+          sendJson(res, 200, { whiteboard: saved });
+          return;
+        }
+
+        if (sub === "brain/query" && method === "POST") {
+          const body = await readJsonBody(req);
+          const mode = typeof body.mode === "string" ? body.mode : "fts";
+          const brainPath = store.getGroupBrainPath(groupId);
+          if (mode === "schema") {
+            sendJson(res, 200, { schema: BRAIN_SCHEMA_SUMMARY });
+            return;
+          }
+          if (mode === "stats") {
+            sendJson(res, 200, { stats: getBrainStats(brainPath) });
+            return;
+          }
+          if (mode === "sql") {
+            const sql = typeof body.query === "string" ? body.query : "";
+            const limit = typeof body.limit === "number" ? body.limit : 50;
+            sendJson(res, 200, { rows: runReadOnlyBrainSql(brainPath, sql, limit) });
+            return;
+          }
+          const query = typeof body.query === "string" ? body.query : "";
+          const table = typeof body.table === "string" ? body.table : undefined;
+          const limit = typeof body.limit === "number" ? body.limit : 10;
+          sendJson(res, 200, { hits: searchBrainFts(brainPath, query, { table, limit }) });
+          return;
+        }
+
+        if (sub === "brain/write" && method === "POST") {
+          const body = await readJsonBody(req);
+          const action = typeof body.action === "string" ? body.action : "memory";
+          const brainPath = store.getGroupBrainPath(groupId);
+          if (action === "lesson") {
+            const id = recordLesson(brainPath, {
+              domain: typeof body.domain === "string" ? body.domain : "group",
+              triggerPattern: typeof body.triggerPattern === "string" ? body.triggerPattern : "group",
+              mistakeOrContext: typeof body.mistakeOrContext === "string" ? body.mistakeOrContext : "",
+              takeaway: typeof body.takeaway === "string" ? body.takeaway : String(body.content || ""),
+              skillRef: typeof body.skillRef === "string" ? body.skillRef : undefined,
+            });
+            sendJson(res, 200, { ok: true, id });
+            return;
+          }
+          if (action === "episode") {
+            const id = recordEpisode(brainPath, {
+              title: typeof body.title === "string" ? body.title : "Group episode",
+              userPrompt: typeof body.userPrompt === "string" ? body.userPrompt : "",
+              summary: typeof body.summary === "string" ? body.summary : String(body.content || ""),
+              outcome: typeof body.outcome === "string" ? body.outcome : "done",
+              tags: typeof body.tags === "string" ? body.tags : "group",
+            });
+            sendJson(res, 200, { ok: true, id });
+            return;
+          }
+          if (action === "entity") {
+            const id = upsertEntity(brainPath, {
+              kind: typeof body.kind === "string" ? body.kind : "item",
+              name: typeof body.name === "string" ? body.name : String(body.topic || "item"),
+              attributes:
+                body.attributes && typeof body.attributes === "object"
+                  ? (body.attributes as Record<string, unknown>)
+                  : undefined,
+              notes: typeof body.notes === "string" ? body.notes : String(body.content || ""),
+            });
+            sendJson(res, 200, { ok: true, id });
+            return;
+          }
+          if (action === "delete") {
+            const table = typeof body.table === "string" ? body.table : "memories";
+            const rowId = typeof body.rowId === "number" ? body.rowId : 0;
+            const deleted = deleteBrainRow(brainPath, table, rowId);
+            sendJson(res, 200, { ok: true, deleted });
+            return;
+          }
+          const id = upsertMemory(brainPath, {
+            category: typeof body.category === "string" ? body.category : "decision",
+            topic: typeof body.topic === "string" ? body.topic : "group",
+            content: typeof body.content === "string" ? body.content : "",
+          });
+          sendJson(res, 200, { ok: true, id });
+          return;
+        }
+
+        if (sub === "compact" && method === "POST") {
+          const result = await groupRuntime.compactGroup(groupId);
+          sendJson(res, 200, { ok: true, ...result });
           return;
         }
 
