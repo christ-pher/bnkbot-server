@@ -1252,14 +1252,16 @@ export class Store {
     messages.push(storedMsg);
     const trimmed = messages.length > 400 ? messages.slice(-400) : messages;
     writeJsonAtomic(paths.messagesFile, trimmed);
-    const preview = (storedMsg.text || (storedMsg.toolCalls?.length ? `Used ${storedMsg.toolCalls[0].name}` : ""))
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 110);
-    this.updateAgent(agentId, {
-      lastMessagePreview: preview || undefined,
-      lastActivityAt: new Date(storedMsg.timestamp).toISOString(),
-    });
+    if (storedMsg.role !== "system") {
+      const preview = (storedMsg.text || (storedMsg.toolCalls?.length ? `Used ${storedMsg.toolCalls[0].name}` : ""))
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 110);
+      this.updateAgent(agentId, {
+        lastMessagePreview: preview || undefined,
+        lastActivityAt: new Date(storedMsg.timestamp).toISOString(),
+      });
+    }
     return storedMsg;
   }
 

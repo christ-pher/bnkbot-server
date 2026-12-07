@@ -694,7 +694,7 @@ class AgentProcess {
 
     const userMsg: ChatMessage = {
       id: crypto.randomUUID(),
-      role: "user",
+      role: source === "chat" ? "user" : "system",
       text: opts.message,
       images: opts.images && opts.images.length > 0 ? opts.images : undefined,
       files: savedFiles.length > 0 ? savedFiles : undefined,
