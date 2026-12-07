@@ -1094,8 +1094,18 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
 
         if (!sub && method === "DELETE") {
+          const affectedGroupIds = store.getAgentGroupIds(agentId);
+          for (const gid of affectedGroupIds) {
+            if (groupRuntime.getStatus(gid).activeAgentId === agentId) {
+              groupRuntime.abort(gid);
+            }
+          }
           await runtime.stopAgent(agentId, true);
           store.deleteAgent(agentId);
+          for (const gid of affectedGroupIds) {
+            const g = store.getGroup(gid);
+            if (g) broadcast({ type: "group_updated", group: g });
+          }
           broadcast({ type: "agent_deleted", agentId });
           sendJson(res, 200, { deleted: true });
           return;
@@ -1537,7 +1547,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           memberIds,
         });
         for (const aid of group.memberIds) {
-          void runtime.stopAgent(aid).catch(() => {});
+          void runtime.stopAgent(aid, true).catch(() => {});
         }
         broadcast({ type: "group_updated", group });
         sendJson(res, 201, { group });
@@ -1584,7 +1594,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             if (!prevMemberIds.includes(id)) changedMembers.add(id);
           }
           for (const aid of changedMembers) {
-            void runtime.stopAgent(aid).catch(() => {});
+            void runtime.stopAgent(aid, true).catch(() => {});
           }
           broadcast({ type: "group_updated", group: updated });
           sendJson(res, 200, { group: updated });
@@ -1595,9 +1605,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           const prevMemberIds = [...group.memberIds];
           groupRuntime.abort(groupId);
           store.deleteGroup(groupId);
-          for (const aid of prevMemberIds) {
-            void runtime.stopAgent(aid).catch(() => {});
-          }
+          // Detach/remove member containers first so Docker releases its mount ref before volume deletion.
+          await Promise.all(prevMemberIds.map((aid) => runtime.stopAgent(aid, true).catch(() => {})));
           removeGroupVolume(groupId);
           broadcast({ type: "group_deleted", groupId });
           sendJson(res, 200, { deleted: true });

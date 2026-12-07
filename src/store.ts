@@ -1131,6 +1131,11 @@ export class Store {
         g.memberIds = g.memberIds.filter((mid) => mid !== id);
         g.updatedAt = new Date().toISOString();
         groupsChanged = true;
+        const cursors = this.getGroupCursors(g.id);
+        if (id in cursors) {
+          delete cursors[id];
+          writeJsonAtomic(this.getGroupCursorsFile(g.id), cursors);
+        }
       }
     }
     if (groupsChanged) this.saveGroups();
