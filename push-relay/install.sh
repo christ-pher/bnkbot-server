@@ -35,6 +35,9 @@ mkdir -p "${APP_DIR}"
 cp -r "${SRC_DIR}/src" "${SRC_DIR}/package.json" "${APP_DIR}/"
 chown -R root:bnkrelay "${APP_DIR}"
 chmod -R u=rwX,g=rX,o= "${APP_DIR}"
+if [[ -f "${SRC_DIR}/update.sh" ]]; then
+  install -m 0755 "${SRC_DIR}/update.sh" /usr/local/bin/bnkbot-relay-update
+fi
 
 echo "==> Preparing config directory ${CONF_DIR}..."
 mkdir -p "${CONF_DIR}"
