@@ -20,7 +20,7 @@ import { computeNextRun, matchesCron } from "../src/cron.ts";
 import { getContainerState, getDockerStatus } from "../src/docker.ts";
 import { parseMentionedAgents } from "../src/group-runtime.ts";
 import { createBnkServer } from "../src/index.ts";
-import { LfLineSplitter } from "../src/pi-runtime.ts";
+import { isSilentCronReply, LfLineSplitter } from "../src/pi-runtime.ts";
 import { CredentialVault, redactSecrets } from "../src/vault.ts";
 
 test("cron parser matches schedules and computes next runs", () => {
@@ -44,6 +44,11 @@ test("LF line splitter preserves Unicode line separators inside JSON strings", (
   assert.equal(lines2.length, 2);
   assert.equal(JSON.parse(lines2[0]).text, "hello\u2028world\u2029!");
   assert.equal(JSON.parse(lines2[1]).ok, true);
+  assert.equal(isSilentCronReply("[SILENT]"), true);
+  assert.equal(isSilentCronReply("HEARTBEAT_OK"), true);
+  assert.equal(isSilentCronReply("`NO_REPLY`"), true);
+  assert.equal(isSilentCronReply("**[PASS]**"), true);
+  assert.equal(isSilentCronReply("Found a great deal on Woot!"), false);
 });
 
 test("SQLite FTS5 brain stores, searches, queries read-only SQL, and cleans up rows", () => {

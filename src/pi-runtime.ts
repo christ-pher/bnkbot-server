@@ -55,6 +55,11 @@ export function resolvePiBinary(): string {
  * Splits a UTF-8 stream strictly on LF (\n), stripping an optional preceding CR (\r).
  * Does not split on Unicode U+2028/U+2029 as required by Pi's RPC framing spec.
  */
+export function isSilentCronReply(text: string): boolean {
+  const clean = text.trim().replace(/^[`"'*_\s]+|[`"'*_\s]+$/g, "");
+  return /^\[?(?:SILENT|NO_REPLY|HEARTBEAT_OK|PASS)\]?$/i.test(clean);
+}
+
 export class LfLineSplitter {
   private buffer = "";
 
@@ -148,6 +153,8 @@ class AgentProcess {
   private idleWaiters: Array<() => void> = [];
   private backgroundQueue: Promise<unknown> = Promise.resolve();
   private currentSource: "chat" | "cron" | "task" = "chat";
+  private deferredCronMessages: ChatMessage[] = [];
+  private cronRunHadSilentSentinel = false;
   private deferredReload = false;
   private uiTimeouts = new Map<string, NodeJS.Timeout>();
   pendingUi = new Map<string, PendingUiRequest>();
@@ -452,10 +459,14 @@ class AgentProcess {
       if (!this.draft) this.draft = { text: "", thinking: "", tools: new Map() };
       if (ev.type === "text_delta" && typeof ev.delta === "string") {
         this.draft.text += ev.delta;
-        this.emit({ type: "text_delta", agentId: this.agentId, delta: ev.delta });
+        if (!(this.currentSource === "cron" && this.deferredCronMessages.length > 0)) {
+          this.emit({ type: "text_delta", agentId: this.agentId, delta: ev.delta });
+        }
       } else if (ev.type === "thinking_delta" && typeof ev.delta === "string") {
         this.draft.thinking += ev.delta;
-        this.emit({ type: "thinking_delta", agentId: this.agentId, delta: ev.delta });
+        if (!(this.currentSource === "cron" && this.deferredCronMessages.length > 0)) {
+          this.emit({ type: "thinking_delta", agentId: this.agentId, delta: ev.delta });
+        }
       }
       return;
     }
@@ -470,7 +481,9 @@ class AgentProcess {
       };
       this.draft.tools.set(toolCall.id, toolCall);
       this.runTools.add(toolCall.name);
-      this.emit({ type: "tool_start", agentId: this.agentId, toolCall });
+      if (!(this.currentSource === "cron" && this.deferredCronMessages.length > 0)) {
+        this.emit({ type: "tool_start", agentId: this.agentId, toolCall });
+      }
       return;
     }
 
@@ -479,7 +492,9 @@ class AgentProcess {
       const output = extractToolText(rec.partialResult);
       const existing = this.draft?.tools.get(id);
       if (existing) existing.output = output;
-      this.emit({ type: "tool_update", agentId: this.agentId, toolCallId: id, output });
+      if (!(this.currentSource === "cron" && this.deferredCronMessages.length > 0)) {
+        this.emit({ type: "tool_update", agentId: this.agentId, toolCallId: id, output });
+      }
       return;
     }
 
@@ -494,14 +509,16 @@ class AgentProcess {
         existing.output = output;
         existing.durationMs = durationMs;
       }
-      this.emit({
-        type: "tool_end",
-        agentId: this.agentId,
-        toolCallId: id,
-        output,
-        isError,
-        durationMs,
-      });
+      if (!(this.currentSource === "cron" && this.deferredCronMessages.length > 0)) {
+        this.emit({
+          type: "tool_end",
+          agentId: this.agentId,
+          toolCallId: id,
+          output,
+          isError,
+          durationMs,
+        });
+      }
       return;
     }
 
@@ -531,6 +548,38 @@ class AgentProcess {
       const error = draft?.error || (typeof msg?.errorMessage === "string" ? msg.errorMessage : undefined);
 
       if (text || toolCalls.length > 0 || error) {
+        // Silent cron runs: buffer the scheduled trigger & tool-only steps until the bot emits
+        // a real non-silent message (or error). If it replies [SILENT]/HEARTBEAT_OK, drop chat clutter.
+        if (this.currentSource === "cron" && !error) {
+          if (text && isSilentCronReply(text)) {
+            this.cronRunHadSilentSentinel = true;
+            return;
+          }
+          if (!text && toolCalls.length > 0 && this.deferredCronMessages.length > 0) {
+            this.deferredCronMessages.push({
+              id: crypto.randomUUID(),
+              role: "assistant",
+              text: "",
+              thinking: thinking || undefined,
+              toolCalls,
+              timestamp: Date.now(),
+              source: this.currentSource,
+            });
+            return;
+          }
+        }
+
+        if (this.deferredCronMessages.length > 0) {
+          for (const deferred of this.deferredCronMessages.splice(0)) {
+            const stored = this.store.appendMessage(this.agentId, deferred);
+            this.emit({
+              type: deferred.role === "assistant" ? "message_final" : "message_created",
+              agentId: this.agentId,
+              message: stored,
+            });
+          }
+        }
+
         if (text) this.runOutputs.push(text);
         const finalMessage: ChatMessage = {
           id: crypto.randomUUID(),
@@ -552,6 +601,9 @@ class AgentProcess {
 
     if (type === "agent_settled") {
       const aborted = Boolean(rec.aborted);
+      const wasSilentCron = this.currentSource === "cron" && this.cronRunHadSilentSentinel;
+      this.deferredCronMessages = [];
+      this.cronRunHadSilentSentinel = false;
       this.isStreaming = false;
       this.statusText = undefined;
       this.emit({ type: "agent_status", agentId: this.agentId, isStreaming: false });
@@ -584,7 +636,10 @@ class AgentProcess {
         if (this.runError && !combinedOutput) {
           w.reject(new Error(this.runError));
         } else {
-          w.resolve(combinedOutput || (aborted ? "(aborted)" : "(completed with no text output)"));
+          w.resolve(
+            combinedOutput ||
+              (aborted ? "(aborted)" : wasSilentCron ? "" : "(completed with no text output)")
+          );
         }
       }
 
@@ -701,12 +756,23 @@ class AgentProcess {
       timestamp: Date.now(),
       source,
     };
-    const storedUserMsg = this.store.appendMessage(this.agentId, userMsg);
-    this.emit({ type: "message_created", agentId: this.agentId, message: storedUserMsg });
-    const updated = this.store.getAgent(this.agentId);
-    if (updated) this.emit({ type: "agent_updated", agent: updated });
+    this.cronRunHadSilentSentinel = false;
+    if (source === "cron") {
+      // Defer writing the scheduled event marker until the bot produces a non-silent reply or error.
+      this.deferredCronMessages = [userMsg];
+    } else {
+      this.deferredCronMessages = [];
+      const storedUserMsg = this.store.appendMessage(this.agentId, userMsg);
+      this.emit({ type: "message_created", agentId: this.agentId, message: storedUserMsg });
+      const updated = this.store.getAgent(this.agentId);
+      if (updated) this.emit({ type: "agent_updated", agent: updated });
+    }
 
     let promptMessage = opts.message;
+    if (source === "cron") {
+      promptMessage +=
+        "\n\n[Scheduler note: If there is nothing notable or actionable to report to the user, reply with exactly [SILENT] and nothing else. Your run will still be logged in cron history without messaging the user.]";
+    }
     if (savedFiles.length > 0) {
       const list = savedFiles
         .map((f) => {

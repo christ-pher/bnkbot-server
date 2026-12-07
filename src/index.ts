@@ -328,18 +328,21 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         message: `[Scheduled Cron: ${cron.name}]\n${cron.prompt}`,
         source: "cron",
       });
+      const silent = !output.trim();
       const updated = store.recordCronRun(cronId, {
         startedAt,
         finishedAt: new Date().toISOString(),
         status: "ok",
-        output,
+        output: silent ? "(silent — nothing to report)" : output,
       });
       if (updated) {
         broadcast({ type: "cron_updated", cron: updated });
-        void sendExpoPush(store.getPushTokens(), `${agent.name} · ${cron.name}`, output, {
-          agentId: agent.id,
-          cronId: cron.id,
-        });
+        if (!silent) {
+          void sendExpoPush(store.getPushTokens(), `${agent.name} · ${cron.name}`, output, {
+            agentId: agent.id,
+            cronId: cron.id,
+          });
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
