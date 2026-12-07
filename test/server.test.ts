@@ -228,6 +228,26 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
       body: JSON.stringify({ id: "bnk-ask-user", enabled: true }),
     });
     assert.equal(toggleOn.status, 200);
+
+    // Shared User Profile ("About Me") syncs automatically into every agent's AGENTS.md
+    const profRes = await fetch(`${base}/api/profile`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        name: "Chris",
+        location: "Chicago, IL",
+        timezone: "America/Chicago",
+        notes: "Runs a Proxmox homelab and prefers concise replies.",
+      }),
+    });
+    assert.equal(profRes.status, 200);
+    const profData = (await profRes.json()) as { profile: { name: string }; syncedAgents: number };
+    assert.equal(profData.profile.name, "Chris");
+    assert.equal(profData.syncedAgents, 1);
+    const syncedMd = fs.readFileSync(app.store.getAgentPaths(agents[0].id).agentsMd, "utf8");
+    assert.ok(syncedMd.includes("## About the User"));
+    assert.ok(syncedMd.includes("Chicago, IL"));
+    assert.ok(syncedMd.includes("America/Chicago"));
     assert.ok(wsInfo.memory.includes("bnk_brain_query"));
     assert.ok(wsInfo.skills.includes("bnk-brain"));
     assert.ok(wsInfo.skills.includes("bnk-browser"));

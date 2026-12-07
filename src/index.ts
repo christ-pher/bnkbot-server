@@ -524,6 +524,28 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     }
 
     try {
+      // --- Shared User Profile ("About Me" synced to all agents) ---
+      if (pathname === "/api/profile" && method === "GET") {
+        sendJson(res, 200, { profile: store.getUserProfile() });
+        return;
+      }
+
+      if (pathname === "/api/profile" && (method === "PUT" || method === "PATCH")) {
+        const body = await readJsonBody(req);
+        const profile = store.updateUserProfile({
+          ...(typeof body.name === "string" ? { name: body.name } : {}),
+          ...(typeof body.location === "string" ? { location: body.location } : {}),
+          ...(typeof body.timezone === "string" ? { timezone: body.timezone } : {}),
+          ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
+        });
+        const allAgents = store.listAgents();
+        for (const a of allAgents) {
+          await runtime.reloadAgent(a.id, runtime.isStreaming(a.id)).catch(() => {});
+        }
+        sendJson(res, 200, { profile, syncedAgents: allAgents.length });
+        return;
+      }
+
       // --- Inference Config & Models ---
       if (pathname === "/api/config/inference" && method === "GET") {
         sendJson(res, 200, { inference: store.getPublicInferenceConfig() });

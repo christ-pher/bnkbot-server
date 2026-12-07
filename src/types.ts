@@ -17,6 +17,14 @@ export interface InferenceConfig {
   models: ModelConfig[];
 }
 
+export interface UserProfile {
+  name: string;
+  location: string;
+  timezone: string;
+  notes: string;
+  updatedAt?: string;
+}
+
 export interface AgentRecord {
   id: string;
   name: string;

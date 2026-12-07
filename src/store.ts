@@ -20,6 +20,7 @@ import type {
   ModelConfig,
   TaskItem,
   ThinkingLevel,
+  UserProfile,
 } from "./types.ts";
 
 export interface StoreOptions {
@@ -527,7 +528,17 @@ export default function (pi: ExtensionAPI) {
 `;
 }
 
-function renderAgentsMd(agent: AgentRecord, paths: AgentPaths): string {
+function renderUserProfileSection(profile: UserProfile): string {
+  const lines: string[] = [];
+  if (profile.name.trim()) lines.push(`- **Name:** ${profile.name.trim()}`);
+  if (profile.location.trim()) lines.push(`- **Location:** ${profile.location.trim()}`);
+  if (profile.timezone.trim()) lines.push(`- **Timezone:** ${profile.timezone.trim()}`);
+  if (profile.notes.trim()) lines.push(`- **Context & preferences:** ${profile.notes.trim()}`);
+  if (lines.length === 0) return "";
+  return `\n## About the User\n${lines.join("\n")}\n`;
+}
+
+function renderAgentsMd(agent: AgentRecord, paths: AgentPaths, profile: UserProfile): string {
   const isDocker = agent.runtime === "docker";
   const wsPath = isDocker ? "/workspace" : paths.workspace;
   const extPath = isDocker ? "/pi-agent/extensions" : paths.extensionsDir;
@@ -536,6 +547,7 @@ function renderAgentsMd(agent: AgentRecord, paths: AgentPaths): string {
   const envLine = isDocker
     ? "Isolated Linux **Docker container** with persistent \`/workspace\` (uploads in \`/workspace/uploads/\`) and \`/pi-agent\`."
     : `Dedicated host workspace at \`${wsPath}\` (uploads in \`${wsPath}/uploads/\`).`;
+  const userSection = renderUserProfileSection(profile);
 
   return `# ${agent.name}
 
@@ -543,7 +555,7 @@ ${agent.description}
 
 ## Role & Goals
 ${agent.systemPrompt}
-
+${userSection}
 ## Built-In Platform Capabilities & Tool Discovery
 Do not wait to be told which tool or skill to use. Before guessing, improvising, or asking the user to do manual work, **inspect your available tools and skills and choose the best fit automatically**:
 - **Skills first (progressive disclosure):** Check the available skills listed in your system prompt (in \`${skillsPath}\`). Whenever a task matches a built-in or custom skill, read its \`SKILL.md\` (via \`read\` or \`bnk_manage_skill(action="read")\`) before acting.
@@ -566,6 +578,7 @@ export class Store {
   readonly defaultRuntime: AgentRuntimeMode;
   private readonly getDockerInferenceProxy?: () => { baseUrl: string; apiKey: string } | null;
   private inference: InferenceConfig;
+  private profile: UserProfile;
   private agents: AgentRecord[];
   private crons: CronJob[];
   private tasks: TaskItem[];
@@ -577,6 +590,12 @@ export class Store {
     this.getDockerInferenceProxy = options.getDockerInferenceProxy;
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.inference = this.loadInitialInferenceConfig();
+    this.profile = readJson<UserProfile>(this.file("profile.json"), {
+      name: "",
+      location: "",
+      timezone: "",
+      notes: "",
+    });
     this.agents = readJson<AgentRecord[]>(this.file("agents.json"), []);
     this.crons = readJson<CronJob[]>(this.file("crons.json"), []);
     this.tasks = readJson<TaskItem[]>(this.file("tasks.json"), []);
@@ -886,6 +905,26 @@ export class Store {
     syncDefaultSkills(paths.skillsDir);
   }
 
+  getUserProfile(): UserProfile {
+    return { ...this.profile };
+  }
+
+  updateUserProfile(patch: Partial<UserProfile>): UserProfile {
+    const next: UserProfile = {
+      name: patch.name !== undefined ? patch.name.trim() : this.profile.name,
+      location: patch.location !== undefined ? patch.location.trim() : this.profile.location,
+      timezone: patch.timezone !== undefined ? patch.timezone.trim() : this.profile.timezone,
+      notes: patch.notes !== undefined ? patch.notes.trim() : this.profile.notes,
+      updatedAt: new Date().toISOString(),
+    };
+    this.profile = next;
+    writeJsonAtomic(this.file("profile.json"), this.profile);
+    for (const agent of this.agents) {
+      this.syncAgentsMd(agent);
+    }
+    return this.getUserProfile();
+  }
+
   private syncAgentsMd(agent: AgentRecord): void {
     const paths = this.getAgentPaths(agent.id);
     let existingMemory = "";
@@ -897,7 +936,7 @@ export class Store {
         existingMemory = current.slice(idx + marker.length);
       }
     }
-    const next = renderAgentsMd(agent, paths) + existingMemory;
+    const next = renderAgentsMd(agent, paths, this.profile) + existingMemory;
     fs.mkdirSync(paths.workspace, { recursive: true });
     fs.writeFileSync(paths.agentsMd, next, "utf8");
   }
