@@ -11,11 +11,25 @@ export interface ApnsConfig {
   defaultSandbox?: boolean;
 }
 
+export interface ApnsSenderMember {
+  name: string;
+  color: string;
+}
+
+export interface ApnsSenderMeta {
+  name: string;
+  color: string;
+  isGroup?: boolean;
+  members?: ApnsSenderMember[];
+}
+
 export interface ApnsPayload {
   deviceToken: string;
   title: string;
   body: string;
   data?: Record<string, string>;
+  sender?: ApnsSenderMeta;
+  threadId?: string;
   sandbox?: boolean;
   sound?: string;
   badge?: number;
@@ -107,16 +121,20 @@ export class ApnsClient {
   send(payload: ApnsPayload): Promise<ApnsSendResult> {
     const sandbox = payload.sandbox ?? this.defaultSandbox;
     const session = this.getSession(sandbox);
-    const body = JSON.stringify({
-      aps: {
-        alert: {
-          title: payload.title,
-          body: payload.body,
-        },
-        sound: payload.sound || "default",
-        ...(typeof payload.badge === "number" ? { badge: payload.badge } : {}),
+    const aps: Record<string, unknown> = {
+      alert: {
+        title: payload.title,
+        body: payload.body,
       },
+      sound: payload.sound || "default",
+      ...(typeof payload.badge === "number" ? { badge: payload.badge } : {}),
+      ...(payload.sender ? { "mutable-content": 1 } : {}),
+      ...(payload.threadId ? { "thread-id": payload.threadId } : {}),
+    };
+    const body = JSON.stringify({
+      aps,
       ...(payload.data || {}),
+      ...(payload.sender ? { bnkSender: payload.sender } : {}),
     });
 
     return new Promise<ApnsSendResult>((resolve) => {

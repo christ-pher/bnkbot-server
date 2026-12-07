@@ -85,20 +85,39 @@ test("relay enforces auth, token validation, payload sanitization, 410 unregiste
     });
     assert.equal(badTok.status, 400);
 
-    // Valid push succeeds & strips unknown metadata keys
+    // Valid push succeeds, strips unknown metadata keys, and sanitizes sender metadata for Communication Notifications
     const okRes = await fetch(`${base}/v1/push`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({
         deviceToken: validToken,
-        title: "Boonk",
-        body: "Woot deal found!",
-        data: { agentId: "woot-1", type: "cron", evilKey: "drop-me" },
+        title: "Homelab Squad",
+        body: "Ops: Woot deal found!",
+        data: { groupId: "group-1", type: "group_reply", evilKey: "drop-me" },
+        sender: {
+          name: "Homelab Squad",
+          color: "#5E5CE6",
+          isGroup: true,
+          members: [
+            { name: "Boonk", color: "#0A84FF" },
+            { name: "Ops", color: "invalid-color" },
+          ],
+        },
       }),
     });
     assert.equal(okRes.status, 200);
     assert.equal(sent.length, 1);
-    assert.deepEqual(sent[0].data, { agentId: "woot-1", type: "cron" });
+    assert.deepEqual(sent[0].data, { groupId: "group-1", type: "group_reply" });
+    assert.equal(sent[0].threadId, "group:group-1");
+    assert.deepEqual(sent[0].sender, {
+      name: "Homelab Squad",
+      color: "#5E5CE6",
+      isGroup: true,
+      members: [
+        { name: "Boonk", color: "#0A84FF" },
+        { name: "Ops", color: "#0A84FF" },
+      ],
+    });
 
     // 410 Unregistered propagated cleanly so bnkbot-server can prune stale tokens
     const deadRes = await fetch(`${base}/v1/push`, {

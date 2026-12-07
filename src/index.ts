@@ -141,16 +141,25 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 
 const APNS_HEX_TOKEN_RE = /^[a-fA-F0-9]{64,200}$/;
 
+interface PushSenderMeta {
+  name: string;
+  color: string;
+  isGroup?: boolean;
+  members?: Array<{ name: string; color: string }>;
+}
+
 async function sendPushNotifications(opts: {
   tokens: string[];
   title: string;
   body: string;
   data: Record<string, unknown>;
+  sender?: PushSenderMeta;
+  threadId?: string;
   relayUrl?: string;
   relayToken?: string;
   onUnregistered?: (token: string) => void;
 }): Promise<{ delivered: number; failed: number; lastError?: string }> {
-  const { tokens, title, body, data, relayUrl, relayToken, onUnregistered } = opts;
+  const { tokens, title, body, data, sender, threadId, relayUrl, relayToken, onUnregistered } = opts;
   let delivered = 0;
   let failed = 0;
   let lastError: string | undefined;
@@ -178,6 +187,8 @@ async function sendPushNotifications(opts: {
             title: cleanTitle,
             body: cleanBody,
             data,
+            ...(sender ? { sender } : {}),
+            ...(threadId ? { threadId } : {}),
           }),
           signal: AbortSignal.timeout(10_000),
         });
@@ -265,16 +276,47 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     }
   >();
 
-  const pushToDevices = (title: string, body: string, data: Record<string, unknown>) =>
+  const pushToDevices = (
+    title: string,
+    body: string,
+    data: Record<string, unknown>,
+    sender?: PushSenderMeta,
+    threadId?: string
+  ) =>
     sendPushNotifications({
       tokens: store.getPushTokens(),
       title,
       body,
       data,
+      sender,
+      threadId,
       relayUrl: pushRelayUrl || undefined,
       relayToken: pushRelayToken || undefined,
       onUnregistered: (tok) => store.removePushToken(tok),
     });
+
+  const agentSenderMeta = (agentId?: string): PushSenderMeta | undefined => {
+    if (!agentId) return undefined;
+    const a = store.getAgent(agentId);
+    if (!a) return undefined;
+    return { name: a.name, color: a.color || "#0A84FF" };
+  };
+
+  const groupSenderMeta = (groupId: string): PushSenderMeta | undefined => {
+    const g = store.getGroup(groupId);
+    if (!g) return undefined;
+    const members = g.memberIds
+      .map((mid) => store.getAgent(mid))
+      .filter((a): a is NonNullable<typeof a> => Boolean(a))
+      .slice(0, 3)
+      .map((a) => ({ name: a.name, color: a.color || "#0A84FF" }));
+    return {
+      name: g.name,
+      color: g.color || "#5E5CE6",
+      isGroup: true,
+      members,
+    };
+  };
 
   const broadcast = (event: ServerEvent) => {
     const serialized = JSON.stringify(event);
@@ -294,10 +336,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       event.message.text.trim()
     ) {
       const agent = store.getAgent(event.agentId);
-      void pushToDevices(agent?.name || "BNKBot", event.message.text.trim(), {
-        agentId: event.agentId,
-        type: "chat_reply",
-      });
+      void pushToDevices(
+        agent?.name || "BNKBot",
+        event.message.text.trim(),
+        { agentId: event.agentId, type: "chat_reply" },
+        agentSenderMeta(event.agentId),
+        `agent:${event.agentId}`
+      );
     } else if (
       openClients === 0 &&
       event.type === "group_message_created" &&
@@ -306,10 +351,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     ) {
       const group = store.getGroup(event.groupId);
       const prefix = event.message.agentName ? `${event.message.agentName}: ` : "";
-      void pushToDevices(group?.name || "Group Chat", `${prefix}${event.message.text.trim()}`, {
-        groupId: event.groupId,
-        type: "group_reply",
-      });
+      void pushToDevices(
+        group?.name || "Group Chat",
+        `${prefix}${event.message.text.trim()}`,
+        { groupId: event.groupId, type: "group_reply" },
+        groupSenderMeta(event.groupId),
+        `group:${event.groupId}`
+      );
     }
   };
 
@@ -433,10 +481,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       if (updated) {
         broadcast({ type: "cron_updated", cron: updated });
         if (!silent) {
-          void pushToDevices(`${agent.name} · ${cron.name}`, output, {
-            agentId: agent.id,
-            cronId: cron.id,
-          });
+          void pushToDevices(
+            `${agent.name} · ${cron.name}`,
+            output,
+            { agentId: agent.id, cronId: cron.id },
+            agentSenderMeta(agent.id),
+            `agent:${agent.id}`
+          );
         }
       }
     } catch (err) {
@@ -476,10 +527,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       });
       if (done) {
         broadcast({ type: "task_updated", task: done });
-        void pushToDevices(`${agent.name} finished "${task.title}"`, output, {
-          agentId: agent.id,
-          taskId: task.id,
-        });
+        void pushToDevices(
+          `${agent.name} finished "${task.title}"`,
+          output,
+          { agentId: agent.id, taskId: task.id },
+          agentSenderMeta(agent.id),
+          `agent:${agent.id}`
+        );
       }
     } catch (err) {
       const failed = store.updateTask(taskId, {
@@ -1066,7 +1120,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
                 void pushToDevices(
                   `${ag?.name || "BNKBot"} needs a credential`,
                   `Tap to securely enter "${request.label}" in your encrypted vault.`,
-                  { agentId, requestId: request.id, type: "credential_request" }
+                  { agentId, requestId: request.id, type: "credential_request" },
+                  agentSenderMeta(agentId),
+                  `agent:${agentId}`
                 );
               }
             }
@@ -1427,7 +1483,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             return;
           }
           const tokens = store.getPushTokens();
-          await pushToDevices(title, message, { agentId, type: "agent_notify" });
+          await pushToDevices(
+            title,
+            message,
+            { agentId, type: "agent_notify" },
+            agentSenderMeta(agentId),
+            `agent:${agentId}`
+          );
           broadcast({ type: "extension_notify", agentId, message: `${title}: ${message}`, notifyType: "info" });
           sendJson(res, 200, { sent: true, deviceCount: tokens.length });
           return;
@@ -1918,10 +1980,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           sendJson(res, 400, { error: "No iOS push token registered yet. Tap Enable in Settings first." });
           return;
         }
+        const firstAgent = store.listAgents()[0];
         const result = await pushToDevices(
-          "BNKBot",
+          firstAgent?.name || "BNKBot",
           "Push notifications via your APNs relay are working!",
-          { type: "test" }
+          { type: "test", ...(firstAgent ? { agentId: firstAgent.id } : {}) },
+          firstAgent ? { name: firstAgent.name, color: firstAgent.color || "#0A84FF" } : undefined,
+          firstAgent ? `agent:${firstAgent.id}` : undefined
         );
         if (result.delivered === 0 && result.lastError) {
           sendJson(res, 502, {

@@ -2,10 +2,11 @@ import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ApnsClient, type ApnsPayload, type ApnsSendResult } from "./apns.ts";
+import { ApnsClient, type ApnsPayload, type ApnsSendResult, type ApnsSenderMeta } from "./apns.ts";
 
 const MAX_BODY_BYTES = 8 * 1024; // 8 KB max (Apple APNs payload limit is 4 KB)
 const HEX_TOKEN_RE = /^[a-fA-F0-9]{64,200}$/;
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const ALLOWED_DATA_KEYS = new Set(["agentId", "groupId", "cronId", "taskId", "requestId", "type"]);
 
 export interface RelayOptions {
@@ -126,6 +127,31 @@ function sanitizeData(raw: unknown): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function sanitizeSender(raw: unknown): ApnsSenderMeta | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const name = typeof rec.name === "string" ? rec.name.trim().slice(0, 48) : "";
+  const color = typeof rec.color === "string" && HEX_COLOR_RE.test(rec.color.trim()) ? rec.color.trim() : "#0A84FF";
+  if (!name) return undefined;
+  const isGroup = rec.isGroup === true;
+  let members: Array<{ name: string; color: string }> | undefined;
+  if (Array.isArray(rec.members)) {
+    const cleaned = rec.members
+      .slice(0, 3)
+      .map((m) => {
+        if (!m || typeof m !== "object") return null;
+        const mr = m as Record<string, unknown>;
+        const mName = typeof mr.name === "string" ? mr.name.trim().slice(0, 40) : "";
+        const mColor =
+          typeof mr.color === "string" && HEX_COLOR_RE.test(mr.color.trim()) ? mr.color.trim() : "#0A84FF";
+        return mName ? { name: mName, color: mColor } : null;
+      })
+      .filter((x): x is { name: string; color: string } => Boolean(x));
+    if (cleaned.length > 0) members = cleaned;
+  }
+  return { name, color, ...(isGroup ? { isGroup: true } : {}), ...(members ? { members } : {}) };
+}
+
 export function createPushRelayServer(opts: RelayOptions = {}) {
   const host = opts.host ?? process.env.RELAY_HOST ?? "0.0.0.0";
   const port = opts.port ?? Number.parseInt(process.env.RELAY_PORT || "8790", 10);
@@ -194,6 +220,15 @@ export function createPushRelayServer(opts: RelayOptions = {}) {
       const msgBody = typeof body.body === "string" ? body.body.trim().slice(0, 256) : "";
       const sandbox = body.sandbox === true;
       const data = sanitizeData(body.data);
+      const sender = sanitizeSender(body.sender);
+      const threadId =
+        typeof body.threadId === "string" && body.threadId.trim()
+          ? body.threadId.trim().slice(0, 80)
+          : data?.groupId
+          ? `group:${data.groupId}`
+          : data?.agentId
+          ? `agent:${data.agentId}`
+          : undefined;
 
       if (!HEX_TOKEN_RE.test(deviceToken)) {
         sendJson(res, 400, { error: "Valid hex APNs deviceToken is required" });
@@ -214,6 +249,8 @@ export function createPushRelayServer(opts: RelayOptions = {}) {
         title: title || "BNKBot",
         body: msgBody || title,
         data,
+        sender,
+        threadId,
         sandbox,
       });
 
