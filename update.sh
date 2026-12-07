@@ -114,7 +114,7 @@ main() {
   local PORT="8787"
   local TOKEN=""
   local envf
-  for envf in /etc/bnk-agentd/env "${HOME}/.config/bnk-agentd/env"; do
+  for envf in /etc/bnk-agentd/env "${HOME}/.config/bnk-agentd/env" "${SERVER_DIR}/.env"; do
     if [[ -r "$envf" ]]; then
       # shellcheck disable=SC1090
       source "$envf" || true
@@ -127,26 +127,31 @@ main() {
   local AUTH_HEADER=()
   [[ -n "$TOKEN" ]] && AUTH_HEADER=(-H "Authorization: Bearer ${TOKEN}")
 
-  # 5. Optionally recreate running agent containers on the refreshed image (data preserved!)
-  if [[ "$REBUILD_CONTAINERS" -eq 1 ]]; then
-    echo "==> Recreating agent containers on bnk-pi-agent:latest (workspaces, brain.db, crontabs, and vault preserved)..."
-    local AGENT_IDS aid
-    AGENT_IDS="$(curl -sf "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/agents" | "$JS_BIN" -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); for (const a of d.agents || []) if (a.runtime === "docker") console.log(a.id);')"
-    for aid in $AGENT_IDS; do
-      echo "  -> Rebuilding container for ${aid}..."
-      curl -sf -X POST "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/agents/${aid}/rebuild" >/dev/null
-    done
-  elif [[ "$IMAGE_REBUILT" -eq 1 ]]; then
-    echo "  [tip] Docker image updated. Run 'bnkbot-update --rebuild-containers' (or tap 'Rebuild Docker Container' in the app) to upgrade existing containers."
-  fi
-
   echo "==> Health check:"
   local HEALTH_JSON
-  HEALTH_JSON="$(curl -sf --retry 5 --retry-delay 1 --retry-connrefused "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/health" || true)"
+  HEALTH_JSON="$(curl -sf --retry 10 --retry-delay 1 --retry-connrefused "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/health" || true)"
   if [[ -n "$HEALTH_JSON" ]]; then
     printf '%s' "$HEALTH_JSON" | "$JS_BIN" -e 'const h = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(`  [ok] ${h.service} on ${h.hostname} · Pi ${h.piVersion} · Docker ${h.docker?.imageReady ? "Ready" : "Off"} · Agents: ${h.counts?.agents ?? 0}`);'
   else
     echo "  [warn] Health check did not respond yet on port ${PORT}. Check: journalctl -u bnk-agentd -n 20"
+  fi
+
+  # 5. Optionally recreate running agent containers on the refreshed image (data preserved!)
+  if [[ "$REBUILD_CONTAINERS" -eq 1 ]]; then
+    echo "==> Recreating agent containers on bnk-pi-agent:latest (workspaces, brain.db, crontabs, and vault preserved)..."
+    local AGENTS_JSON AGENT_IDS aid
+    AGENTS_JSON="$(curl -sf --retry 5 --retry-delay 1 --retry-connrefused "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/agents" || true)"
+    if [[ -z "$AGENTS_JSON" ]]; then
+      echo "  [warn] Could not query /api/agents on port ${PORT} (check BNK_SERVER_TOKEN / journalctl -u bnk-agentd -n 20)."
+    else
+      AGENT_IDS="$(printf '%s' "$AGENTS_JSON" | "$JS_BIN" -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); for (const a of d.agents || []) if (a.runtime === "docker") console.log(a.id);')"
+      for aid in $AGENT_IDS; do
+        echo "  -> Rebuilding container for ${aid}..."
+        curl -sf -X POST "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/agents/${aid}/rebuild" >/dev/null
+      done
+    fi
+  elif [[ "$IMAGE_REBUILT" -eq 1 ]]; then
+    echo "  [tip] Docker image updated. Run 'bnkbot-update --rebuild-containers' (or tap 'Rebuild Docker Container' in the app) to upgrade existing containers."
   fi
 }
 
