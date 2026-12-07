@@ -80,6 +80,24 @@ export interface ChatMessage {
   error?: string;
 }
 
+export interface GroupRecord {
+  id: string;
+  name: string;
+  description: string;
+  color: string;
+  memberIds: string[];
+  createdAt: string;
+  updatedAt: string;
+  lastMessagePreview?: string;
+  lastActivityAt?: string;
+}
+
+export interface GroupMessage extends ChatMessage {
+  agentId?: string;
+  agentName?: string;
+  agentColor?: string;
+}
+
 export interface CronRun {
   startedAt: string;
   finishedAt: string;
@@ -176,4 +194,14 @@ export type ServerEvent =
   | { type: "task_deleted"; taskId: string }
   | { type: "agent_updated"; agent: AgentRecord }
   | { type: "agent_deleted"; agentId: string }
+  | { type: "group_updated"; group: GroupRecord }
+  | { type: "group_deleted"; groupId: string }
+  | { type: "group_status"; groupId: string; isRunning: boolean; activeAgentId?: string; activeAgentName?: string }
+  | { type: "group_message_created"; groupId: string; message: GroupMessage }
+  | { type: "group_text_delta"; groupId: string; agentId: string; agentName: string; agentColor: string; delta: string }
+  | { type: "group_thinking_delta"; groupId: string; agentId: string; agentName: string; agentColor: string; delta: string }
+  | { type: "group_tool_start"; groupId: string; agentId: string; agentName: string; agentColor: string; toolCall: ToolCallItem }
+  | { type: "group_tool_update"; groupId: string; agentId: string; toolCallId: string; output: string }
+  | { type: "group_tool_end"; groupId: string; agentId: string; toolCallId: string; output: string; isError: boolean; durationMs?: number }
+  | { type: "group_turn_done"; groupId: string; agentId: string }
   | { type: "error"; agentId?: string; message: string };

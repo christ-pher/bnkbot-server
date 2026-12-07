@@ -16,6 +16,8 @@ import type {
   ChatMessage,
   CronJob,
   FileAttachment,
+  GroupMessage,
+  GroupRecord,
   InferenceConfig,
   ModelConfig,
   TaskItem,
@@ -580,6 +582,7 @@ export class Store {
   private inference: InferenceConfig;
   private profile: UserProfile;
   private agents: AgentRecord[];
+  private groups: GroupRecord[];
   private crons: CronJob[];
   private tasks: TaskItem[];
   private pushTokens: Set<string>;
@@ -597,6 +600,7 @@ export class Store {
       notes: "",
     });
     this.agents = readJson<AgentRecord[]>(this.file("agents.json"), []);
+    this.groups = readJson<GroupRecord[]>(this.file("groups.json"), []);
     this.crons = readJson<CronJob[]>(this.file("crons.json"), []);
     this.tasks = readJson<TaskItem[]>(this.file("tasks.json"), []);
     this.pushTokens = new Set(readJson<string[]>(this.file("push-tokens.json"), []));
@@ -1052,6 +1056,15 @@ export class Store {
     this.saveCrons();
     this.tasks = this.tasks.filter((t) => t.agentId !== id);
     this.saveTasks();
+    let groupsChanged = false;
+    for (const g of this.groups) {
+      if (g.memberIds.includes(id)) {
+        g.memberIds = g.memberIds.filter((mid) => mid !== id);
+        g.updatedAt = new Date().toISOString();
+        groupsChanged = true;
+      }
+    }
+    if (groupsChanged) this.saveGroups();
     const paths = this.getAgentPaths(id);
     closeBrain(paths.brainDb);
     fs.rmSync(paths.root, { recursive: true, force: true });
@@ -1428,6 +1441,125 @@ export class Store {
 
   private saveTasks(): void {
     writeJsonAtomic(this.file("tasks.json"), this.tasks);
+  }
+
+  // --- Group Chats ---
+  listGroups(): GroupRecord[] {
+    return [...this.groups].sort((a, b) =>
+      (b.lastActivityAt || b.updatedAt).localeCompare(a.lastActivityAt || a.updatedAt)
+    );
+  }
+
+  getGroup(id: string): GroupRecord | undefined {
+    return this.groups.find((g) => g.id === id);
+  }
+
+  private getGroupDir(groupId: string): string {
+    return path.join(this.dataDir, "groups", groupId);
+  }
+
+  private getGroupMessagesFile(groupId: string): string {
+    return path.join(this.getGroupDir(groupId), "messages.json");
+  }
+
+  createGroup(input: {
+    name: string;
+    description?: string;
+    color?: string;
+    memberIds: string[];
+  }): GroupRecord {
+    const cleanName = input.name.trim();
+    if (!cleanName) throw new Error("Group name is required");
+    const validIds = [...new Set(input.memberIds)].filter((aid) => Boolean(this.getAgent(aid)));
+    if (validIds.length === 0) throw new Error("Select at least one agent for the group");
+    const now = new Date().toISOString();
+    const group: GroupRecord = {
+      id: slugId("group", cleanName),
+      name: cleanName,
+      description: input.description?.trim() || "",
+      color: input.color || "#5E5CE6",
+      memberIds: validIds,
+      createdAt: now,
+      updatedAt: now,
+      lastActivityAt: now,
+    };
+    this.groups.push(group);
+    this.saveGroups();
+    fs.mkdirSync(this.getGroupDir(group.id), { recursive: true });
+    return group;
+  }
+
+  updateGroup(
+    id: string,
+    patch: Partial<
+      Pick<GroupRecord, "name" | "description" | "color" | "memberIds" | "lastMessagePreview" | "lastActivityAt">
+    >
+  ): GroupRecord | undefined {
+    const idx = this.groups.findIndex((g) => g.id === id);
+    if (idx === -1) return undefined;
+    if (patch.name !== undefined && !patch.name.trim()) {
+      throw new Error("Group name cannot be empty");
+    }
+    const prev = this.groups[idx];
+    let nextMembers = prev.memberIds;
+    if (patch.memberIds !== undefined) {
+      nextMembers = [...new Set(patch.memberIds)].filter((aid) => Boolean(this.getAgent(aid)));
+      if (nextMembers.length === 0) throw new Error("Group must have at least one agent");
+    }
+    const updated: GroupRecord = {
+      ...prev,
+      ...patch,
+      name: patch.name !== undefined ? patch.name.trim() : prev.name,
+      description: patch.description !== undefined ? patch.description.trim() : prev.description,
+      memberIds: nextMembers,
+      updatedAt: new Date().toISOString(),
+    };
+    this.groups[idx] = updated;
+    this.saveGroups();
+    return updated;
+  }
+
+  deleteGroup(id: string): boolean {
+    const idx = this.groups.findIndex((g) => g.id === id);
+    if (idx === -1) return false;
+    this.groups.splice(idx, 1);
+    this.saveGroups();
+    fs.rmSync(this.getGroupDir(id), { recursive: true, force: true });
+    return true;
+  }
+
+  getGroupMessages(groupId: string): GroupMessage[] {
+    return readJson<GroupMessage[]>(this.getGroupMessagesFile(groupId), []);
+  }
+
+  appendGroupMessage(groupId: string, msg: GroupMessage): void {
+    const messages = this.getGroupMessages(groupId);
+    messages.push(msg);
+    const trimmed = messages.slice(-400);
+    writeJsonAtomic(this.getGroupMessagesFile(groupId), trimmed);
+    const senderPrefix = msg.role === "assistant" && msg.agentName ? `${msg.agentName}: ` : "";
+    const previewBody =
+      msg.text?.trim() ||
+      (msg.toolCalls && msg.toolCalls.length > 0 ? `Used ${msg.toolCalls[0].name}` : "") ||
+      (msg.images?.length ? "[Image]" : "");
+    if (previewBody) {
+      this.updateGroup(groupId, {
+        lastMessagePreview: `${senderPrefix}${previewBody}`.slice(0, 140),
+        lastActivityAt: new Date(msg.timestamp).toISOString(),
+      });
+    }
+  }
+
+  clearGroupMessages(groupId: string): void {
+    writeJsonAtomic(this.getGroupMessagesFile(groupId), []);
+    this.updateGroup(groupId, {
+      lastMessagePreview: undefined,
+      lastActivityAt: new Date().toISOString(),
+    });
+  }
+
+  private saveGroups(): void {
+    writeJsonAtomic(this.file("groups.json"), this.groups);
   }
 
   // --- Push Tokens ---

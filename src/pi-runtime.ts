@@ -19,7 +19,7 @@ import type {
 
 const ALL_BUILTIN_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 
-function buildPiToolFlags(toolsCsv?: string): string[] {
+export function buildPiToolFlags(toolsCsv?: string): string[] {
   const requested = (toolsCsv || ALL_BUILTIN_TOOLS.join(","))
     .split(",")
     .map((s) => s.trim())

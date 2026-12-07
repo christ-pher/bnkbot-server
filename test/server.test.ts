@@ -18,6 +18,7 @@ import {
 } from "../src/brain.ts";
 import { computeNextRun, matchesCron } from "../src/cron.ts";
 import { getContainerState, getDockerStatus } from "../src/docker.ts";
+import { parseMentionedAgents } from "../src/group-runtime.ts";
 import { createBnkServer } from "../src/index.ts";
 import { LfLineSplitter } from "../src/pi-runtime.ts";
 import { CredentialVault, redactSecrets } from "../src/vault.ts";
@@ -493,6 +494,85 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
         assert.equal(getContainerState(agents[0].id), "missing");
       }
     }
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("group chats support CRUD, @mention parsing, and member cleanup", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-groups-test-"));
+  const app = createBnkServer({
+    port: 0,
+    host: "127.0.0.1",
+    dataDir: tmpDir,
+    authToken: "grp-tok",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+  });
+  const { port } = await app.start();
+  const base = `http://127.0.0.1:${port}`;
+  const headers = {
+    authorization: "Bearer grp-tok",
+    "content-type": "application/json",
+  };
+
+  try {
+    const a1 = app.store.listAgents()[0];
+    const a2 = app.store.createAgent({ name: "Coder", description: "Writes code" });
+    const a3 = app.store.createAgent({ name: "Ops Bot", description: "Handles infra" });
+
+    // Mention parsing preserves order, handles multi-word names and @all
+    assert.deepEqual(
+      parseMentionedAgents("Hey @Ops Bot and @Coder please check this", [a1, a2, a3]).map((a) => a.id),
+      [a3.id, a2.id]
+    );
+    assert.deepEqual(
+      parseMentionedAgents("@all status?", [a1, a2, a3]).map((a) => a.id),
+      [a1.id, a2.id, a3.id]
+    );
+    assert.deepEqual(parseMentionedAgents("No mentions here", [a1, a2, a3]), []);
+
+    // Create group via REST
+    const createRes = await fetch(`${base}/api/groups`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "Homelab Squad",
+        description: "Infra & coding",
+        color: "#BF5AF2",
+        memberIds: [a1.id, a2.id, a3.id],
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const { group } = (await createRes.json()) as { group: { id: string; memberIds: string[]; name: string } };
+    assert.equal(group.name, "Homelab Squad");
+    assert.deepEqual(group.memberIds, [a1.id, a2.id, a3.id]);
+
+    // Update group
+    const patchRes = await fetch(`${base}/api/groups/${group.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ name: "Core Team", memberIds: [a1.id, a2.id] }),
+    });
+    assert.equal(patchRes.status, 200);
+    const { group: patched } = (await patchRes.json()) as { group: { name: string; memberIds: string[] } };
+    assert.equal(patched.name, "Core Team");
+    assert.deepEqual(patched.memberIds, [a1.id, a2.id]);
+
+    // Deleting an agent automatically removes it from group memberIds
+    app.store.deleteAgent(a2.id);
+    const listRes = await fetch(`${base}/api/groups`, { headers });
+    const { groups } = (await listRes.json()) as { groups: Array<{ id: string; memberIds: string[] }> };
+    assert.deepEqual(groups.find((g) => g.id === group.id)?.memberIds, [a1.id]);
+
+    // Reset & delete group
+    const resetRes = await fetch(`${base}/api/groups/${group.id}/reset`, { method: "POST", headers });
+    assert.equal(resetRes.status, 200);
+    const delRes = await fetch(`${base}/api/groups/${group.id}`, { method: "DELETE", headers });
+    assert.equal(delRes.status, 200);
+    const afterRes = await fetch(`${base}/api/groups/${group.id}`, { headers });
+    assert.equal(afterRes.status, 404);
   } finally {
     await app.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

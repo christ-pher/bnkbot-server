@@ -21,6 +21,7 @@ import {
 } from "./brain.ts";
 import { matchesCron } from "./cron.ts";
 import { getContainerState, getDockerStatus } from "./docker.ts";
+import { GroupRuntimeManager } from "./group-runtime.ts";
 import { PiRuntimeManager, resolvePiBinary } from "./pi-runtime.ts";
 import { Store } from "./store.ts";
 import type {
@@ -211,6 +212,16 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     store,
     emit: broadcast,
     hasConnectedClients: () => clients.size > 0,
+    getInternalUrl: (forDocker) =>
+      forDocker
+        ? `http://host.docker.internal:${actualPort}`
+        : `http://127.0.0.1:${actualPort}`,
+    authToken,
+  });
+
+  const groupRuntime = new GroupRuntimeManager({
+    store,
+    emit: broadcast,
     getInternalUrl: (forDocker) =>
       forDocker
         ? `http://host.docker.internal:${actualPort}`
@@ -1495,6 +1506,123 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         return;
       }
 
+      // --- Group Chats ---
+      if (pathname === "/api/groups" && method === "GET") {
+        const groups = store.listGroups().map((g) => ({
+          ...g,
+          ...groupRuntime.getStatus(g.id),
+        }));
+        sendJson(res, 200, { groups });
+        return;
+      }
+
+      if (pathname === "/api/groups" && method === "POST") {
+        const body = await readJsonBody(req);
+        const name = typeof body.name === "string" ? body.name.trim() : "";
+        const memberIds = Array.isArray(body.memberIds)
+          ? body.memberIds.filter((x): x is string => typeof x === "string")
+          : [];
+        if (!name) {
+          sendJson(res, 400, { error: "name is required" });
+          return;
+        }
+        if (memberIds.length === 0) {
+          sendJson(res, 400, { error: "Select at least one agent" });
+          return;
+        }
+        const group = store.createGroup({
+          name,
+          description: typeof body.description === "string" ? body.description : undefined,
+          color: typeof body.color === "string" ? body.color : undefined,
+          memberIds,
+        });
+        broadcast({ type: "group_updated", group });
+        sendJson(res, 201, { group });
+        return;
+      }
+
+      const groupMatch = pathname.match(/^\/api\/groups\/([^/]+)(?:\/([^/]+))?$/);
+      if (groupMatch) {
+        const groupId = decodeURIComponent(groupMatch[1]);
+        const sub = groupMatch[2];
+        const group = store.getGroup(groupId);
+
+        if (!group) {
+          sendJson(res, 404, { error: `Group not found: ${groupId}` });
+          return;
+        }
+
+        if (!sub && method === "GET") {
+          sendJson(res, 200, { group: { ...group, ...groupRuntime.getStatus(groupId) } });
+          return;
+        }
+
+        if (!sub && method === "PATCH") {
+          const body = await readJsonBody(req);
+          const updated = store.updateGroup(groupId, {
+            name: typeof body.name === "string" ? body.name : undefined,
+            description: typeof body.description === "string" ? body.description : undefined,
+            color: typeof body.color === "string" ? body.color : undefined,
+            memberIds: Array.isArray(body.memberIds)
+              ? body.memberIds.filter((x): x is string => typeof x === "string")
+              : undefined,
+          });
+          if (!updated) {
+            sendJson(res, 404, { error: `Group not found: ${groupId}` });
+            return;
+          }
+          broadcast({ type: "group_updated", group: updated });
+          sendJson(res, 200, { group: updated });
+          return;
+        }
+
+        if (!sub && method === "DELETE") {
+          groupRuntime.abort(groupId);
+          store.deleteGroup(groupId);
+          broadcast({ type: "group_deleted", groupId });
+          sendJson(res, 200, { deleted: true });
+          return;
+        }
+
+        if (sub === "messages" && method === "GET") {
+          sendJson(res, 200, {
+            group,
+            messages: store.getGroupMessages(groupId),
+            ...groupRuntime.getStatus(groupId),
+          });
+          return;
+        }
+
+        if (sub === "prompt" && method === "POST") {
+          const body = await readJsonBody(req);
+          const message = typeof body.message === "string" ? body.message.trim() : "";
+          const images = Array.isArray(body.images) ? (body.images as ImageAttachment[]) : undefined;
+          const files = Array.isArray(body.files) ? (body.files as FileAttachment[]) : undefined;
+          if (!message && (!images || images.length === 0) && (!files || files.length === 0)) {
+            sendJson(res, 400, { error: "message is required" });
+            return;
+          }
+          const result = groupRuntime.sendPrompt(groupId, { message, images, files });
+          sendJson(res, 202, { ok: true, ...result });
+          return;
+        }
+
+        if (sub === "abort" && method === "POST") {
+          groupRuntime.abort(groupId);
+          sendJson(res, 200, { aborted: true });
+          return;
+        }
+
+        if (sub === "reset" && method === "POST") {
+          groupRuntime.abort(groupId);
+          store.clearGroupMessages(groupId);
+          const refreshed = store.getGroup(groupId);
+          if (refreshed) broadcast({ type: "group_updated", group: refreshed });
+          sendJson(res, 200, { reset: true });
+          return;
+        }
+      }
+
       // --- Push Tokens ---
       if (pathname === "/api/push-tokens" && method === "GET") {
         sendJson(res, 200, { count: store.getPushTokens().length });
@@ -1635,6 +1763,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       for (const ws of clients) ws.close();
       clients.clear();
       wss.close();
+      groupRuntime.shutdownAll();
       await runtime.stopAll();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
