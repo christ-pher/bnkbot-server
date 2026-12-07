@@ -224,20 +224,42 @@ description: Organize persistent scripts, projects, and user-uploaded files insi
     name: "bnk-automations",
     content: `---
 name: bnk-automations
-description: Choose and manage recurring jobs and background tasks — either host-scheduled LLM prompt automations (bnk_manage_cron), lightweight container Linux cron scripts, or tracked tasks (bnk_manage_tasks). Trigger whenever the user asks to schedule, check, pause, or remove recurring jobs or tasks.
+description: Choose and manage recurring jobs, event-driven background watchers/monitors, self-wakeups (/pi-agent/bnk-wake), container Linux cron scripts, host-scheduled LLM crons (bnk_manage_cron), and tracked tasks (bnk_manage_tasks). Trigger whenever the user asks to monitor, watch for changes, schedule, check, pause, or automate recurring work.
 ---
 
-# Automations, Cron & Tasks
+# Automations, Watchers, Cron & Tasks
 
-Pick the lightest mechanism that fits the job — all three are visible to the user on your Agent Details screen:
-- **Lightweight shell checks (no LLM needed per tick):** Linux \`cron\` and \`procps\` (\`ps\`, \`pgrep\`, \`free\`) are pre-installed and running automatically inside your container. Put scripts in \`/workspace/scripts/\` and manage entries with \`crontab\` — crontabs automatically persist across container restarts and rebuilds.
-- **Event-driven self-wakeup (zero-LLM polling → instant AI review):** When a background shell/Python watcher script detects a change worth reviewing, wake yourself on demand instead of running an expensive LLM cron every few minutes:
-  - **One-liner helper:** \`/pi-agent/bnk-wake --label "Deal Watcher" "New price drops detected — inspect /workspace/changes.json and alert the user only if legit"\`
-  - **Raw HTTP API (Python/Node/curl):** Source \`/pi-agent/env.sh\` (which exports \`BNK_INTERNAL_URL\`, \`BNK_AGENT_ID\`, and \`BNK_SERVER_TOKEN\` for cron/background jobs) and \`POST $BNK_INTERNAL_URL/api/agents/$BNK_AGENT_ID/wake\` with JSON \`{ "label": "Deal Watcher", "message": "...", "cooldownSec": 15, "ifBusy": "queue" }\` (\`ifBusy\` can be \`"queue"\` or \`"skip"\`).
-  - **Silent-first behavior:** \`/wake\` does **NOT** send a push notification to the user — it wakes you quietly in the background to inspect the change. If it's a false alarm, duplicate, or below threshold, reply with **only** \`[SILENT]\` (no chat message, no push notification). If it's worth alerting the user, write a concise review — your non-silent reply automatically posts to chat and sends **one** push notification (do not also call \`bnk_notify\` for the same alert).
-- **Intelligent scheduled runs (LLM + tools needed):** Use \`bnk_manage_cron\` (\`list\`, \`create\`, \`toggle\`, \`delete\`) with a 5-field cron expression so \`bnk-agentd\` wakes you up with a prompt on schedule (long-running runs serialize cleanly without colliding with active chat).
+Pick the lightest mechanism that fits the job — all are visible to the user on your Agent Details screen:
+- **Event-driven watchers (BEST for frequent monitoring — zero GPU while polling, instant AI review on change):** Run a lightweight shell/Python script on Linux \`cron\` (e.g. every 1–5 min) that checks prices, stock, APIs, RSS, or logs with **no LLM calls**. Only when it detects a real diff/change, call \`/pi-agent/bnk-wake\` to wake yourself immediately to review it.
+- **Lightweight shell checks (no LLM needed at all):** Linux \`cron\` and \`procps\` (\`ps\`, \`pgrep\`, \`free\`) are pre-installed and running automatically inside your container. Put scripts in \`/workspace/scripts/\` and manage entries with \`crontab\` — crontabs automatically persist across container restarts and rebuilds.
+- **Intelligent scheduled runs (LLM + tools needed on a fixed schedule):** Use \`bnk_manage_cron\` (\`list\`, \`create\`, \`toggle\`, \`delete\`) with a 5-field cron expression for periodic digests, briefings, or checks that always need AI reasoning (runs serialize cleanly without colliding with active chat).
 - **Task tracking:** Use \`bnk_manage_tasks\` (\`list\`, \`create\`, \`complete\`) to manage queued or ongoing work items.
-- **Proactive phone alerts (direct push, no AI review):** Call \`bnk_notify({ title, body })\` when you want to push an explicit alert, or from a shell script \`source /pi-agent/env.sh && curl -fsS -X POST -H "Authorization: Bearer $BNK_SERVER_TOKEN" -H "Content-Type: application/json" -d '{"title":"...","body":"..."}' "$BNK_INTERNAL_URL/api/agents/$BNK_AGENT_ID/notify"\`.
+- **Direct phone alerts (no AI review):** Call \`bnk_notify({ title, body })\` when you want to push an explicit alert, or from a shell script \`source /pi-agent/env.sh && curl -fsS -X POST -H "Authorization: Bearer $BNK_SERVER_TOKEN" -H "Content-Type: application/json" -d '{"title":"...","body":"..."}' "$BNK_INTERNAL_URL/api/agents/$BNK_AGENT_ID/notify"\`.
+
+## Event-Driven Watcher Pattern (\`/pi-agent/bnk-wake\`)
+Use this whenever a user wants fast monitoring (deal/stock watchers, server alerts, feed monitors, file/API triggers) without burning local inference tokens when nothing changed:
+1. **Poll cheaply:** A script in \`/workspace/scripts/\` runs via container \`crontab\` (or a lightweight loop), compares current state against saved state (e.g. \`/workspace/state.json\` or \`brain.db\`), and exits silently if nothing changed.
+2. **Wake yourself only on changes:** Save the detected diff (e.g. \`/workspace/pending_changes.json\`) and invoke \`/pi-agent/bnk-wake\` (it returns \`202\` immediately so your script never hangs):
+   - **From Bash / crontab:**
+     \`\`\`bash
+     /pi-agent/bnk-wake --label "Deal Watcher" --cooldown 30 --if-busy queue \\
+       "New stock/price changes detected in /workspace/pending_changes.json — review and alert the user only if legit."
+     \`\`\`
+   - **From Python:**
+     \`\`\`python
+     import subprocess
+     subprocess.run([
+         "/pi-agent/bnk-wake",
+         "--label", "Deal Watcher",
+         "--cooldown", "30",
+         "Price drop detected: Item X is $179 at Store Y (link: ...). Review and alert if worthwhile."
+     ], check=False)
+     \`\`\`
+   - **Raw HTTP API (if preferred):** \`source /pi-agent/env.sh\` (auto-generated with \`BNK_INTERNAL_URL\`, \`BNK_AGENT_ID\`, \`BNK_SERVER_TOKEN\`) and \`POST $BNK_INTERNAL_URL/api/agents/$BNK_AGENT_ID/wake\` with JSON \`{ "label": "...", "message": "...", "cooldownSec": 15, "ifBusy": "queue" }\` (\`ifBusy\` supports \`"queue"\` or \`"skip"\`).
+3. **Review & decide whether to notify:**
+   - \`/wake\` **does NOT notify the user** — it wakes you quietly in the background to inspect the event.
+   - **Not worth alerting** (false alarm, scalper/3rd-party listing, duplicate, below threshold): reply with **exactly** \`[SILENT]\` and nothing else. Chat stays completely clean and **zero** push notification is sent.
+   - **Worth alerting:** write a concise, helpful reply with key details/links. Your reply **automatically posts to chat AND sends one push notification** to the user's phone (do **not** also call \`bnk_notify\` for the same alert, or the user gets double-notified).
 
 ## Reporting Modes for \`bnk_manage_cron\`
 Be explicit about whether a cron job should stay quiet or always post, both when **creating** the cron prompt and when **executing** it:
@@ -249,7 +271,7 @@ Be explicit about whether a cron job should stay quiet or always post, both when
   - Include in the cron prompt: *"Always reply with a concise summary every run, even if nothing changed."*
   - Never reply \`[SILENT]\` on an always-report job — always deliver the requested summary.
 
-When creating or modifying any schedule, state the exact cron expression, reporting mode (silent-unless-triggered vs. always-report), what runs, and where state/logs live.
+When creating or modifying any automation or schedule, state the exact mechanism (watcher + \`bnk-wake\` vs. \`bnk_manage_cron\`), cadence, reporting mode (silent-unless-triggered vs. always-report), and where scripts/state/logs live.
 `,
   },
 ];
