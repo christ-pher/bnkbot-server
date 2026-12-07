@@ -267,6 +267,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   const clients = new Set<WebSocket>();
   const runningCrons = new Set<string>();
   const runningTasks = new Set<string>();
+  const wakeCooldowns = new Map<string, number>();
   const pendingCredRequests = new Map<
     string,
     {
@@ -877,6 +878,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           tools: typeof body.tools === "string" ? body.tools : undefined,
           runtime: requestedRuntime,
         });
+        runtime.syncWakeHelpers(agent.id);
         broadcast({ type: "agent_updated", agent });
         sendJson(res, 201, { agent });
         return;
@@ -1470,6 +1472,85 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           if (updated) broadcast({ type: "agent_updated", agent: updated });
           sendJson(res, 200, {
             builtInExtensions: store.inspectAgentWorkspace(agentId).builtInExtensions,
+          });
+          return;
+        }
+
+        if (sub === "wake" && method === "POST") {
+          const body = await readJsonBody(req);
+          const rawMessage =
+            typeof body.message === "string"
+              ? body.message.trim()
+              : typeof body.prompt === "string"
+              ? body.prompt.trim()
+              : "";
+          if (!rawMessage) {
+            sendJson(res, 400, { error: "message is required" });
+            return;
+          }
+          const message = rawMessage.slice(0, 8192);
+          const label =
+            typeof body.label === "string" && body.label.trim()
+              ? body.label.trim().slice(0, 60)
+              : "Automation";
+          const rawCooldown =
+            typeof body.cooldownSec === "number" && Number.isFinite(body.cooldownSec)
+              ? body.cooldownSec
+              : 15;
+          const cooldownSec = Math.max(0, Math.min(3600, Math.floor(rawCooldown)));
+          const ifBusy = body.ifBusy === "skip" ? "skip" : "queue";
+
+          const cooldownKey = `${agentId}:${label.toLowerCase()}`;
+          const now = Date.now();
+          const lastFired = wakeCooldowns.get(cooldownKey) || 0;
+          if (cooldownSec > 0 && now - lastFired < cooldownSec * 1000) {
+            const retryAfterSec = Math.max(1, Math.ceil((cooldownSec * 1000 - (now - lastFired)) / 1000));
+            sendJson(res, 429, {
+              accepted: false,
+              error: `Wake cooldown active for "${label}"`,
+              retryAfterSec,
+              label,
+            });
+            return;
+          }
+
+          if (ifBusy === "skip" && runtime.isStreaming(agentId)) {
+            sendJson(res, 200, {
+              accepted: false,
+              skipped: true,
+              reason: "busy",
+              label,
+            });
+            return;
+          }
+
+          wakeCooldowns.set(cooldownKey, now);
+          const wakePrompt = `[Automation: ${label}]\n${message}`;
+          void runtime
+            .promptAndWait(agentId, {
+              message: wakePrompt,
+              source: "wake",
+            })
+            .then((output) => {
+              const trimmed = output.trim();
+              if (!trimmed) return; // Silent false-alarm review: no chat clutter, no push notification.
+              const latestAgent = store.getAgent(agentId) || agent;
+              void pushToDevices(
+                `${latestAgent.name} · ${label}`,
+                trimmed,
+                { agentId, type: "agent_wake" },
+                agentSenderMeta(agentId),
+                `agent:${agentId}`
+              );
+            })
+            .catch(() => {
+              // Errors during agent turns are already surfaced in chat by PiRuntimeManager.
+            });
+
+          sendJson(res, 202, {
+            accepted: true,
+            queued: true,
+            label,
           });
           return;
         }
@@ -2090,6 +2171,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           resolve();
         });
       });
+
+      runtime.syncWakeHelpers();
 
       if (opts.enableCronLoop !== false) {
         cronTimer = setInterval(runCronTick, 15_000);

@@ -725,3 +725,137 @@ test("bnkbot-server delivers APNs notifications via hardened push relay and prun
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("POST /api/agents/:id/wake writes env helpers, enforces cooldown/ifBusy, and only pushes non-silent replies", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-wake-test-"));
+  const pushed: Array<{ title: string; body: string; data?: Record<string, string> }> = [];
+
+  const relay = createPushRelayServer({
+    host: "127.0.0.1",
+    port: 0,
+    authToken: "wake-relay-tok",
+    apnsSender: async (payload) => {
+      pushed.push({ title: payload.title, body: payload.body, data: payload.data });
+      return { ok: true, status: 200, apnsId: "wake-apns-1" };
+    },
+  });
+  const relayAddr = await relay.start();
+
+  const app = createBnkServer({
+    port: 0,
+    host: "127.0.0.1",
+    dataDir: tmpDir,
+    authToken: "wake-srv-tok",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+    pushRelayUrl: `http://127.0.0.1:${relayAddr.port}/v1/push`,
+    pushRelayToken: "wake-relay-tok",
+  });
+  const srvAddr = await app.start();
+  const base = `http://127.0.0.1:${srvAddr.port}`;
+  const headers = {
+    authorization: "Bearer wake-srv-tok",
+    "content-type": "application/json",
+  };
+
+  try {
+    const createRes = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "Deal Hunter", description: "Watches prices", runtime: "host" }),
+    });
+    assert.equal(createRes.status, 201);
+    const { agent } = (await createRes.json()) as { agent: { id: string } };
+
+    // Verify /pi-agent/env.sh and /pi-agent/bnk-wake were generated automatically
+    const paths = app.store.getAgentPaths(agent.id);
+    const envSh = fs.readFileSync(path.join(paths.agentDir, "env.sh"), "utf8");
+    assert.ok(envSh.includes(`BNK_AGENT_ID='${agent.id}'`));
+    assert.ok(envSh.includes("BNK_SERVER_TOKEN='wake-srv-tok'"));
+    const wakeBin = path.join(paths.agentDir, "bnk-wake");
+    assert.ok(fs.existsSync(wakeBin));
+
+    // Register a push token
+    await fetch(`${base}/api/push-tokens`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ token: "c".repeat(64) }),
+    });
+
+    // Stub runtime.promptAndWait & isStreaming to deterministically test silent vs non-silent & busy skipping
+    const calls: Array<{ agentId: string; message: string; source: string }> = [];
+    let nextOutput = "";
+    let busy = false;
+    (app.runtime as unknown as { isStreaming: (id: string) => boolean }).isStreaming = () => busy;
+    (
+      app.runtime as unknown as {
+        promptAndWait: (id: string, o: { message: string; source: string }) => Promise<string>;
+      }
+    ).promptAndWait = async (id, o) => {
+      calls.push({ agentId: id, message: o.message, source: o.source });
+      return nextOutput;
+    };
+
+    // 1. Missing message -> 400
+    const badRes = await fetch(`${base}/api/agents/${agent.id}/wake`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ label: "Deal Watcher" }),
+    });
+    assert.equal(badRes.status, 400);
+
+    // 2. Silent wake -> 202 accepted, zero push notifications
+    nextOutput = "";
+    const silentRes = await fetch(`${base}/api/agents/${agent.id}/wake`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ label: "Deal Watcher", message: "Price changed by $1", cooldownSec: 60 }),
+    });
+    assert.equal(silentRes.status, 202);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].source, "wake");
+    assert.ok(calls[0].message.startsWith("[Automation: Deal Watcher]\n"));
+    assert.equal(pushed.length, 0);
+
+    // 3. Same label within cooldown -> 429
+    const cdRes = await fetch(`${base}/api/agents/${agent.id}/wake`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ label: "Deal Watcher", message: "Spam!", cooldownSec: 60 }),
+    });
+    assert.equal(cdRes.status, 429);
+
+    // 4. Busy + ifBusy: "skip" -> 200 skipped
+    busy = true;
+    const skipRes = await fetch(`${base}/api/agents/${agent.id}/wake`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ label: "Stock Monitor", message: "In stock", ifBusy: "skip", cooldownSec: 0 }),
+    });
+    assert.equal(skipRes.status, 200);
+    const skipJson = (await skipRes.json()) as { skipped: boolean; reason: string };
+    assert.equal(skipJson.skipped, true);
+    assert.equal(skipJson.reason, "busy");
+    busy = false;
+
+    // 5. Real deal reply -> 202 accepted, 1 push notification delivered with agent_wake metadata
+    nextOutput = "Found Sony OLED at $899 (40% off)!";
+    const alertRes = await fetch(`${base}/api/agents/${agent.id}/wake`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ label: "Stock Monitor", message: "Sony OLED dropped to $899", cooldownSec: 0 }),
+    });
+    assert.equal(alertRes.status, 202);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(pushed.length, 1);
+    assert.equal(pushed[0].title, "Deal Hunter · Stock Monitor");
+    assert.ok(pushed[0].body.includes("$899"));
+    assert.equal(pushed[0].data?.agentId, agent.id);
+    assert.equal(pushed[0].data?.type, "agent_wake");
+  } finally {
+    await app.close();
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
