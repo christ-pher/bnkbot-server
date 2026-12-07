@@ -38,6 +38,14 @@ import { CredentialVault, redactSecrets, type CredentialMeta } from "./vault.ts"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MB for base64 image attachments
+const MAX_PROXY_BODY_BYTES = 32 * 1024 * 1024; // 32 MB cap on /internal/v1 inference proxy
+
+function safeSecretEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 export interface BnkServerOptions {
   port?: number;
@@ -120,6 +128,8 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
     "access-control-allow-origin": "*",
     "access-control-allow-headers": "content-type, authorization",
     "access-control-allow-methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
@@ -232,8 +242,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   function isAuthorized(req: IncomingMessage, url: URL): boolean {
     if (!authToken) return true;
     const header = req.headers.authorization || "";
-    if (header === `Bearer ${authToken}`) return true;
-    if (url.searchParams.get("token") === authToken) return true;
+    if (safeSecretEqual(header, `Bearer ${authToken}`)) return true;
+    const qp = url.searchParams.get("token");
+    if (qp && safeSecretEqual(qp, authToken)) return true;
     return false;
   }
 
@@ -402,17 +413,30 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
     // Host-side inference proxy for Docker containers so real upstream API keys never enter containers.
     if (pathname.startsWith("/internal/v1/")) {
-      if (req.headers.authorization !== `Bearer ${proxySecret}`) {
+      const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+      if (!safeSecretEqual(authHeader, `Bearer ${proxySecret}`)) {
         sendJson(res, 401, { error: "Invalid proxy credentials" });
         return;
       }
+      const subpath = pathname.slice("/internal/v1".length);
+      if (subpath.includes("..") || /%2e/i.test(subpath) || subpath.includes("\\")) {
+        sendJson(res, 400, { error: "Invalid proxy path" });
+        return;
+      }
       const cfg = store.getInferenceConfig();
-      const targetUrl = `${cfg.baseUrl.replace(/\/+$/, "")}${pathname.slice("/internal/v1".length)}${url.search}`;
+      const targetUrl = `${cfg.baseUrl.replace(/\/+$/, "")}${subpath}${url.search}`;
       try {
         const bodyChunks: Buffer[] = [];
+        let proxyBytes = 0;
         if (method !== "GET" && method !== "HEAD") {
           for await (const chunk of req) {
-            bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            proxyBytes += buf.length;
+            if (proxyBytes > MAX_PROXY_BODY_BYTES) {
+              sendJson(res, 413, { error: "Inference proxy request body too large" });
+              return;
+            }
+            bodyChunks.push(buf);
           }
         }
         let outboundBody = bodyChunks.length > 0 ? Buffer.concat(bodyChunks) : undefined;
@@ -503,6 +527,16 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     }
 
     if (pathname === "/api/health" && method === "GET") {
+      // Unauthenticated probes (e.g. mobile LAN/Tailscale reachability checks) receive only a minimal liveness payload
+      // when server auth is enabled so hostnames, IPs, and model endpoints aren't disclosed without credentials.
+      if (authToken && !isAuthorized(req, url)) {
+        sendJson(res, 200, {
+          ok: true,
+          service: "bnk-agentd",
+          authRequired: true,
+        });
+        return;
+      }
       const discovery = await discoverRemoteModels();
       sendJson(res, 200, {
         ok: true,
@@ -718,7 +752,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         res.writeHead(200, {
           "content-type": mime,
           "content-length": String(buf.length),
-          "cache-control": "public, max-age=31536000, immutable",
+          "x-content-type-options": "nosniff",
+          "cache-control": "private, max-age=31536000, immutable",
           "access-control-allow-origin": "*",
         });
         res.end(buf);

@@ -55,11 +55,18 @@ interface PiModelsFile {
   >;
 }
 
-function writeJsonAtomic(filePath: string, data: unknown): void {
+function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", mode ? { encoding: "utf8", mode } : "utf8");
   fs.renameSync(tmp, filePath);
+  if (mode) {
+    try {
+      fs.chmodSync(filePath, mode);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
+  }
 }
 
 function readJson<T>(filePath: string, fallback: T): T {
@@ -729,6 +736,11 @@ export class Store {
 
     const saved = readJson<InferenceConfig | null>(this.file("inference.json"), null);
     if (saved) {
+      try {
+        fs.chmodSync(this.file("inference.json"), 0o600);
+      } catch {
+        // ignore
+      }
       // Migrate installs where install.sh wrote BNK_INFERENCE_BASE_URL but first boot fell back to localhost.
       if (
         envBaseUrl &&
@@ -745,7 +757,7 @@ export class Store {
               ? [{ id: envDefaultModel, contextWindow: 131072, maxTokens: 32768, input: ["text", "image"] }, ...saved.models]
               : saved.models,
         };
-        writeJsonAtomic(this.file("inference.json"), migrated);
+        writeJsonAtomic(this.file("inference.json"), migrated, 0o600);
         return migrated;
       }
       return saved;
@@ -772,7 +784,7 @@ export class Store {
           defaultModel,
           models,
         };
-        writeJsonAtomic(this.file("inference.json"), bootstrapped);
+        writeJsonAtomic(this.file("inference.json"), bootstrapped, 0o600);
         return bootstrapped;
       }
     }
@@ -788,7 +800,7 @@ export class Store {
       defaultModel: modelId,
       models: [{ id: modelId, contextWindow: defaultCtx, maxTokens: 32768, input: ["text", "image"] }],
     };
-    writeJsonAtomic(this.file("inference.json"), fallback);
+    writeJsonAtomic(this.file("inference.json"), fallback, 0o600);
     return fallback;
   }
 
@@ -852,7 +864,7 @@ export class Store {
       models: nextModels,
     };
     this.inference = next;
-    writeJsonAtomic(this.file("inference.json"), this.inference);
+    writeJsonAtomic(this.file("inference.json"), this.inference, 0o600);
 
     // If default model changed from placeholder "local-model", migrate agents still pointing at it.
     let agentsChanged = false;

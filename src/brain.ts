@@ -194,18 +194,27 @@ export function runReadOnlyBrainSql(
 ): Array<Record<string, unknown>> {
   const trimmed = sql.trim().replace(/;+\s*$/, "");
   if (!trimmed) throw new Error("SQL query is empty");
-  if (trimmed.includes(";")) {
-    throw new Error("Only a single read-only SELECT statement is allowed");
+  if (trimmed.includes(";") || trimmed.includes("--") || trimmed.includes("/*")) {
+    throw new Error("Only a single read-only SELECT statement without SQL comments is allowed");
   }
   if (!/^(SELECT|WITH|PRAGMA\s+table_info)\b/i.test(trimmed)) {
     throw new Error("Only read-only SELECT / WITH / PRAGMA table_info queries are allowed");
   }
-  if (/\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|VACUUM|REINDEX|REPLACE)\b/i.test(trimmed)) {
+  if (
+    /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|VACUUM|REINDEX|REPLACE|LOAD_EXTENSION)\b/i.test(
+      trimmed
+    )
+  ) {
     throw new Error("Write/DDL statements are not permitted in bnk_brain_query; use bnk_brain_write");
   }
   const db = openBrain(dbPath);
-  const rows = db.prepare(trimmed).all() as Array<Record<string, unknown>>;
-  return rows.slice(0, Math.max(1, Math.min(200, limit)));
+  db.exec("PRAGMA query_only = ON");
+  try {
+    const rows = db.prepare(trimmed).all() as Array<Record<string, unknown>>;
+    return rows.slice(0, Math.max(1, Math.min(200, limit)));
+  } finally {
+    db.exec("PRAGMA query_only = OFF");
+  }
 }
 
 export function upsertMemory(

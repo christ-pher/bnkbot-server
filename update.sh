@@ -142,7 +142,7 @@ main() {
 
   echo "==> Health check:"
   local HEALTH_JSON
-  HEALTH_JSON="$(curl -sf --retry 5 --retry-delay 1 --retry-connrefused "http://127.0.0.1:${PORT}/api/health" || true)"
+  HEALTH_JSON="$(curl -sf --retry 5 --retry-delay 1 --retry-connrefused "${AUTH_HEADER[@]}" "http://127.0.0.1:${PORT}/api/health" || true)"
   if [[ -n "$HEALTH_JSON" ]]; then
     printf '%s' "$HEALTH_JSON" | "$JS_BIN" -e 'const h = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(`  [ok] ${h.service} on ${h.hostname} · Pi ${h.piVersion} · Docker ${h.docker?.imageReady ? "Ready" : "Off"} · Agents: ${h.counts?.agents ?? 0}`);'
   else

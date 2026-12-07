@@ -165,6 +165,8 @@ export function ensureContainerRunning(
       DEFAULT_CPUS,
       "--pids-limit",
       DEFAULT_PIDS,
+      "--security-opt",
+      "no-new-privileges:true",
       "--add-host",
       "host.docker.internal:host-gateway",
       "-v",

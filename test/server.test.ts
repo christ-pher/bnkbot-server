@@ -93,9 +93,11 @@ test("SQLite FTS5 brain stores, searches, queries read-only SQL, and cleans up r
     assert.equal(sqlRows.length, 1);
     assert.equal(sqlRows[0].name, "proxmox-main");
 
-    // Mutating SQL must be rejected
+    // Mutating SQL, comments, and extension loading must be rejected
     assert.throws(() => runReadOnlyBrainSql(dbPath, "DELETE FROM memories"));
     assert.throws(() => runReadOnlyBrainSql(dbPath, "DROP TABLE lessons"));
+    assert.throws(() => runReadOnlyBrainSql(dbPath, "SELECT * FROM memories -- comment"));
+    assert.throws(() => runReadOnlyBrainSql(dbPath, "SELECT load_extension('evil')"));
 
     assert.equal(deleteBrainRow(dbPath, "memories", mem.id), true);
     assert.equal(deleteBrainRow(dbPath, "lessons", lesson.id), true);
@@ -176,8 +178,17 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
     const unauth = await fetch(`${base}/api/agents`);
     assert.equal(unauth.status, 401);
 
-    // Health endpoint reports Pi + inference config
-    const healthRes = await fetch(`${base}/api/health`);
+    // Unauthenticated health probe returns minimal liveness payload without leaking host/IP/model details
+    const unauthHealthRes = await fetch(`${base}/api/health`);
+    assert.equal(unauthHealthRes.status, 200);
+    const unauthHealth = (await unauthHealthRes.json()) as Record<string, unknown>;
+    assert.equal(unauthHealth.ok, true);
+    assert.equal(unauthHealth.authRequired, true);
+    assert.equal(unauthHealth.inference, undefined);
+    assert.equal(unauthHealth.addresses, undefined);
+
+    // Authenticated health endpoint reports Pi + inference config
+    const healthRes = await fetch(`${base}/api/health`, { headers });
     assert.equal(healthRes.status, 200);
     const health = (await healthRes.json()) as {
       ok: boolean;
