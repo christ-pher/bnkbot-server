@@ -21,6 +21,7 @@ import { getContainerState, getDockerStatus } from "../src/docker.ts";
 import { parseMentionedAgents } from "../src/group-runtime.ts";
 import { createBnkServer } from "../src/index.ts";
 import { isSilentCronReply, LfLineSplitter } from "../src/pi-runtime.ts";
+import { createPushRelayServer } from "../push-relay/src/index.ts";
 import { CredentialVault, redactSecrets } from "../src/vault.ts";
 
 test("cron parser matches schedules and computes next runs", () => {
@@ -652,6 +653,75 @@ test("group chats support CRUD, @mention parsing, and member cleanup", async () 
     assert.equal(afterRes.status, 404);
   } finally {
     await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("bnkbot-server delivers APNs notifications via hardened push relay and prunes 410 tokens", async () => {
+  const delivered: Array<{ deviceToken: string; title: string; body: string }> = [];
+  const goodToken = "a1".repeat(32);
+  const deadToken = "b2".repeat(32);
+
+  const relay = createPushRelayServer({
+    host: "127.0.0.1",
+    port: 0,
+    authToken: "relay-shared-secret",
+    apnsSender: async (payload) => {
+      delivered.push({ deviceToken: payload.deviceToken, title: payload.title, body: payload.body });
+      if (payload.deviceToken === deadToken) {
+        return { ok: false, status: 410, reason: "Unregistered", unregistered: true };
+      }
+      return { ok: true, status: 200, apnsId: "mock-apns-id" };
+    },
+  });
+  const relayAddr = await relay.start();
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-push-e2e-"));
+  const app = createBnkServer({
+    port: 0,
+    host: "127.0.0.1",
+    dataDir: tmpDir,
+    authToken: "srv-tok",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+    pushRelayUrl: `http://127.0.0.1:${relayAddr.port}/v1/push`,
+    pushRelayToken: "relay-shared-secret",
+  });
+  const srvAddr = await app.start();
+  const base = `http://127.0.0.1:${srvAddr.port}`;
+  const headers = {
+    authorization: "Bearer srv-tok",
+    "content-type": "application/json",
+  };
+
+  try {
+    await fetch(`${base}/api/push-tokens`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ token: goodToken }),
+    });
+    await fetch(`${base}/api/push-tokens`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ token: deadToken }),
+    });
+
+    const testRes = await fetch(`${base}/api/push-tokens/test`, { method: "POST", headers });
+    assert.equal(testRes.status, 200);
+    const testJson = (await testRes.json()) as { sent: boolean; delivered: number; relayConfigured: boolean };
+    assert.equal(testJson.sent, true);
+    assert.equal(testJson.delivered, 1);
+    assert.equal(testJson.relayConfigured, true);
+    assert.equal(delivered.length, 2);
+
+    // Dead 410 token must have been automatically pruned from the store
+    const afterRes = await fetch(`${base}/api/push-tokens`, { headers });
+    const afterJson = (await afterRes.json()) as { count: number; relayConfigured: boolean };
+    assert.equal(afterJson.count, 1);
+    assert.equal(afterJson.relayConfigured, true);
+  } finally {
+    await app.close();
+    await relay.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

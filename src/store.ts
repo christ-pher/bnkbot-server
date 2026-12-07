@@ -1733,8 +1733,14 @@ export class Store {
 
   // --- Push Tokens ---
   addPushToken(token: string): void {
-    if (!token.trim()) return;
-    this.pushTokens.add(token.trim());
+    const clean = token.trim();
+    if (!clean) return;
+    this.pushTokens.add(clean);
+    writeJsonAtomic(this.file("push-tokens.json"), [...this.pushTokens]);
+  }
+
+  removePushToken(token: string): void {
+    if (!this.pushTokens.delete(token.trim())) return;
     writeJsonAtomic(this.file("push-tokens.json"), [...this.pushTokens]);
   }
 

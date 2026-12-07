@@ -1,0 +1,4 @@
+*.p8
+.env
+.env.*
+node_modules/

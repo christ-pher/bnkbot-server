@@ -54,6 +54,8 @@ export interface BnkServerOptions {
   authToken?: string;
   enableCronLoop?: boolean;
   defaultRuntime?: AgentRuntimeMode;
+  pushRelayUrl?: string;
+  pushRelayToken?: string;
 }
 
 function getNetworkAddresses(): { lan: string[]; tailscale: string[] } {
@@ -137,26 +139,96 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
-async function sendExpoPush(tokens: string[], title: string, body: string, data: Record<string, unknown>) {
-  const valid = tokens.filter((t) => t.startsWith("ExponentPushToken[") || t.startsWith("ExpoPushToken["));
-  if (valid.length === 0) return;
-  try {
-    await fetch("https://exp.host/--/api/v2/push/send", {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify(
-        valid.map((to) => ({
-          to,
-          sound: "default",
-          title,
-          body: body.slice(0, 180),
-          data,
-        }))
-      ),
-    });
-  } catch {
-    // Non-fatal: push notifications are best-effort on LAN/Tailscale.
+const APNS_HEX_TOKEN_RE = /^[a-fA-F0-9]{64,200}$/;
+
+async function sendPushNotifications(opts: {
+  tokens: string[];
+  title: string;
+  body: string;
+  data: Record<string, unknown>;
+  relayUrl?: string;
+  relayToken?: string;
+  onUnregistered?: (token: string) => void;
+}): Promise<{ delivered: number; failed: number; lastError?: string }> {
+  const { tokens, title, body, data, relayUrl, relayToken, onUnregistered } = opts;
+  let delivered = 0;
+  let failed = 0;
+  let lastError: string | undefined;
+
+  const cleanTitle = title.trim().slice(0, 120) || "BNKBot";
+  const cleanBody = body.trim().slice(0, 220);
+
+  // 1. Native Apple APNs hex tokens via hardened push relay (BNK_PUSH_RELAY_URL)
+  const apnsTokens = tokens.filter((t) => APNS_HEX_TOKEN_RE.test(t));
+  if (apnsTokens.length > 0 && relayUrl) {
+    const endpoint = relayUrl.replace(/\/+$/, "").endsWith("/v1/push")
+      ? relayUrl.replace(/\/+$/, "")
+      : `${relayUrl.replace(/\/+$/, "")}/v1/push`;
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      ...(relayToken ? { authorization: `Bearer ${relayToken}` } : {}),
+    };
+    for (const deviceToken of apnsTokens) {
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            deviceToken,
+            title: cleanTitle,
+            body: cleanBody,
+            data,
+          }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (res.ok) {
+          delivered += 1;
+        } else if (res.status === 410) {
+          onUnregistered?.(deviceToken);
+          failed += 1;
+          lastError = "Device token unregistered by Apple APNs";
+        } else {
+          failed += 1;
+          const errJson = (await res.json().catch(() => ({}))) as { error?: string; reason?: string };
+          lastError = errJson.reason || errJson.error || `Relay HTTP ${res.status}`;
+        }
+      } catch (err) {
+        failed += 1;
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+  } else if (apnsTokens.length > 0 && !relayUrl) {
+    lastError = "BNK_PUSH_RELAY_URL is not configured on this server yet.";
   }
+
+  // 2. Legacy Expo Push tokens (backward compatibility)
+  const expoTokens = tokens.filter(
+    (t) => t.startsWith("ExponentPushToken[") || t.startsWith("ExpoPushToken[")
+  );
+  if (expoTokens.length > 0) {
+    try {
+      const res = await fetch("https://exp.host/--/api/v2/push/send", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(
+          expoTokens.map((to) => ({
+            to,
+            sound: "default",
+            title: cleanTitle,
+            body: cleanBody.slice(0, 180),
+            data,
+          }))
+        ),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.ok) delivered += expoTokens.length;
+      else failed += expoTokens.length;
+    } catch {
+      failed += expoTokens.length;
+    }
+  }
+
+  return { delivered, failed, lastError };
 }
 
 export function createBnkServer(opts: BnkServerOptions = {}) {
@@ -165,6 +237,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   const dataDir = opts.dataDir ?? process.env.BNK_DATA_DIR ?? path.resolve(__dirname, "../data");
   const authToken = (opts.authToken ?? process.env.BNK_SERVER_TOKEN ?? "").trim();
   const proxySecret = (process.env.BNK_PROXY_SECRET || crypto.randomBytes(24).toString("hex")).trim();
+  const pushRelayUrl = (opts.pushRelayUrl ?? process.env.BNK_PUSH_RELAY_URL ?? "").trim();
+  const pushRelayToken = (opts.pushRelayToken ?? process.env.BNK_PUSH_RELAY_TOKEN ?? "").trim();
 
   let actualPort = port;
   const dockerInfo = getDockerStatus();
@@ -191,6 +265,17 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     }
   >();
 
+  const pushToDevices = (title: string, body: string, data: Record<string, unknown>) =>
+    sendPushNotifications({
+      tokens: store.getPushTokens(),
+      title,
+      body,
+      data,
+      relayUrl: pushRelayUrl || undefined,
+      relayToken: pushRelayToken || undefined,
+      onUnregistered: (tok) => store.removePushToken(tok),
+    });
+
   const broadcast = (event: ServerEvent) => {
     const serialized = JSON.stringify(event);
     let openClients = 0;
@@ -200,7 +285,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         openClients++;
       }
     }
-    // If no mobile client is actively open over WS, push completed chat replies to APNs/Expo Push.
+    // If no mobile client is actively open over WS, push completed chat/group replies via relay/APNs.
     if (
       openClients === 0 &&
       event.type === "message_final" &&
@@ -209,12 +294,22 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       event.message.text.trim()
     ) {
       const agent = store.getAgent(event.agentId);
-      void sendExpoPush(
-        store.getPushTokens(),
-        agent?.name || "BNKBot",
-        event.message.text.trim(),
-        { agentId: event.agentId, type: "chat_reply" }
-      );
+      void pushToDevices(agent?.name || "BNKBot", event.message.text.trim(), {
+        agentId: event.agentId,
+        type: "chat_reply",
+      });
+    } else if (
+      openClients === 0 &&
+      event.type === "group_message_created" &&
+      event.message.role === "assistant" &&
+      event.message.text.trim()
+    ) {
+      const group = store.getGroup(event.groupId);
+      const prefix = event.message.agentName ? `${event.message.agentName}: ` : "";
+      void pushToDevices(group?.name || "Group Chat", `${prefix}${event.message.text.trim()}`, {
+        groupId: event.groupId,
+        type: "group_reply",
+      });
     }
   };
 
@@ -338,7 +433,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       if (updated) {
         broadcast({ type: "cron_updated", cron: updated });
         if (!silent) {
-          void sendExpoPush(store.getPushTokens(), `${agent.name} · ${cron.name}`, output, {
+          void pushToDevices(`${agent.name} · ${cron.name}`, output, {
             agentId: agent.id,
             cronId: cron.id,
           });
@@ -381,7 +476,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       });
       if (done) {
         broadcast({ type: "task_updated", task: done });
-        void sendExpoPush(store.getPushTokens(), `${agent.name} finished "${task.title}"`, output, {
+        void pushToDevices(`${agent.name} finished "${task.title}"`, output, {
           agentId: agent.id,
           taskId: task.id,
         });
@@ -968,8 +1063,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
               broadcast({ type: "credential_request", request });
               if (clients.size === 0) {
                 const ag = store.getAgent(agentId);
-                void sendExpoPush(
-                  store.getPushTokens(),
+                void pushToDevices(
                   `${ag?.name || "BNKBot"} needs a credential`,
                   `Tap to securely enter "${request.label}" in your encrypted vault.`,
                   { agentId, requestId: request.id, type: "credential_request" }
@@ -1333,7 +1427,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             return;
           }
           const tokens = store.getPushTokens();
-          await sendExpoPush(tokens, title, message, { agentId, type: "agent_notify" });
+          await pushToDevices(title, message, { agentId, type: "agent_notify" });
           broadcast({ type: "extension_notify", agentId, message: `${title}: ${message}`, notifyType: "info" });
           sendJson(res, 200, { sent: true, deviceCount: tokens.length });
           return;
@@ -1798,7 +1892,10 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
       // --- Push Tokens ---
       if (pathname === "/api/push-tokens" && method === "GET") {
-        sendJson(res, 200, { count: store.getPushTokens().length });
+        sendJson(res, 200, {
+          count: store.getPushTokens().length,
+          relayConfigured: Boolean(pushRelayUrl),
+        });
         return;
       }
 
@@ -1807,23 +1904,40 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         if (typeof body.token === "string") {
           store.addPushToken(body.token);
         }
-        sendJson(res, 200, { registered: true, count: store.getPushTokens().length });
+        sendJson(res, 200, {
+          registered: true,
+          count: store.getPushTokens().length,
+          relayConfigured: Boolean(pushRelayUrl),
+        });
         return;
       }
 
       if (pathname === "/api/push-tokens/test" && method === "POST") {
         const tokens = store.getPushTokens();
         if (tokens.length === 0) {
-          sendJson(res, 400, { error: "No iOS push token registered yet (requires TestFlight/dev build)." });
+          sendJson(res, 400, { error: "No iOS push token registered yet. Tap Enable in Settings first." });
           return;
         }
-        await sendExpoPush(
-          tokens,
+        const result = await pushToDevices(
           "BNKBot",
-          "Push notifications from your VM are working!",
+          "Push notifications via your APNs relay are working!",
           { type: "test" }
         );
-        sendJson(res, 200, { sent: true, deviceCount: tokens.length });
+        if (result.delivered === 0 && result.lastError) {
+          sendJson(res, 502, {
+            sent: false,
+            error: result.lastError,
+            deviceCount: tokens.length,
+            relayConfigured: Boolean(pushRelayUrl),
+          });
+          return;
+        }
+        sendJson(res, 200, {
+          sent: true,
+          delivered: result.delivered,
+          deviceCount: tokens.length,
+          relayConfigured: Boolean(pushRelayUrl),
+        });
         return;
       }
 

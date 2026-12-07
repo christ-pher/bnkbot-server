@@ -1,0 +1,10 @@
+{
+  "name": "bnkbot-push-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun src/index.ts",
+    "test": "bun test test/relay.test.ts"
+  }
+}
