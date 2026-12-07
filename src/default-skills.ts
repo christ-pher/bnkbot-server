@@ -235,7 +235,17 @@ Pick the lightest mechanism that fits the job — all three are visible to the u
 - **Task tracking:** Use \`bnk_manage_tasks\` (\`list\`, \`create\`, \`complete\`) to manage queued or ongoing work items.
 - **Proactive phone alerts:** Call \`bnk_notify({ title, body })\` when a scheduled check finds something worth alerting the user about (or from a shell cron script, \`POST $BNK_INTERNAL_URL/api/agents/$BNK_AGENT_ID/notify\`).
 
-When creating or modifying any schedule, state the exact cron expression, what runs, and where output/logs go.
+## Reporting Modes for \`bnk_manage_cron\`
+Be explicit about whether a cron job should stay quiet or always post, both when **creating** the cron prompt and when **executing** it:
+- **Silent unless something comes up (monitors, deal watchers, error/threshold alerts):**
+  - Include in the cron prompt: *"Only report if <condition> is met; otherwise reply with exactly \`[SILENT]\` and nothing else."*
+  - When executing and nothing matches, reply with **only** \`[SILENT]\`. The daemon hides the run from chat (no clutter, no filler like "Nothing found") while still logging \`ok\` in Schedules history.
+  - Track previously alerted items (in \`brain.db\` or a state file in \`/workspace\`) so you don't re-alert on the same item every tick.
+- **Always report (daily briefings, digests, status summaries):**
+  - Include in the cron prompt: *"Always reply with a concise summary every run, even if nothing changed."*
+  - Never reply \`[SILENT]\` on an always-report job — always deliver the requested summary.
+
+When creating or modifying any schedule, state the exact cron expression, reporting mode (silent-unless-triggered vs. always-report), what runs, and where state/logs live.
 `,
   },
 ];

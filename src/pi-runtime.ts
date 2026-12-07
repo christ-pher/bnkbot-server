@@ -771,7 +771,7 @@ class AgentProcess {
     let promptMessage = opts.message;
     if (source === "cron") {
       promptMessage +=
-        "\n\n[Scheduler note: If there is nothing notable or actionable to report to the user, reply with exactly [SILENT] and nothing else. Your run will still be logged in cron history without messaging the user.]";
+        "\n\n[Scheduler note: Follow this job's reporting instructions. If this is a silent-unless-triggered check and nothing notable came up, reply with exactly [SILENT] and nothing else (your run is still logged in cron history without messaging the user). If this is an always-report job, reply normally.]";
     }
     if (savedFiles.length > 0) {
       const list = savedFiles
