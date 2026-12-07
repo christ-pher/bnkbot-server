@@ -182,7 +182,7 @@ export class GroupRuntimeManager {
   }
 
   private buildAgentPrompt(group: GroupRecord, agent: AgentRecord, members: AgentRecord[]): string {
-    const profile = this.store.getProfile();
+    const profile = this.store.getUserProfile();
     const userName = profile.name?.trim() || "User";
     const history = this.store.getGroupMessages(group.id).slice(-24);
 

@@ -566,6 +566,25 @@ test("group chats support CRUD, @mention parsing, and member cleanup", async () 
     const { groups } = (await listRes.json()) as { groups: Array<{ id: string; memberIds: string[] }> };
     assert.deepEqual(groups.find((g) => g.id === group.id)?.memberIds, [a1.id]);
 
+    // Exercise prompt orchestration path (including getUserProfile + prompt builder) then abort cleanly
+    app.store.updateUserProfile({ name: "Chris" });
+    const promptRes = await fetch(`${base}/api/groups/${group.id}/prompt`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ message: `@${a1.name} Reply with GROUP_OK only.` }),
+    });
+    assert.equal(promptRes.status, 202);
+    await new Promise((r) => setTimeout(r, 150));
+    const abortRes = await fetch(`${base}/api/groups/${group.id}/abort`, { method: "POST", headers });
+    assert.equal(abortRes.status, 200);
+    const msgsRes = await fetch(`${base}/api/groups/${group.id}/messages`, { headers });
+    const msgsJson = (await msgsRes.json()) as { messages: Array<{ role: string; error?: string }> };
+    assert.ok(msgsJson.messages.some((m) => m.role === "user"));
+    assert.equal(
+      msgsJson.messages.some((m) => m.error?.includes("is not a function")),
+      false
+    );
+
     // Reset & delete group
     const resetRes = await fetch(`${base}/api/groups/${group.id}/reset`, { method: "POST", headers });
     assert.equal(resetRes.status, 200);
