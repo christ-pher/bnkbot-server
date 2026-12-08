@@ -86,51 +86,85 @@ When a workflow takes 3+ steps and you'll likely run it again:
     name: "bnk-browser",
     content: `---
 name: bnk-browser
-description: Browse the live web with a built-in stealth Chromium browser (bnk-browse CLI and Playwright). Trigger whenever you need to read JS-rendered sites, check live dashboards, click/fill web forms, take screenshots, or automate web workflows with persistent cookies.
+description: Browse and automate the live web with a built-in stealth Chrome (bnk-browse CLI). Trigger whenever you need to read JS-rendered sites, scrape pages, check live dashboards, log in, click/fill web forms, download/upload files, take screenshots, or automate multi-step web workflows with persistent cookies.
 ---
 
-# Stealth Chromium Browser (\`bnk-browse\`)
+# Stealth Browser (\`bnk-browse\`)
 
-Your container includes Playwright + Chromium and \`bnk-browse\` with stealth patches (\`navigator.webdriver\` masked, realistic Chrome UA/headers) and a persistent profile at \`/workspace/.browser-profile\` so cookies and sessions survive across runs.
+\`bnk-browse\` drives real Google Chrome through Patchright (Playwright with automation leaks removed), headed on a virtual display. One browser stays open for you between commands (it closes itself after 10 idle minutes), so pages, tabs, and element refs persist from one command to the next. Cookies live in \`/workspace/.browser-profile\` and survive restarts.
 
-## Fast CLI Commands (Run via \`bash\`)
-- **Clean LLM-ready Markdown scrape (BEST DEFAULT for reading articles, docs, or product pages):**
-  \`bnk-browse markdown "https://example.com" [--max-chars 12000] [--wait-for "<css>"] [--full] [--json]\`
-  *(Alias: \`bnk-browse scrape\`)* — Strips navbars, footers, ads, scripts, and cookie modals automatically, converts headings, lists, code blocks, tables, and absolute links into clean Markdown. Pass \`--wait-for ".price"\` to wait for dynamic JS elements, \`--full\` to include nav/footer chrome, or \`--json\` for \`{ title, url, description, markdown, links }\`.
-- **Discover URLs on a page / site section (Firecrawl-style \`map\`):**
-  \`bnk-browse map "https://example.com" [--limit 100] [--filter "deals"] [--all-origins]\`
-  Returns deduplicated JSON \`{ url, count, links: [{ text, href }] }\` (same-origin by default; pass \`--all-origins\` for external links too).
-- **Compact interactive snapshot (when you need form inputs & button CSS selectors):**
-  \`bnk-browse snapshot "https://example.com" [--max-chars 6000]\`
-  Returns JSON with \`title\`, \`url\`, cleaned visible \`text\`, top \`links\`, and interactive \`inputs\`/\`buttons\` with CSS selectors. Never dump raw HTML into context unless debugging markup.
-- **Visible text only:**
-  \`bnk-browse text "https://example.com" [--max-chars 8000]\`
-- **Screenshot:**
-  \`bnk-browse screenshot "https://example.com" /workspace/page.png [--full-page]\`
-- **Evaluate JS on a page:**
-  \`bnk-browse eval "https://example.com" "document.querySelectorAll('h2').length"\`
-- **Multi-step Playwright script (click, fill, wait, scrape):**
-  \`bnk-browse run /workspace/scripts/flow.mjs\`
-  \`\`\`js
-  import { launchStealthContext } from "/usr/local/lib/bnk-browser/stealth.mjs";
-  const ctx = await launchStealthContext();
-  try {
-    const page = ctx.pages()[0] || (await ctx.newPage());
-    await page.goto("https://example.com", { waitUntil: "domcontentloaded" });
-    console.log(await page.title());
-  } finally {
-    await ctx.close();
-  }
-  \`\`\`
-- **Reset cookies/profile:** \`bnk-browse reset-profile\`
+## Reading pages (one command each)
+- \`bnk-browse markdown <url> [--max-chars 12000] [--offset N] [--wait-for "<css>"] [--scroll N] [--full] [--json]\` — clean Markdown (nav/ads/cookie banners stripped). **Best default for reading.** Alias: \`scrape\`.
+- \`bnk-browse text <url> [--max-chars 8000] [--offset N]\` — visible text only.
+- \`bnk-browse map <url> [--limit 100] [--filter "<substr>"] [--all-origins]\` — list links on a page.
+- Long output ends with \`continue with --offset N\`: re-run with that offset to read the next chunk.
+- \`--scroll N\` scrolls N screens first, for infinite-scroll / lazy-loaded pages.
+- With a URL these read in a throwaway tab and leave your current page alone. Without a URL they read the current page.
 
-## Authenticated Sites (Pair with Credential Vault)
-1. Check/request site credentials via \`bnk_credentials\` (NEVER ask for passwords in chat).
-2. Run your login script via \`bnk_credentials({ action: "run", keys: ["mysite"], command: "bnk-browse run /workspace/scripts/login.mjs" })\` reading \`process.env.CRED_MYSITE_USERNAME\` / \`process.env.CRED_MYSITE_PASSWORD\`.
-3. Cookies persist in \`/workspace/.browser-profile\`, so later \`bnk-browse\` commands reuse the logged-in session automatically.
+## Interacting (the loop: open → read refs → act → check)
+1. \`bnk-browse open <url>\` prints the page (title, URL, HTTP status, warnings) plus an accessibility snapshot where every element has a ref: \`button "Sign in" [ref=e14]\`, \`textbox "Email" [ref=e7]\`. Iframe elements look like \`f1e2\`. Shadow DOM is included.
+2. Act on refs:
+   - \`click e14\` (\`--double\`, \`--right\`)
+   - \`type e7 "alice@example.com"\` (\`--submit\` presses Enter, \`--append\` keeps existing text)
+   - \`select e11 "Pro"\` · \`check e13\` · \`uncheck e13\` · \`hover e5\` · \`press Enter\` · \`press Escape\`
+   - \`scroll down|up|top|bottom|e40\` · \`upload e20 /workspace/file.pdf\`
+   - \`back\` · \`forward\` · \`reload\`
+3. Every action replies with the new page state and a fresh snapshot, so check it to confirm the action worked. Refs change after each snapshot, so always use refs from the latest output.
+4. Waiting: \`wait --text "Order confirmed"\` · \`wait --gone "Loading"\` · \`wait --for e30\` · \`wait --url "/dashboard"\` · \`wait 2000\`.
+5. \`snapshot [--interactive]\` re-reads the page (\`--interactive\` lists only actionable elements, which is shorter). Add \`--no-snapshot\` to any action to get a short reply.
 
-## Hard Boundary
-- If a site presents a CAPTCHA, Cloudflare Turnstile, or "verify you are human" anti-bot gate, **STOP immediately** and tell the user — never attempt to solve or bypass CAPTCHAs.
+## Screenshots & visual fallback
+- \`bnk-browse screenshot /workspace/screenshots/page.png --annotate\` saves a screenshot with every clickable element outlined and labelled with its ref. It also prints each element's ref, role, name, and center coordinates. Look at the image when the snapshot is confusing (canvas apps, icon-only buttons, odd layouts).
+- \`click --at 640,312\` clicks viewport coordinates taken from the annotated screenshot. Use it when an element has no usable ref.
+- Plain screenshot: \`screenshot <path> [--full-page]\`, or one element with \`--for e12\`. Legacy form \`screenshot <url> <path>\` still works.
+
+## Tabs, popups, dialogs, downloads
+- Links that open a new tab switch to it automatically (the reply says so). Use \`tabs\`, \`tab <n>\`, \`tab new [url]\`, and \`tab close [n]\`.
+- alert/confirm/prompt dialogs are dismissed by default. Run \`dialogs accept\` before clicking something that needs a "yes". The reply shows the dialog text.
+- Downloads are saved to \`/workspace/downloads/\` and the reply lists the path.
+
+## Sessions (parallel work, cron jobs)
+- \`--session <name>\` gives you separate tabs with the same cookies. Use a distinct session in cron jobs or background tasks, e.g. \`bnk-browse --session price-check open ...\`, so they don't move the page you're working on. Commands queue safely; parallel calls never crash.
+
+## JavaScript
+- \`bnk-browse eval "document.querySelectorAll('h2').length"\` runs in the current page. It supports \`await\` and multi-statement bodies with \`return\`. \`eval <url> "<js>"\` navigates first.
+
+## Logging in (pair with the Credential Vault)
+1. Check or request credentials via \`bnk_credentials\`. NEVER ask for passwords in chat.
+2. \`bnk-browse open https://site.com/login\`, then type the secrets with \`--env\` so they never appear in commands or output:
+   \`bnk_credentials({ action: "run", keys: ["mysite"], command: "bnk-browse type e7 --env CRED_MYSITE_USERNAME && bnk-browse type e9 --env CRED_MYSITE_PASSWORD --submit" })\`
+3. Password-field contents and \`--env\` values are always redacted from bnk-browse output.
+4. Cookies persist, so later commands stay logged in. To log out everything, run \`bnk-browse reset-profile\`.
+
+## Reading the replies
+- \`warning: HTTP 4xx/5xx\`: the page is an error or block page, not real content.
+- \`warning: possible bot challenge / access block\`: the site is gating you. Tell the user what you hit.
+- \`warning: login form detected\`: you are probably logged out.
+- \`error: ...\` plus \`hint: ...\` (exit code 1): follow the hint. Common cases are stale refs (snapshot again), an element covered by a cookie banner or modal (close it first, or \`click --at\`), and a disabled button (a required field is missing).
+
+## Scripts (complex or repeated flows)
+\`bnk-browse run /workspace/scripts/flow.mjs [args]\` runs your script. The open browser is stopped automatically so the script can use the profile.
+\`\`\`js
+import { launchStealthContext } from "/usr/local/lib/bnk-browser/stealth.mjs";
+import { aiSnapshot, humanClick, humanType, settle, extractMarkdown, annotatedScreenshot }
+  from "/usr/local/lib/bnk-browser/browser-lib.mjs";
+const ctx = await launchStealthContext();
+try {
+  const page = ctx.pages()[0];
+  await page.goto("https://example.com", { waitUntil: "domcontentloaded" });
+  await settle(page);
+  console.log(await aiSnapshot(page, { interactive: true }));
+  await humanClick(page, page.locator("aria-ref=e5"));       // refs from aiSnapshot, or any selector
+  await humanType(page, page.getByLabel("Email"), process.env.CRED_MYSITE_USERNAME);
+  console.log((await extractMarkdown(page)).markdown);
+} finally {
+  await ctx.close();
+}
+\`\`\`
+Script rules: launch only via \`launchStealthContext()\`. Never import \`playwright\` directly or set a custom \`userAgent\`, \`viewport\`, or headers, because they create detectable mismatches. \`page.evaluate()\` runs in an isolated world by default; pass \`page.evaluate(fn, arg, undefined, false)\` to read page globals. \`page.on("console")\` does not work. Use \`humanClick\` / \`humanType\` on sensitive flows and avoid hammering a site in tight loops.
+
+## Housekeeping
+\`bnk-browse status\` · \`bnk-browse stop\` · \`bnk-browse doctor\` (stealth self-check, should show no warnings) · \`bnk-browse help\`
 `,
   },
   {

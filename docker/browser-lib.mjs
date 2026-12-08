@@ -1,0 +1,550 @@
+// Shared helpers for bnk-browse (daemon, CLI, and agents' own Playwright scripts).
+//
+//   import { launchStealthContext } from "/usr/local/lib/bnk-browser/stealth.mjs";
+//   import { aiSnapshot, humanClick, humanType, extractMarkdown } from "/usr/local/lib/bnk-browser/browser-lib.mjs";
+import fs from "node:fs";
+import path from "node:path";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const rand = (a, b) => a + Math.random() * (b - a);
+
+// ---------------------------------------------------------------- targets
+
+const REF_RE = /^(?:f\d+)?e\d+$/;
+export const isRef = (s) => typeof s === "string" && REF_RE.test(s);
+
+/** A snapshot ref ("e12", "f1e3") or any Playwright selector ("text=Sign in", "#email"). */
+export function resolveTarget(page, target) {
+  if (!target) throw new Error("missing target (use a ref like e12 from `snapshot`, or a selector)");
+  return isRef(target) ? page.locator(`aria-ref=${target}`) : page.locator(target).first();
+}
+
+// ---------------------------------------------------------------- waiting
+
+/** Wait for the page to settle after navigation or an action (never throws). */
+export async function settle(page, { timeout = 3000 } = {}) {
+  await page.waitForLoadState("domcontentloaded", { timeout }).catch(() => {});
+  await page.waitForLoadState("networkidle", { timeout }).catch(() => {});
+}
+
+// ---------------------------------------------------------------- human-paced input
+
+const mousePos = new WeakMap();
+
+/** Move the mouse along a curved, eased path (instead of teleporting). */
+export async function humanMoveTo(page, x, y) {
+  const from = mousePos.get(page) || { x: rand(200, 600), y: rand(150, 400) };
+  const dist = Math.hypot(x - from.x, y - from.y);
+  const steps = Math.max(6, Math.min(30, Math.round(dist / 40)));
+  const cx = (from.x + x) / 2 + rand(-0.2, 0.2) * dist;
+  const cy = (from.y + y) / 2 + rand(-0.2, 0.2) * dist;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const e = t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+    const px = (1 - e) ** 2 * from.x + 2 * (1 - e) * e * cx + e ** 2 * x;
+    const py = (1 - e) ** 2 * from.y + 2 * (1 - e) * e * cy + e ** 2 * y;
+    await page.mouse.move(px, py);
+    await sleep(rand(4, 14));
+  }
+  mousePos.set(page, { x, y });
+}
+
+/** Scroll into view, glide the mouse to a random point inside the element, then click. */
+export async function humanClick(page, locator, { button = "left", clickCount = 1, timeout } = {}) {
+  await locator.scrollIntoViewIfNeeded({ timeout });
+  const box = await locator.boundingBox({ timeout }).catch(() => null);
+  if (!box || box.width < 1 || box.height < 1) {
+    await locator.click({ button, clickCount, timeout });
+    return;
+  }
+  const ox = box.width * rand(0.3, 0.7);
+  const oy = box.height * rand(0.3, 0.7);
+  await humanMoveTo(page, box.x + ox, box.y + oy);
+  await sleep(rand(40, 160));
+  // locator.click still performs Playwright's actionability checks (visible, enabled, not covered).
+  await locator.click({ position: { x: ox, y: oy }, button, clickCount, delay: rand(40, 110), timeout });
+}
+
+/** Click at viewport coordinates (CSS pixels, as shown on an annotated screenshot). */
+export async function clickAt(page, x, y, { button = "left", clickCount = 1 } = {}) {
+  await humanMoveTo(page, x, y);
+  await sleep(rand(40, 160));
+  await page.mouse.click(x, y, { button, clickCount, delay: rand(40, 110) });
+}
+
+/** Focus a field and type with human cadence. `fast` uses fill() instead. */
+export async function humanType(page, locator, text, { clear = true, fast = false, timeout } = {}) {
+  if (fast) {
+    await locator.fill(clear ? text : (await locator.inputValue({ timeout }).catch(() => "")) + text, { timeout });
+    return;
+  }
+  await humanClick(page, locator, { timeout });
+  if (clear) {
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.press("Backspace");
+  }
+  const perChar = text.length > 120 ? [8, 25] : [35, 140];
+  for (const ch of text) {
+    await page.keyboard.type(ch);
+    await sleep(rand(perChar[0], perChar[1]));
+  }
+}
+
+/** Wheel-scroll like a person. `how`: "down" | "up" | "top" | "bottom". */
+export async function humanScroll(page, how = "down", px) {
+  const size = await viewportSize(page);
+  if (!mousePos.get(page)) await humanMoveTo(page, size.width / 2, size.height / 2);
+  if (how === "top" || how === "bottom") {
+    await page.evaluate((toTop) => window.scrollTo({ top: toTop ? 0 : document.documentElement.scrollHeight }), how === "top");
+    return;
+  }
+  let remaining = px || Math.round(size.height * 0.8);
+  const dir = how === "up" ? -1 : 1;
+  while (remaining > 0) {
+    const step = Math.min(remaining, Math.round(rand(80, 140)));
+    await page.mouse.wheel(0, dir * step);
+    remaining -= step;
+    await sleep(rand(15, 45));
+  }
+  await sleep(250);
+}
+
+/** Scroll down repeatedly to trigger lazy/infinite loading. Stops early when nothing new loads. */
+export async function autoScroll(page, rounds = 5) {
+  let lastHeight = 0;
+  for (let i = 0; i < rounds; i++) {
+    await humanScroll(page, "down");
+    await page.waitForLoadState("networkidle", { timeout: 2000 }).catch(() => {});
+    const h = await page.evaluate(() => document.documentElement.scrollHeight).catch(() => 0);
+    const atBottom = await page
+      .evaluate(() => window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4)
+      .catch(() => true);
+    if (atBottom && h === lastHeight) break;
+    lastHeight = h;
+  }
+}
+
+export async function viewportSize(page) {
+  return (
+    page.viewportSize() ||
+    (await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })).catch(() => null)) || {
+      width: 1440,
+      height: 900,
+    }
+  );
+}
+
+// ---------------------------------------------------------------- snapshots
+
+export const INTERACTIVE_ROLES = new Set([
+  "button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox", "option",
+  "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "switch", "slider", "spinbutton", "treeitem",
+]);
+
+/**
+ * Accessibility snapshot with element refs ([ref=e12]) usable by click/type/etc.
+ * Covers iframes and shadow DOM. Refs stay valid until the next snapshot of the page.
+ * `interactive` keeps only actionable elements, headings, and iframes.
+ */
+export async function aiSnapshot(page, { interactive = false, boxes = false } = {}) {
+  const snap = await page.ariaSnapshot({ mode: "ai", boxes });
+  if (!interactive) return snap;
+  return snap
+    .split("\n")
+    .filter((line) => {
+      const m = /^\s*- (\w+)/.exec(line);
+      if (!m) return false;
+      return INTERACTIVE_ROLES.has(m[1]) || m[1] === "heading" || m[1] === "iframe";
+    })
+    .join("\n");
+}
+
+/** Parse `- role "name" ... [ref=eN]` lines into { ref, role, name }. */
+export function parseSnapshotRefs(snapshot) {
+  const out = [];
+  for (const line of snapshot.split("\n")) {
+    const m = /^\s*- (\w+)(?: "((?:[^"\\]|\\.)*)")?.*?\[ref=([^\]]+)\]/.exec(line);
+    if (m) out.push({ role: m[1], name: m[2] || "", ref: m[3] });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- page problems
+
+const CHALLENGE_TEXT_RE =
+  /just a moment|attention required|verify (that )?you are (a )?human|are you a robot|checking (if the site connection is secure|your browser)|unusual traffic|press (&|and) hold|pardon our interruption|request (was )?blocked|access (is )?denied|captcha/i;
+const CHALLENGE_FRAME_RE =
+  /challenges\.cloudflare\.com|hcaptcha\.com|google\.com\/recaptcha|recaptcha\.net|captcha-delivery\.com|arkoselabs|funcaptcha|perimeterx|px-captcha/i;
+
+/** Heuristic warnings: bot challenge / block page, login wall, HTTP errors. */
+export async function detectIssues(page, status) {
+  const warnings = [];
+  if (status && status >= 400) warnings.push(`HTTP ${status} — the page may be an error or block page, not real content`);
+  const title = await page.title().catch(() => "");
+  const text = await page.evaluate(() => (document.body?.innerText || "").slice(0, 2500)).catch(() => "");
+  const challengeFrame = page.frames().some((f) => CHALLENGE_FRAME_RE.test(f.url()));
+  const shortPage = text.length < 1500;
+  if (challengeFrame || (CHALLENGE_TEXT_RE.test(title) || (shortPage && CHALLENGE_TEXT_RE.test(text)))) {
+    warnings.push("possible bot challenge / access block on this page");
+  }
+  const hasPassword = await page.locator("input[type=password]").count().catch(() => 0);
+  if (hasPassword) warnings.push("login form detected (password field present)");
+  return warnings;
+}
+
+/** Values currently in password fields (all frames) — redacted from every output. */
+export async function passwordValues(page) {
+  const out = [];
+  for (const frame of page.frames()) {
+    const vals = await frame
+      .evaluate(() => [...document.querySelectorAll("input[type=password]")].map((i) => i.value).filter(Boolean))
+      .catch(() => []);
+    out.push(...vals);
+  }
+  return out;
+}
+
+export function redact(text, secrets) {
+  let out = String(text);
+  for (const s of secrets) {
+    if (s && s.length >= 3) out = out.split(s).join("••••••");
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- text output
+
+/** Slice long output with a paging hint. */
+export function sliceText(text, offset = 0, max = 12000) {
+  const total = text.length;
+  const start = Math.max(0, Math.min(offset, total));
+  const end = Math.min(total, start + max);
+  let out = text.slice(start, end);
+  if (end < total) out += `\n\n...[showing chars ${start}–${end} of ${total}; continue with --offset ${end}]`;
+  else if (start > 0) out = `...[chars ${start}–${end} of ${total}]\n\n` + out;
+  return out;
+}
+
+export async function extractMarkdown(page, { full = false } = {}) {
+  const r = await page.evaluate(MARKDOWN_IN_PAGE, { full });
+  const header = `${r.title ? `# ${r.title}\n` : ""}Source: ${r.url}\n\n`;
+  return { ...r, markdown: header + r.markdown };
+}
+
+export async function mapLinks(page, { limit = 100, filter = "", allOrigins = false } = {}) {
+  return page.evaluate(MAP_IN_PAGE, { maxLinks: limit, substr: filter.toLowerCase(), includeAllOrigins: allOrigins });
+}
+
+// ---------------------------------------------------------------- annotated screenshot
+
+/**
+ * Viewport screenshot with every visible interactive element outlined and labelled with its ref.
+ * Drawn in a separate scratch tab, so nothing is injected into the target page.
+ * Returns { path, elements: [{ ref, role, name, x, y, w, h }] } in viewport CSS pixels
+ * (usable with `click --at x,y`).
+ */
+export async function annotatedScreenshot(page, outPath, { maxElements = 150 } = {}) {
+  const snap = await aiSnapshot(page);
+  const size = await viewportSize(page);
+  const candidates = parseSnapshotRefs(snap).filter((e) => INTERACTIVE_ROLES.has(e.role)).slice(0, maxElements * 2);
+  const elements = [];
+  for (const el of candidates) {
+    const box = await page.locator(`aria-ref=${el.ref}`).boundingBox({ timeout: 500 }).catch(() => null);
+    if (!box || box.width < 2 || box.height < 2) continue;
+    if (box.x + box.width < 0 || box.y + box.height < 0 || box.x > size.width || box.y > size.height) continue;
+    elements.push({ ...el, x: Math.round(box.x), y: Math.round(box.y), w: Math.round(box.width), h: Math.round(box.height) });
+    if (elements.length >= maxElements) break;
+  }
+  const png = await page.screenshot({ type: "png" });
+
+  const COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#008080", "#9a6324", "#800000"];
+  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  const boxesHtml = elements
+    .map((e, i) => {
+      const c = COLORS[i % COLORS.length];
+      const ly = e.y >= 16 ? -16 : e.h;
+      return `<div style="position:absolute;left:${e.x}px;top:${e.y}px;width:${e.w}px;height:${e.h}px;outline:2px solid ${c};">` +
+        `<span style="position:absolute;left:-2px;top:${ly}px;background:${c};color:#fff;font:bold 12px/16px monospace;padding:0 3px;white-space:nowrap">${esc(e.ref)}</span></div>`;
+    })
+    .join("");
+  const html = `<!doctype html><html><body style="margin:0"><div style="position:relative;width:${size.width}px;height:${size.height}px;background:url(data:image/png;base64,${png.toString("base64")}) no-repeat top left">${boxesHtml}</div></body></html>`;
+
+  const scratch = await page.context().newPage();
+  try {
+    await scratch.setViewportSize({ width: size.width, height: size.height });
+    await scratch.setContent(html);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    await scratch.screenshot({ path: outPath, clip: { x: 0, y: 0, width: size.width, height: size.height } });
+  } finally {
+    await scratch.close().catch(() => {});
+    await page.bringToFront().catch(() => {});
+  }
+  return { path: outPath, elements };
+}
+
+// ---------------------------------------------------------------- in-page extractors
+
+const MARKDOWN_IN_PAGE = ({ full }) => {
+  const SKIP_TAGS = new Set([
+    "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "IFRAME", "OBJECT", "EMBED", "CANVAS",
+  ]);
+  const CHROME_TAGS = new Set(["NAV", "HEADER", "FOOTER", "ASIDE"]);
+  const NOISE_RE = /(cookie|consent|gdpr|onetrust|newsletter|popup|modal|banner|promo-bar|breadcrumb)/i;
+
+  const cleanInline = (s) => (s || "").replace(/\s+/g, " ");
+  const isHidden = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return true;
+    const st = window.getComputedStyle(el);
+    return st.display === "none" || st.visibility === "hidden";
+  };
+  const isNoise = (el) => {
+    if (full || !el || el.nodeType !== 1) return false;
+    if (CHROME_TAGS.has(el.tagName)) return true;
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    if (role === "navigation" || role === "banner" || role === "contentinfo" || role === "dialog" || role === "alertdialog") {
+      return true;
+    }
+    if (el.getAttribute("aria-modal") === "true") return true;
+    const idClass = `${el.id || ""} ${typeof el.className === "string" ? el.className : ""}`;
+    if (idClass.length < 180 && NOISE_RE.test(idClass) && (el.innerText || "").length < 600) {
+      return true;
+    }
+    return false;
+  };
+
+  // Pick <main>/<article>/[role="main"] when it holds substantial page content; otherwise use cleaned body.
+  let root = document.body;
+  if (!full && document.body) {
+    const bodyLen = (document.body.innerText || "").trim().length;
+    const candidates = [
+      document.querySelector("main"),
+      document.querySelector('[role="main"]'),
+      document.querySelector("article"),
+    ].filter(Boolean);
+    for (const cand of candidates) {
+      const len = (cand.innerText || "").trim().length;
+      if (len >= 200 && (bodyLen === 0 || len >= bodyLen * 0.28)) {
+        root = cand;
+        break;
+      }
+    }
+  }
+
+  const absUrl = (href) => {
+    try {
+      const u = new URL(href, location.href);
+      return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+    } catch {
+      return "";
+    }
+  };
+
+  const renderTable = (tableEl) => {
+    const rows = [...tableEl.querySelectorAll("tr")]
+      .filter((tr) => !isHidden(tr))
+      .map((tr) =>
+        [...tr.children]
+          .filter((c) => c.tagName === "TH" || c.tagName === "TD")
+          .map((cell) => cleanInline(toMd(cell, true)).replace(/\|/g, "\\|").trim())
+      )
+      .filter((r) => r.length > 0 && r.some(Boolean));
+    if (rows.length === 0) return "";
+    const cols = Math.max(...rows.map((r) => r.length));
+    const pad = (r) => Array.from({ length: cols }, (_, i) => r[i] || "");
+    const head = pad(rows[0]);
+    const sep = Array.from({ length: cols }, () => "---");
+    const body = rows.slice(1).map(pad);
+    return (
+      "\n\n" +
+      `| ${head.join(" | ")} |\n` +
+      `| ${sep.join(" | ")} |\n` +
+      body.map((r) => `| ${r.join(" | ")} |`).join("\n") +
+      "\n\n"
+    );
+  };
+
+  const toMd = (node, inlineOnly = false, depth = 0) => {
+    if (!node) return "";
+    if (node.nodeType === 3) {
+      return node.nodeValue || "";
+    }
+    if (node.nodeType !== 1) return "";
+    const el = node;
+    if (SKIP_TAGS.has(el.tagName) || isHidden(el) || (el !== root && isNoise(el))) {
+      return "";
+    }
+
+    const tag = el.tagName;
+    const childrenMd = (inline = inlineOnly, nextDepth = depth) =>
+      [...el.childNodes].map((c) => toMd(c, inline, nextDepth)).join("");
+
+    if (tag === "BR") return inlineOnly ? " " : "  \n";
+    if (tag === "HR") return inlineOnly ? " " : "\n\n---\n\n";
+
+    if (/^H[1-6]$/.test(tag)) {
+      const text = cleanInline(childrenMd(true)).trim();
+      if (!text) return "";
+      if (inlineOnly) return `**${text}**`;
+      const level = Math.min(4, Number(tag[1]));
+      return `\n\n${"#".repeat(level)} ${text}\n\n`;
+    }
+
+    if (tag === "PRE") {
+      const code = (el.textContent || "").replace(/\n+$/, "");
+      if (!code.trim()) return "";
+      return inlineOnly ? `\`${cleanInline(code).trim()}\`` : `\n\n\`\`\`\n${code}\n\`\`\`\n\n`;
+    }
+
+    if (tag === "CODE") {
+      const text = cleanInline(el.textContent || "").trim();
+      return text ? `\`${text}\`` : "";
+    }
+
+    if (tag === "STRONG" || tag === "B") {
+      const text = cleanInline(childrenMd(true)).trim();
+      return text ? `**${text}**` : "";
+    }
+
+    if (tag === "EM" || tag === "I") {
+      const text = cleanInline(childrenMd(true)).trim();
+      return text ? `*${text}*` : "";
+    }
+
+    if (tag === "A") {
+      const href = absUrl(el.getAttribute("href") || "");
+      const label = cleanInline(childrenMd(true)).trim();
+      if (!label) return "";
+      if (!href) return label;
+      return `[${label}](${href})`;
+    }
+
+    if (tag === "IMG") {
+      const alt = cleanInline(el.getAttribute("alt") || "").trim();
+      return alt ? `[Image: ${alt}]` : "";
+    }
+
+    if (tag === "BLOCKQUOTE") {
+      const inner = childrenMd(false).trim();
+      if (!inner) return "";
+      if (inlineOnly) return inner;
+      return (
+        "\n\n" +
+        inner
+          .split("\n")
+          .map((l) => `> ${l}`)
+          .join("\n") +
+        "\n\n"
+      );
+    }
+
+    if (tag === "TABLE") {
+      return renderTable(el);
+    }
+
+    if (tag === "UL" || tag === "OL") {
+      const items = [...el.children].filter((c) => c.tagName === "LI" && !isHidden(c));
+      if (items.length === 0) return "";
+      const pad = "  ".repeat(Math.min(3, depth));
+      const lines = items
+        .map((li, idx) => {
+          const marker = tag === "OL" ? `${idx + 1}.` : "-";
+          const txt = toMd(li, false, depth + 1)
+            .replace(/\n{2,}/g, "\n")
+            .trim();
+          if (!txt) return "";
+          const firstAndRest = txt.split("\n");
+          return (
+            `${pad}${marker} ${firstAndRest[0]}` +
+            (firstAndRest.length > 1
+              ? "\n" + firstAndRest.slice(1).map((l) => `${pad}  ${l}`).join("\n")
+              : "")
+          );
+        })
+        .filter(Boolean);
+      return lines.length > 0 ? `\n\n${lines.join("\n")}\n\n` : "";
+    }
+
+    if (tag === "LI") {
+      return childrenMd(false, depth).trim();
+    }
+
+    if (tag === "P" || tag === "SECTION" || tag === "ARTICLE" || tag === "MAIN") {
+      const inner = childrenMd(inlineOnly).trim();
+      if (!inner) return "";
+      return inlineOnly ? `${inner} ` : `\n\n${inner}\n\n`;
+    }
+
+    if (tag === "DIV") {
+      const inner = childrenMd(inlineOnly);
+      if (!inner.trim()) return "";
+      return inlineOnly ? `${inner} ` : `\n${inner}\n`;
+    }
+
+    return childrenMd(inlineOnly);
+  };
+
+  const rawMd = toMd(root)
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  const description =
+    document.querySelector('meta[name="description"]')?.getAttribute("content")?.trim() ||
+    document.querySelector('meta[property="og:description"]')?.getAttribute("content")?.trim() ||
+    "";
+
+  const seenLinks = new Set();
+  const links = [];
+  for (const a of (root || document).querySelectorAll("a[href]")) {
+    const href = absUrl(a.getAttribute("href") || "");
+    if (!href || seenLinks.has(href)) continue;
+    const text = cleanInline(a.textContent).trim().slice(0, 100);
+    if (!text) continue;
+    seenLinks.add(href);
+    links.push({ text, href });
+    if (links.length >= 40) break;
+  }
+
+  return {
+    title: (document.title || "").trim(),
+    url: location.href,
+    description,
+    markdown: rawMd,
+    links,
+  };
+};
+
+const MAP_IN_PAGE = ({ maxLinks, substr, includeAllOrigins }) => {
+  const origin = location.origin;
+  const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
+  const seen = new Set();
+  const links = [];
+  for (const a of document.querySelectorAll("a[href]")) {
+    let u;
+    try {
+      u = new URL(a.getAttribute("href") || "", location.href);
+    } catch {
+      continue;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+    if (!includeAllOrigins && u.origin !== origin) continue;
+    u.hash = "";
+    const href = u.href;
+    if (seen.has(href)) continue;
+    const text = clean(a.textContent || a.getAttribute("aria-label") || "").slice(0, 100);
+    if (substr && !href.toLowerCase().includes(substr) && !text.toLowerCase().includes(substr)) {
+      continue;
+    }
+    seen.add(href);
+    links.push({ text, href });
+    if (links.length >= maxLinks) break;
+  }
+  return {
+    url: location.href,
+    title: document.title,
+    count: links.length,
+    links,
+  };
+};

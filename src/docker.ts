@@ -177,6 +177,9 @@ export function ensureContainerRunning(
       "no-new-privileges:true",
       "--add-host",
       "host.docker.internal:host-gateway",
+      // Browser timezone should match the VM's real location/IP, not the container's UTC.
+      "-e",
+      `BNK_BROWSER_TIMEZONE=${process.env.BNK_BROWSER_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone}`,
       "-v",
       `${paths.workspace}:/workspace`,
       "-v",

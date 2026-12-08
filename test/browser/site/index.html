@@ -1,0 +1,40 @@
+<!doctype html>
+<html><head><title>BNK Test Shop</title></head>
+<body>
+<h1>Test Shop</h1>
+<main>
+  <p>Welcome to the fixture page used by bnk-browse tests. It has enough text to be selected as main content by the markdown extractor, which needs a couple of hundred characters to treat main as the real article body.</p>
+  <form id="login" onsubmit="event.preventDefault(); document.getElementById('result').textContent = 'Signed in as ' + this.u.value + ' on ' + this.plan.value + (this.agree.checked ? ' (agreed)' : '');">
+    <label>Username <input name="u"></label>
+    <label>Password <input type="password" name="p"></label>
+    <label>Plan <select name="plan"><option value="basic">Basic</option><option value="pro">Pro</option></select></label>
+    <label><input type="checkbox" name="agree"> I agree</label>
+    <button type="submit">Sign in</button>
+  </form>
+  <p id="result"></p>
+  <a href="/page2.html">Go to page two</a>
+  <a href="/page2.html" target="_blank">Open page two in new tab</a>
+  <a href="/file.txt" download>Download report</a>
+  <button onclick="document.getElementById('cres').textContent = confirm('Really delete?') ? 'deleted' : 'kept'">Delete item</button>
+  <span id="cres"></span>
+  <label>Attachment <input type="file" id="f" onchange="document.getElementById('fres').textContent = 'uploaded ' + this.files[0].name"></label>
+  <span id="fres"></span>
+  <div id="late"></div>
+  <iframe srcdoc="<button onclick=&quot;this.textContent='Paid!'&quot;>Pay now</button>" style="height:60px"></iframe>
+  <shadow-buy></shadow-buy>
+  <ul id="items"></ul>
+</main>
+<script>
+  customElements.define('shadow-buy', class extends HTMLElement {
+    constructor() { super(); const r = this.attachShadow({ mode: 'open' });
+      r.innerHTML = '<button>Shadow Buy</button><span id="s"></span>';
+      r.querySelector('button').onclick = () => r.querySelector('#s').textContent = 'bought'; }
+  });
+  setTimeout(() => { document.getElementById('late').innerHTML = '<button>Late button</button>'; }, 1500);
+  // Lazy list: more items appear as you scroll near the bottom.
+  let n = 0; const ul = document.getElementById('items');
+  const add = () => { for (let i = 0; i < 20; i++) { const li = document.createElement('li'); li.textContent = 'Item ' + (++n); ul.appendChild(li); } };
+  add(); add();
+  addEventListener('scroll', () => { if (n < 100 && innerHeight + scrollY >= document.documentElement.scrollHeight - 200) add(); });
+</script>
+</body></html>

@@ -1,0 +1,757 @@
+#!/usr/bin/env node
+// bnk-browse daemon: keeps ONE stealth browser open per agent container so that
+// multi-step commands (open → snapshot → click e5 → type e7 …) share live page state
+// and element refs. Started on demand by the `bnk-browse` CLI; exits after idling.
+//
+// Protocol: one JSON request per Unix-socket connection, one JSON reply.
+//   request  { argv: string[], session?: string, secret?: string }
+//   reply    { ok: true, text, data } | { ok: false, error, hint? }
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { launchStealthContext } from "./stealth.mjs";
+import * as lib from "./browser-lib.mjs";
+
+export const SOCK = process.env.BNK_BROWSE_SOCK || "/tmp/bnk-browse.sock";
+const IDLE_MS = Number(process.env.BNK_BROWSE_IDLE_MS || 10 * 60_000);
+const DOWNLOAD_DIR = process.env.BNK_BROWSE_DOWNLOADS || "/workspace/downloads";
+const SCREENSHOT_DIR = process.env.BNK_BROWSE_SCREENSHOTS || "/workspace/screenshots";
+const ACTION_TIMEOUT = 15_000;
+const NAV_TIMEOUT = 30_000;
+const SNAPSHOT_AFTER_ACTION_CHARS = 5000;
+
+const BOOL_FLAGS = new Set([
+  "full", "json", "submit", "full-page", "annotate", "interactive", "all-origins", "fast", "append",
+  "no-snapshot", "double", "right", "new-tab", "boxes",
+]);
+
+let context = null;
+let launching = null;
+const sessions = new Map(); // name -> { pages: Page[], current: number }
+const secrets = new Set(); // values typed via --env; always redacted
+const pageState = new WeakMap(); // page -> { status, events: string[], session }
+let dialogPolicy = "dismiss";
+let queue = Promise.resolve();
+let idleTimer = null;
+
+// ---------------------------------------------------------------- browser + sessions
+
+async function ensureContext() {
+  if (context) return context;
+  if (!launching) {
+    launching = (async () => {
+      try {
+        const ctx = await launchStealthContext({ fromDaemon: true });
+        ctx.on("close", () => {
+          context = null;
+          shutdown(0);
+        });
+        context = ctx;
+        return ctx;
+      } catch (err) {
+        const msg = String(err?.message || err);
+        if (/ProcessSingleton|already in use|profile.*in use|SingletonLock/i.test(msg)) {
+          throw new Error(
+            "browser profile is locked by another process (probably a `bnk-browse run` script still running). Wait for it to finish, then retry."
+          );
+        }
+        throw err;
+      } finally {
+        launching = null;
+      }
+    })();
+  }
+  return launching;
+}
+
+function getSession(name) {
+  let s = sessions.get(name);
+  if (!s) {
+    s = { pages: [], current: 0 };
+    sessions.set(name, s);
+  }
+  return s;
+}
+
+function claimedPages() {
+  const set = new Set();
+  for (const s of sessions.values()) for (const p of s.pages) set.add(p);
+  return set;
+}
+
+function track(page, sessionName) {
+  if (pageState.has(page)) return pageState.get(page);
+  const st = { status: null, events: [], session: sessionName };
+  pageState.set(page, st);
+  page.setDefaultTimeout(ACTION_TIMEOUT);
+  page.setDefaultNavigationTimeout(NAV_TIMEOUT);
+  page.on("response", (res) => {
+    try {
+      if (res.request().isNavigationRequest() && res.frame() === page.mainFrame()) st.status = res.status();
+    } catch {}
+  });
+  page.on("download", async (dl) => {
+    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+    const target = uniquePath(path.join(DOWNLOAD_DIR, dl.suggestedFilename() || "download"));
+    st.events.push(`download started: ${dl.suggestedFilename()}`);
+    try {
+      await dl.saveAs(target);
+      st.events.push(`download saved: ${target}`);
+    } catch (err) {
+      st.events.push(`download failed: ${firstLine(err)}`);
+    }
+  });
+  page.on("dialog", async (dlg) => {
+    st.events.push(`${dlg.type()} dialog ${dialogPolicy === "accept" ? "accepted" : "dismissed"}: "${dlg.message().slice(0, 200)}"`);
+    await (dialogPolicy === "accept" ? dlg.accept() : dlg.dismiss()).catch(() => {});
+  });
+  page.on("popup", (popup) => {
+    const s = sessions.get(st.session);
+    if (!s) {
+      popup.close().catch(() => {});
+      return;
+    }
+    const popupState = track(popup, st.session);
+    if (!s.pages.includes(popup)) s.pages.push(popup);
+    s.current = s.pages.indexOf(popup);
+    popupState.events.push(`new tab opened and now active (tab ${s.current}) — use \`tabs\` / \`tab <n>\` to switch`);
+  });
+  page.on("close", () => {
+    const s = sessions.get(st.session);
+    if (!s) return;
+    const idx = s.pages.indexOf(page);
+    if (idx === -1) return;
+    s.pages.splice(idx, 1);
+    if (s.current >= s.pages.length) s.current = Math.max(0, s.pages.length - 1);
+  });
+  return st;
+}
+
+async function currentPage(sessionName, { fresh = false } = {}) {
+  const ctx = await ensureContext();
+  const s = getSession(sessionName);
+  if (!fresh && s.pages[s.current] && !s.pages[s.current].isClosed()) return s.pages[s.current];
+  const claimed = claimedPages();
+  const unclaimed = ctx.pages().find((p) => !claimed.has(p) && !p.isClosed() && p.url() === "about:blank");
+  const page = !fresh && unclaimed ? unclaimed : await ctx.newPage();
+  track(page, sessionName);
+  s.pages.push(page);
+  s.current = s.pages.length - 1;
+  return page;
+}
+
+/** Run fn on a throwaway tab (read-only one-shot commands) so the session's page is untouched. */
+async function withTempPage(url, flags, fn) {
+  const ctx = await ensureContext();
+  const page = await ctx.newPage();
+  const st = track(page, "__temp__");
+  try {
+    await navigate(page, url, flags);
+    return await fn(page, st);
+  } finally {
+    await page.close().catch(() => {});
+    for (const s of sessions.values()) await s.pages[s.current]?.bringToFront().catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------- helpers
+
+function uniquePath(p) {
+  if (!fs.existsSync(p)) return p;
+  const { dir, name, ext } = path.parse(p);
+  for (let i = 1; ; i++) {
+    const c = path.join(dir, `${name} (${i})${ext}`);
+    if (!fs.existsSync(c)) return c;
+  }
+}
+
+function firstLine(err) {
+  return String(err?.message || err)
+    .split("\n")[0]
+    .replace(/^\w+\.\w+: /, "")
+    .trim();
+}
+
+function parseArgs(argv) {
+  const pos = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--") && a.length > 2) {
+      const name = a.slice(2);
+      if (BOOL_FLAGS.has(name)) flags[name] = true;
+      else flags[name] = argv[++i];
+    } else pos.push(a);
+  }
+  return { pos, flags };
+}
+
+const num = (v, d) => {
+  const n = Number.parseInt(v, 10);
+  return Number.isFinite(n) ? n : d;
+};
+const looksLikeUrl = (s) => typeof s === "string" && /^(https?:|file:|about:|data:)/i.test(s);
+
+async function navigate(page, url, flags = {}) {
+  const st = track(page, pageState.get(page)?.session || "default");
+  const timeout = num(flags.timeout, NAV_TIMEOUT);
+  const res = await page.goto(url, { waitUntil: "domcontentloaded", timeout });
+  st.status = res?.status() ?? st.status;
+  await lib.settle(page, { timeout: 5000 });
+  const notes = [];
+  if (flags["wait-for"]) {
+    const ok = await page
+      .locator(flags["wait-for"])
+      .first()
+      .waitFor({ state: "visible", timeout: num(flags.timeout, 10_000) })
+      .then(() => true)
+      .catch(() => false);
+    if (!ok) notes.push(`--wait-for "${flags["wait-for"]}" did not appear before timeout; content may be incomplete`);
+  }
+  st.events.push(...notes);
+  return res;
+}
+
+async function pageHeader(page, sessionName) {
+  const st = pageState.get(page) || { events: [] };
+  const s = sessions.get(sessionName);
+  const idx = s ? s.pages.indexOf(page) : -1;
+  const title = await page.title().catch(() => "");
+  const lines = [
+    `page: ${title ? `"${title}" ` : ""}${page.url()}${st.status ? ` — HTTP ${st.status}` : ""}${
+      idx >= 0 && s.pages.length > 1 ? ` [tab ${idx} of ${s.pages.length}]` : ""
+    }`,
+  ];
+  const events = st.events.splice(0);
+  for (const e of events) lines.push(`event: ${e}`);
+  const warnings = await lib.detectIssues(page, st.status);
+  for (const w of warnings) lines.push(`warning: ${w}`);
+  return { text: lines.join("\n"), data: { url: page.url(), title, status: st.status, tab: idx, events, warnings } };
+}
+
+async function stateWithSnapshot(page, sessionName, flags, okLine) {
+  const header = await pageHeader(page, sessionName);
+  const parts = [okLine, header.text].filter(Boolean);
+  const data = { ...header.data };
+  if (!flags["no-snapshot"]) {
+    const snap = await lib.aiSnapshot(page, { interactive: !!flags.interactive }).catch((e) => `(snapshot failed: ${firstLine(e)})`);
+    data.snapshot = snap;
+    parts.push("snapshot:\n" + lib.sliceText(snap, num(flags.offset, 0), num(flags["max-chars"], SNAPSHOT_AFTER_ACTION_CHARS)));
+  }
+  return { text: parts.join("\n"), data };
+}
+
+async function afterAction(page, sessionName, flags, okLine) {
+  // Give a click/keypress a moment to start a navigation before deciding the page is settled.
+  await page.waitForTimeout(300).catch(() => {});
+  await lib.settle(page, { timeout: 5000 });
+  // An action may have opened a popup that is now the active tab.
+  const s = getSession(sessionName);
+  const active = s.pages[s.current] || page;
+  return stateWithSnapshot(active, sessionName, flags, okLine);
+}
+
+// ---------------------------------------------------------------- commands
+
+const HELP = `bnk-browse — stealth Chrome for agents (one persistent browser per agent)
+
+Interactive (stateful — refs like e12 come from the latest snapshot):
+  open <url> [--wait-for "<css>"] [--new-tab] [--timeout ms]   navigate, then print page state + snapshot
+  snapshot [url] [--interactive] [--max-chars 12000] [--offset N]   accessibility tree with refs
+  click <ref|selector> [--double] [--right]     |  click --at <x>,<y>   (coords from screenshot --annotate)
+  type <ref|selector> "<text>" [--submit] [--append] [--fast]   |  type <ref> --env CRED_SITE_PASSWORD
+  press <key> [ref]          (Enter, Tab, Escape, ArrowDown, ControlOrMeta+A, ...)
+  select <ref> <value> [value...]   |  check <ref>  |  uncheck <ref>  |  hover <ref>
+  scroll [down|up|top|bottom|<ref>] [--px N]
+  wait [ms] [--text "..."] [--gone "..."] [--for <ref|selector>] [--url "<substr>"] [--timeout ms]
+  back | forward | reload
+  tabs | tab <n> | tab new [url] | tab close [n]
+  upload <ref> <file> [file...]
+  screenshot [path] [--annotate] [--full-page] [--for <ref>]
+  dialogs accept|dismiss     how to answer alert/confirm/prompt (default dismiss)
+  Add --no-snapshot to any action to skip the page snapshot in the reply.
+
+Reading (current page, or pass a URL to read it in a throwaway tab):
+  markdown|scrape [url] [--max-chars 12000] [--offset N] [--wait-for "<css>"] [--scroll N] [--full] [--json]
+  text [url] [--max-chars 8000] [--offset N]
+  map [url] [--limit 100] [--filter "<substr>"] [--all-origins]
+  eval [url] "<js>"          runs in the page; supports await and multi-statement bodies (use return)
+
+Housekeeping:
+  status | stop | doctor [url] | reset-profile | run <script.mjs>
+Global: --session <name> (separate tabs, shared cookies; default "default"), --json (structured output)`;
+
+async function handle(req) {
+  const { pos, flags } = parseArgs(req.argv || []);
+  const sessionName = req.session || flags.session || "default";
+  const cmd = pos.shift();
+  const page = () => currentPage(sessionName);
+  const timeout = num(flags.timeout, ACTION_TIMEOUT);
+
+  switch (cmd) {
+    case undefined:
+    case "help":
+      return { text: HELP };
+
+    case "status": {
+      const info = {
+        browser: context ? "running" : "not started",
+        stealth: context?.bnkStealth || null,
+        dialogs: dialogPolicy,
+        sessions: Object.fromEntries(
+          [...sessions].map(([n, s]) => [n, { current: s.current, tabs: s.pages.map((p) => p.url()) }])
+        ),
+      };
+      return { text: JSON.stringify(info, null, 2), data: info };
+    }
+
+    case "stop":
+    case "close":
+      setTimeout(() => shutdown(0), 50);
+      return { text: "browser stopped" };
+
+    case "dialogs":
+      if (!["accept", "dismiss"].includes(pos[0])) throw new Error("usage: dialogs accept|dismiss");
+      dialogPolicy = pos[0];
+      return { text: `dialogs will be ${dialogPolicy === "accept" ? "accepted" : "dismissed"}` };
+
+    case "open": {
+      const url = pos[0];
+      if (!url) throw new Error("usage: open <url>");
+      const p = await currentPage(sessionName, { fresh: !!flags["new-tab"] });
+      await navigate(p, url, flags);
+      return stateWithSnapshot(p, sessionName, flags, null);
+    }
+
+    case "snapshot": {
+      const p = await page();
+      if (pos[0]) await navigate(p, pos[0], flags);
+      return stateWithSnapshot(p, sessionName, { ...flags, "max-chars": flags["max-chars"] || "12000" }, null);
+    }
+
+    case "click": {
+      const p = await page();
+      const opts = { button: flags.right ? "right" : "left", clickCount: flags.double ? 2 : 1, timeout };
+      if (flags.at) {
+        const [x, y] = flags.at.split(",").map(Number);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("usage: click --at <x>,<y>");
+        await lib.clickAt(p, x, y, opts);
+        return afterAction(p, sessionName, flags, `ok: clicked at ${x},${y}`);
+      }
+      await lib.humanClick(p, lib.resolveTarget(p, pos[0]), opts);
+      return afterAction(p, sessionName, flags, `ok: clicked ${pos[0]}`);
+    }
+
+    case "type":
+    case "fill": {
+      const p = await page();
+      const target = pos[0];
+      let text = pos[1];
+      let shown = text;
+      if (req.secret !== undefined) {
+        text = req.secret;
+        secrets.add(text);
+        shown = `$${flags.env}`;
+      }
+      if (text === undefined) throw new Error('usage: type <ref> "<text>"  or  type <ref> --env VAR');
+      const loc = lib.resolveTarget(p, target);
+      await lib.humanType(p, loc, text, { clear: !flags.append, fast: !!flags.fast || cmd === "fill", timeout });
+      if (flags.submit) await p.keyboard.press("Enter");
+      return afterAction(p, sessionName, flags, `ok: typed ${req.secret !== undefined ? shown : JSON.stringify(shown)} into ${target}${flags.submit ? " and pressed Enter" : ""}`);
+    }
+
+    case "press": {
+      const p = await page();
+      if (!pos[0]) throw new Error("usage: press <key> [ref]");
+      if (pos[1]) await lib.resolveTarget(p, pos[1]).press(pos[0], { timeout });
+      else await p.keyboard.press(pos[0]);
+      return afterAction(p, sessionName, flags, `ok: pressed ${pos[0]}`);
+    }
+
+    case "select": {
+      const p = await page();
+      if (pos.length < 2) throw new Error("usage: select <ref> <value> [value...]");
+      const loc = lib.resolveTarget(p, pos[0]);
+      // Match by value first, then by visible label.
+      const chosen = await loc
+        .selectOption(pos.slice(1), { timeout })
+        .catch(() => loc.selectOption(pos.slice(1).map((label) => ({ label })), { timeout }));
+      return afterAction(p, sessionName, flags, `ok: selected ${JSON.stringify(chosen)} in ${pos[0]}`);
+    }
+
+    case "check":
+    case "uncheck": {
+      const p = await page();
+      const loc = lib.resolveTarget(p, pos[0]);
+      const want = cmd === "check";
+      if ((await loc.isChecked({ timeout })) !== want) await lib.humanClick(p, loc, { timeout });
+      if ((await loc.isChecked({ timeout }).catch(() => want)) !== want) await loc.setChecked(want, { timeout });
+      return afterAction(p, sessionName, flags, `ok: ${cmd}ed ${pos[0]}`);
+    }
+
+    case "hover": {
+      const p = await page();
+      const loc = lib.resolveTarget(p, pos[0]);
+      await loc.scrollIntoViewIfNeeded({ timeout });
+      const box = await loc.boundingBox();
+      if (box) await lib.humanMoveTo(p, box.x + box.width / 2, box.y + box.height / 2);
+      else await loc.hover({ timeout });
+      return afterAction(p, sessionName, flags, `ok: hovering ${pos[0]}`);
+    }
+
+    case "scroll": {
+      const p = await page();
+      const how = pos[0] || "down";
+      if (["down", "up", "top", "bottom"].includes(how)) await lib.humanScroll(p, how, num(flags.px, 0) || undefined);
+      else await lib.resolveTarget(p, how).scrollIntoViewIfNeeded({ timeout });
+      return afterAction(p, sessionName, { ...flags, interactive: flags.interactive }, `ok: scrolled ${how}`);
+    }
+
+    case "wait": {
+      const p = await page();
+      const t = num(flags.timeout, 10_000);
+      let what;
+      if (flags.text) {
+        await p.getByText(flags.text).first().waitFor({ state: "visible", timeout: t });
+        what = `text "${flags.text}" visible`;
+      } else if (flags.gone) {
+        await p.getByText(flags.gone).first().waitFor({ state: "hidden", timeout: t });
+        what = `text "${flags.gone}" gone`;
+      } else if (flags.for) {
+        await lib.resolveTarget(p, flags.for).waitFor({ state: "visible", timeout: t });
+        what = `${flags.for} visible`;
+      } else if (flags.url) {
+        await p.waitForURL((u) => u.href.includes(flags.url), { timeout: t });
+        what = `URL contains "${flags.url}"`;
+      } else {
+        const ms = Math.min(num(pos[0], 1000), 60_000);
+        await p.waitForTimeout(ms);
+        what = `${ms}ms`;
+      }
+      return afterAction(p, sessionName, flags, `ok: waited for ${what}`);
+    }
+
+    case "back":
+    case "forward":
+    case "reload": {
+      const p = await page();
+      // waitUntil "commit": back/forward-cache restores never fire a load event.
+      const nav = { waitUntil: "commit", timeout: NAV_TIMEOUT };
+      const res = await (cmd === "back" ? p.goBack(nav) : cmd === "forward" ? p.goForward(nav) : p.reload(nav));
+      if (res) pageState.get(p).status = res.status();
+      return afterAction(p, sessionName, flags, `ok: ${cmd}`);
+    }
+
+    case "tabs": {
+      await page();
+      const s = getSession(sessionName);
+      const rows = await Promise.all(
+        s.pages.map(async (p, i) => `${i === s.current ? "*" : " "} ${i}: ${(await p.title().catch(() => "")) || "(untitled)"} — ${p.url()}`)
+      );
+      return { text: rows.join("\n"), data: { current: s.current, tabs: s.pages.map((p) => p.url()) } };
+    }
+
+    case "tab": {
+      const s = getSession(sessionName);
+      const sub = pos[0];
+      if (sub === "new") {
+        const p = await currentPage(sessionName, { fresh: true });
+        if (pos[1]) await navigate(p, pos[1], flags);
+        return stateWithSnapshot(p, sessionName, flags, `ok: opened tab ${s.current}`);
+      }
+      if (sub === "close") {
+        await page();
+        const idx = pos[1] !== undefined ? num(pos[1], -1) : s.current;
+        const target = s.pages[idx];
+        if (!target) throw new Error(`no tab ${idx}`);
+        await target.close();
+        const p = await page();
+        await p.bringToFront().catch(() => {});
+        return stateWithSnapshot(p, sessionName, { ...flags, "no-snapshot": true }, `ok: closed tab ${idx}`);
+      }
+      const idx = num(sub, -1);
+      await page();
+      if (!s.pages[idx]) throw new Error(`no tab ${sub} (see \`tabs\`)`);
+      s.current = idx;
+      await s.pages[idx].bringToFront().catch(() => {});
+      return stateWithSnapshot(s.pages[idx], sessionName, flags, `ok: switched to tab ${idx}`);
+    }
+
+    case "upload": {
+      const p = await page();
+      if (pos.length < 2) throw new Error("usage: upload <ref> <file> [file...]");
+      for (const f of pos.slice(1)) if (!fs.existsSync(f)) throw new Error(`file not found: ${f}`);
+      const loc = lib.resolveTarget(p, pos[0]);
+      const tag = await loc.evaluate((el) => `${el.tagName}:${el.getAttribute("type") || ""}`).catch(() => "");
+      if (/^INPUT:file$/i.test(tag)) {
+        await loc.setInputFiles(pos.slice(1), { timeout });
+      } else {
+        // A styled "Upload" button: click it and catch the file chooser.
+        const [chooser] = await Promise.all([p.waitForEvent("filechooser", { timeout }), lib.humanClick(p, loc, { timeout })]);
+        await chooser.setFiles(pos.slice(1));
+      }
+      return afterAction(p, sessionName, flags, `ok: uploaded ${pos.slice(1).join(", ")}`);
+    }
+
+    case "screenshot": {
+      // Legacy form: screenshot <url> <outPath> [--full-page]
+      if (looksLikeUrl(pos[0])) {
+        const out = pos[1] || path.join(SCREENSHOT_DIR, `shot-${Date.now()}.png`);
+        return withTempPage(pos[0], flags, async (p) => {
+          fs.mkdirSync(path.dirname(out), { recursive: true });
+          await p.screenshot({ path: out, fullPage: !!flags["full-page"] });
+          return { text: `saved: ${out}`, data: { saved: out, url: p.url(), title: await p.title() } };
+        });
+      }
+      const p = await page();
+      const out = pos[0] || path.join(SCREENSHOT_DIR, `shot-${Date.now()}.png`);
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      if (flags.annotate) {
+        const { elements } = await lib.annotatedScreenshot(p, out);
+        const legend = elements.map((e) => `${e.ref}\t${e.role} "${e.name}" @ ${e.x + Math.round(e.w / 2)},${e.y + Math.round(e.h / 2)}`);
+        const header = await pageHeader(p, sessionName);
+        return {
+          text: [`saved: ${out} (labels = refs; click by ref, or click --at x,y)`, header.text, "elements (ref, role, name, center):", ...legend].join("\n"),
+          data: { saved: out, ...header.data, elements },
+        };
+      }
+      if (flags.for) await lib.resolveTarget(p, flags.for).screenshot({ path: out, timeout });
+      else await p.screenshot({ path: out, fullPage: !!flags["full-page"] });
+      const header = await pageHeader(p, sessionName);
+      return { text: `saved: ${out}\n${header.text}`, data: { saved: out, ...header.data } };
+    }
+
+    case "markdown":
+    case "scrape":
+    case "text":
+    case "map": {
+      const run = async (p) => {
+        if (flags.scroll) await lib.autoScroll(p, num(flags.scroll, 5));
+        const header = await pageHeader(p, sessionName);
+        const headerLines = header.text.split("\n").filter((l) => !l.startsWith("page:"));
+        if (cmd === "map") {
+          const mapped = await lib.mapLinks(p, {
+            limit: num(flags.limit, 100),
+            filter: flags.filter || "",
+            allOrigins: !!flags["all-origins"],
+          });
+          const data = { ...mapped, status: header.data.status, warnings: header.data.warnings };
+          return { text: JSON.stringify(data, null, 2), data };
+        }
+        if (cmd === "text") {
+          const body = await p.evaluate(() => (document.body?.innerText || "").trim());
+          const text = `Source: ${p.url()}${header.data.status ? ` (HTTP ${header.data.status})` : ""}\n${headerLines.join("\n")}\n\n${body}`;
+          return { text: lib.sliceText(text, num(flags.offset, 0), num(flags["max-chars"], 8000)), data: { ...header.data, text: body } };
+        }
+        const md = await lib.extractMarkdown(p, { full: !!flags.full });
+        if (flags.json) {
+          const data = { ...md, status: header.data.status, warnings: header.data.warnings };
+          return { text: JSON.stringify(data, null, 2), data };
+        }
+        const prefix = [header.data.status && header.data.status >= 400 ? `HTTP ${header.data.status}` : "", ...headerLines]
+          .filter(Boolean)
+          .join("\n");
+        const body = (prefix ? prefix + "\n\n" : "") + md.markdown;
+        return { text: lib.sliceText(body, num(flags.offset, 0), num(flags["max-chars"], 12000)), data: md };
+      };
+      if (pos[0]) return withTempPage(pos[0], flags, run);
+      return run(await page());
+    }
+
+    case "eval": {
+      // Legacy form: eval <url> <js> navigates the session page first.
+      let code = pos[0];
+      const p = await page();
+      if (pos.length >= 2 && looksLikeUrl(pos[0])) {
+        await navigate(p, pos[0], flags);
+        code = pos[1];
+      }
+      if (!code) throw new Error('usage: eval [url] "<js>"');
+      const asExpr = `(async () => (${code}\n))()`;
+      const asBody = `(async () => { ${code}\n })()`;
+      let result;
+      try {
+        result = await p.evaluate(asExpr, undefined, undefined, false);
+      } catch (err) {
+        if (!/SyntaxError|Unexpected token|missing \) /i.test(String(err?.message))) throw err;
+        result = await p.evaluate(asBody, undefined, undefined, false);
+      }
+      const text = result === undefined ? "undefined" : JSON.stringify(result, null, 2);
+      return { text, data: { result } };
+    }
+
+    case "doctor": {
+      const url = pos[0] || "https://example.com";
+      return withTempPage(url, flags, async (p) => {
+        const seen = await p.evaluate(DOCTOR_PROBE, undefined, undefined, false);
+        const warnings = [];
+        if (seen.webdriver) warnings.push("navigator.webdriver is true");
+        if (/Headless/i.test(seen.userAgent) || (seen.uaBrands || []).some((b) => /Headless/i.test(b))) warnings.push("UA / client hints mention Headless");
+        if (/swiftshader|llvmpipe/i.test(seen.webglRenderer || "")) warnings.push("WebGL exposes a software renderer");
+        if (!seen.webglRenderer) warnings.push("WebGL unavailable");
+        if (seen.plugins === 0) warnings.push("navigator.plugins is empty");
+        if (!/\[native code\]/.test(seen.getParameterToString || "[native code]")) warnings.push("getParameter override is visible");
+        const data = { launch: context?.bnkStealth ?? null, seen, warnings };
+        return { text: JSON.stringify(data, null, 2), data };
+      });
+    }
+
+    default:
+      throw new Error(`unknown command '${cmd}' — run \`bnk-browse help\``);
+  }
+}
+
+const DOCTOR_PROBE = `(async () => {
+  const gl = document.createElement("canvas").getContext("webgl");
+  const dbg = gl && gl.getExtension("WEBGL_debug_renderer_info");
+  const hints = navigator.userAgentData
+    ? await navigator.userAgentData.getHighEntropyValues(["fullVersionList", "platform"])
+    : null;
+  const notif = await navigator.permissions.query({ name: "notifications" }).then((r) => r.state).catch(() => "error");
+  return {
+    userAgent: navigator.userAgent,
+    uaBrands: hints && hints.fullVersionList ? hints.fullVersionList.map((b) => b.brand + " " + b.version) : null,
+    uaPlatform: hints ? hints.platform : null,
+    webdriver: navigator.webdriver,
+    languages: navigator.languages,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    plugins: navigator.plugins.length,
+    hardwareConcurrency: navigator.hardwareConcurrency,
+    deviceMemory: navigator.deviceMemory ?? null,
+    windowChrome: typeof window.chrome === "object" && !!window.chrome,
+    notificationPermission: (typeof Notification !== "undefined" ? Notification.permission : "n/a") + " / query=" + notif,
+    webglVendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null,
+    webglRenderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null,
+    getParameterToString: gl ? Function.prototype.toString.call(gl.getParameter) : null,
+    screen: screen.width + "x" + screen.height,
+    window: "outer " + outerWidth + "x" + outerHeight + " / inner " + innerWidth + "x" + innerHeight,
+  };
+})()`;
+
+// ---------------------------------------------------------------- errors
+
+function explain(err) {
+  const msg = firstLine(err);
+  let hint;
+  if (/aria-ref|Unable to find .*ref|No element.*ref/i.test(String(err?.message)) || /strict mode violation/i.test(msg)) {
+    hint = "element ref is stale or ambiguous — run `bnk-browse snapshot` to get fresh refs";
+  } else if (/Timeout .*exceeded/i.test(msg)) {
+    const log = String(err?.message || "");
+    if (/intercepts pointer events/i.test(log)) {
+      hint = "another element (cookie banner / modal / overlay) is covering the target — close it first, or use `click --at x,y` from `screenshot --annotate`";
+    } else if (/not visible|element is not visible/i.test(log)) {
+      hint = "target exists but is hidden — scroll, open its menu, or snapshot again";
+    } else if (/not enabled|disabled/i.test(log)) {
+      hint = "target is disabled — a required field or step is probably missing";
+    } else {
+      hint = "timed out — the element may not exist on this page; run `snapshot` (or `screenshot --annotate`) to check";
+    }
+  } else if (/ERR_NAME_NOT_RESOLVED/.test(msg)) {
+    hint = "DNS lookup failed — check the URL";
+  } else if (/ERR_CONNECTION|ERR_TIMED_OUT|ERR_ADDRESS_UNREACHABLE/.test(msg)) {
+    hint = "site unreachable from this machine";
+  } else if (/Target (page|closed)|has been closed/i.test(msg)) {
+    hint = "the tab was closed — run `tabs` to see what's open";
+  }
+  return { error: msg, hint };
+}
+
+// ---------------------------------------------------------------- server
+
+function scrub(text, page) {
+  return lib.redact(text, [...secrets, ...(page || [])]);
+}
+
+async function processRequest(req) {
+  try {
+    const result = await Promise.race([
+      handle(req),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("command exceeded hard time limit (120s)")), 120_000)),
+    ]);
+    // Redact password-field contents and vault secrets from everything we return.
+    const pw = [];
+    for (const s of sessions.values()) for (const p of s.pages) if (!p.isClosed()) pw.push(...(await lib.passwordValues(p).catch(() => [])));
+    return {
+      ok: true,
+      text: scrub(result.text ?? "", pw),
+      data: result.data === undefined ? undefined : JSON.parse(scrub(JSON.stringify(result.data), pw)),
+    };
+  } catch (err) {
+    const { error, hint } = explain(err);
+    return { ok: false, error: scrub(error), hint };
+  }
+}
+
+function resetIdle() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => shutdown(0), IDLE_MS);
+}
+
+let shuttingDown = false;
+async function shutdown(code) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    server.close();
+  } catch {}
+  try {
+    fs.unlinkSync(SOCK);
+  } catch {}
+  if (context) await Promise.race([context.close().catch(() => {}), new Promise((r) => setTimeout(r, 8000))]);
+  process.exit(code);
+}
+
+const server = net.createServer((sock) => {
+  let buf = "";
+  sock.setEncoding("utf8");
+  sock.on("data", (chunk) => {
+    buf += chunk;
+    const nl = buf.indexOf("\n");
+    if (nl === -1) return;
+    let req;
+    try {
+      req = JSON.parse(buf.slice(0, nl));
+    } catch {
+      sock.end(JSON.stringify({ ok: false, error: "bad request" }) + "\n");
+      return;
+    }
+    resetIdle();
+    // Commands run strictly one at a time (shared browser, predictable state).
+    queue = queue.then(async () => {
+      const reply = await processRequest(req);
+      sock.end(JSON.stringify(reply) + "\n");
+      resetIdle();
+    });
+  });
+  sock.on("error", () => {});
+});
+
+async function start() {
+  if (fs.existsSync(SOCK)) {
+    const alive = await new Promise((resolve) => {
+      const c = net.connect(SOCK, () => {
+        c.destroy();
+        resolve(true);
+      });
+      c.on("error", () => resolve(false));
+    });
+    if (alive) process.exit(0); // another daemon already serving
+    try {
+      fs.unlinkSync(SOCK);
+    } catch {}
+  }
+  server.on("error", (err) => {
+    if (err.code === "EADDRINUSE") process.exit(0);
+    console.error(err);
+    process.exit(1);
+  });
+  server.listen(SOCK, () => {
+    try {
+      fs.chmodSync(SOCK, 0o600);
+    } catch {}
+    resetIdle();
+  });
+  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => shutdown(0));
+}
+
+start();
