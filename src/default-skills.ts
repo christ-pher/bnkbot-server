@@ -94,7 +94,13 @@ description: Browse the live web with a built-in stealth Chromium browser (bnk-b
 Your container includes Playwright + Chromium and \`bnk-browse\` with stealth patches (\`navigator.webdriver\` masked, realistic Chrome UA/headers) and a persistent profile at \`/workspace/.browser-profile\` so cookies and sessions survive across runs.
 
 ## Fast CLI Commands (Run via \`bash\`)
-- **Compact page snapshot (DEFAULT — low token cost):**
+- **Clean LLM-ready Markdown scrape (BEST DEFAULT for reading articles, docs, or product pages):**
+  \`bnk-browse markdown "https://example.com" [--max-chars 12000] [--wait-for "<css>"] [--full] [--json]\`
+  *(Alias: \`bnk-browse scrape\`)* — Strips navbars, footers, ads, scripts, and cookie modals automatically, converts headings, lists, code blocks, tables, and absolute links into clean Markdown. Pass \`--wait-for ".price"\` to wait for dynamic JS elements, \`--full\` to include nav/footer chrome, or \`--json\` for \`{ title, url, description, markdown, links }\`.
+- **Discover URLs on a page / site section (Firecrawl-style \`map\`):**
+  \`bnk-browse map "https://example.com" [--limit 100] [--filter "deals"] [--all-origins]\`
+  Returns deduplicated JSON \`{ url, count, links: [{ text, href }] }\` (same-origin by default; pass \`--all-origins\` for external links too).
+- **Compact interactive snapshot (when you need form inputs & button CSS selectors):**
   \`bnk-browse snapshot "https://example.com" [--max-chars 6000]\`
   Returns JSON with \`title\`, \`url\`, cleaned visible \`text\`, top \`links\`, and interactive \`inputs\`/\`buttons\` with CSS selectors. Never dump raw HTML into context unless debugging markup.
 - **Visible text only:**
