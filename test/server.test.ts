@@ -853,6 +853,27 @@ test("POST /api/agents/:id/wake writes env helpers, enforces cooldown/ifBusy, an
     assert.ok(pushed[0].body.includes("$899"));
     assert.equal(pushed[0].data?.agentId, agent.id);
     assert.equal(pushed[0].data?.type, "agent_wake");
+
+    // 6. Execute /pi-agent/bnk-wake directly under a minimal cron PATH (/usr/bin:/bin)
+    nextOutput = "Cron PATH wake succeeded!";
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const execFileAsync = promisify(execFile);
+    const { stdout: cliOut } = await execFileAsync(
+      wakeBin,
+      ["--label", "Cron CLI", "--cooldown", "0", "Found deal via cron"],
+      {
+        env: { PATH: "/usr/bin:/bin" },
+        encoding: "utf8",
+        timeout: 5000,
+      }
+    );
+    const cliJson = JSON.parse(cliOut) as { accepted: boolean; label: string };
+    assert.equal(cliJson.accepted, true);
+    assert.equal(cliJson.label, "Cron CLI");
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(pushed.length, 2);
+    assert.equal(pushed[1].title, "Deal Hunter · Cron CLI");
   } finally {
     await app.close();
     await relay.close();
