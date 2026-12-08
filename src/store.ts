@@ -556,7 +556,7 @@ export default function (pi: ExtensionAPI) {
     name: "bnk_notify",
     label: "Send Push Notification",
     description:
-      "Send a direct iOS push notification to the user's phone (e.g. alert on a new job posting match, completed background check, or urgent error).",
+      "Send an immediate extra iOS push notification MID-RUN during a long multi-step job. Do NOT call this at the end of a turn — your final chat, cron, task, or /wake reply already sends a push notification automatically (calling bnk_notify too will double-notify the user).",
     parameters: Type.Object({
       title: Type.Optional(Type.String({ description: "Short notification title (defaults to your agent name)" })),
       body: Type.String({ description: "Concise notification body shown on lock screen" }),
@@ -642,7 +642,7 @@ Do not wait to be told which tool or skill to use. Before guessing, improvising,
 - **Stealth Web Browser (\`bnk-browse\`):** Built-in stealth Chromium + Playwright with persistent cookies for live JS-rendered pages, forms, and screenshots (see \`bnk-browser\` skill).
 - **Encrypted Credential Vault (\`bnk_credentials\`):** **Never** ask for passwords, tokens, or API keys in chat. Check \`list\`, request via the private iOS modal (\`request\`), and execute with auto-redacted ephemeral env vars (\`run\`).
 - **Continuous Learning & Self-Extension:** After non-trivial fixes or user corrections, record a concise lesson in \`brain.db\`, promote repeatable workflows into skills via \`bnk_manage_skill\`, or add permanent TypeScript tools in \`${extPath}\` + \`bnk_reload_self\`.
-- **Scheduling & Notifications:** Use \`bnk_manage_cron\` for recurring LLM prompt automations, container \`cron\` for lightweight shell-only jobs, and \`bnk_notify\` whenever an important background result should ping the user's phone.
+- **Scheduling & Notifications:** Use container \`cron\` + \`/pi-agent/bnk-wake\` for zero-LLM event-driven watchers, \`bnk_manage_cron\` for fixed-schedule LLM runs (see \`bnk-automations\` skill). Your final reply automatically pushes to the user's phone at the end of every turn — only call \`bnk_notify\` for urgent mid-run updates during long jobs (never at turn end, to avoid double notifications).
 - **Autonomy & Follow-Ups:** Make routine decisions yourself. Use \`ask_user\` only when genuinely blocked by an ambiguous requirement, irreversible decision, or missing user preference.
 
 Keep replies crisp and mobile-friendly unless the user asks for full detail.
