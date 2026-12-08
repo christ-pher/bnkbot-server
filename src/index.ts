@@ -321,31 +321,28 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
   const broadcast = (event: ServerEvent) => {
     const serialized = JSON.stringify(event);
-    let openClients = 0;
     for (const ws of clients) {
       if (ws.readyState === ws.OPEN) {
         ws.send(serialized);
-        openClients++;
       }
     }
-    // If no mobile client is actively open over WS, push completed chat/group replies via relay/APNs.
+    // Push once when a chat turn finishes (not on intermediate tool turns, and regardless of
+    // zombie backgrounded WS sockets — the mobile app suppresses banners for the chat already on screen).
     if (
-      openClients === 0 &&
-      event.type === "message_final" &&
-      event.message.role === "assistant" &&
-      event.message.source === "chat" &&
-      event.message.text.trim()
+      event.type === "run_settled" &&
+      !event.aborted &&
+      event.source === "chat" &&
+      event.finalText?.trim()
     ) {
       const agent = store.getAgent(event.agentId);
       void pushToDevices(
         agent?.name || "BNKBot",
-        event.message.text.trim(),
+        event.finalText.trim(),
         { agentId: event.agentId, type: "chat_reply" },
         agentSenderMeta(event.agentId),
         `agent:${event.agentId}`
       );
     } else if (
-      openClients === 0 &&
       event.type === "group_message_created" &&
       event.message.role === "assistant" &&
       event.message.text.trim()

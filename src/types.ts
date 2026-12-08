@@ -183,7 +183,13 @@ export type ServerEvent =
   | { type: "tool_update"; agentId: string; toolCallId: string; output: string }
   | { type: "tool_end"; agentId: string; toolCallId: string; output: string; isError: boolean; durationMs?: number }
   | { type: "message_final"; agentId: string; message: ChatMessage }
-  | { type: "run_settled"; agentId: string; aborted: boolean }
+  | {
+      type: "run_settled";
+      agentId: string;
+      aborted: boolean;
+      source?: "chat" | "cron" | "task" | "wake";
+      finalText?: string;
+    }
   | { type: "extension_notify"; agentId: string; message: string; notifyType: "info" | "warning" | "error" }
   | { type: "extension_ui_request"; agentId: string; request: PendingUiRequest }
   | { type: "credential_request"; request: PendingCredentialRequest }

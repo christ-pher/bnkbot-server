@@ -744,12 +744,21 @@ class AgentProcess {
     if (type === "agent_settled") {
       const aborted = Boolean(rec.aborted);
       const wasSilentCron = this.isSilentCapableSource() && this.cronRunHadSilentSentinel;
+      const settledSource = this.currentSource;
+      const lastReply = this.runOutputs[this.runOutputs.length - 1]?.trim() || "";
+      const finalText = lastReply || (this.runError ? `Error: ${this.runError}` : "");
       this.deferredCronMessages = [];
       this.cronRunHadSilentSentinel = false;
       this.isStreaming = false;
       this.statusText = undefined;
       this.emit({ type: "agent_status", agentId: this.agentId, isStreaming: false });
-      this.emit({ type: "run_settled", agentId: this.agentId, aborted });
+      this.emit({
+        type: "run_settled",
+        agentId: this.agentId,
+        aborted,
+        source: settledSource,
+        ...(finalText ? { finalText } : {}),
+      });
 
       const combinedOutput = this.runOutputs.join("\n\n").trim();
 
