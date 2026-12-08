@@ -20,14 +20,16 @@ RUN apt-get update \
     sqlite3 \
   && rm -rf /var/lib/apt/lists/*
 
-# patchright = Playwright with CDP automation leaks removed. playwright is pinned to the
-# same upstream release so both share one Chromium build (revision 1248).
-RUN npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent patchright@1.64.3 playwright@1.64.1 \
-  && npx patchright install --with-deps chrome chromium \
+# patchright = Playwright with CDP automation leaks removed (third-party fork, pinned).
+# Only Google Chrome is installed: stealth.mjs always uses it, so Playwright's bundled
+# Chromium + headless shell (~680 MB) would be dead weight.
+RUN npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent patchright@1.64.3 \
+  && npx patchright install --with-deps chrome \
   && rm -rf /var/lib/apt/lists/*
 
 # Virtual display for headed Chrome + a realistic desktop font set (a bare container
-# with only one or two fonts is an easy fingerprint).
+# with only one or two fonts is an easy fingerprint). CJK coverage already comes from
+# the fonts Chrome's --with-deps install pulls in (wqy).
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     xvfb \
@@ -35,7 +37,6 @@ RUN apt-get update \
     fonts-liberation \
     fonts-dejavu-core \
     fonts-noto-core \
-    fonts-noto-cjk \
     fonts-noto-color-emoji \
   && rm -rf /var/lib/apt/lists/*
 

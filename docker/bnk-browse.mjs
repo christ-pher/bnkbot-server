@@ -74,7 +74,10 @@ function send(payload) {
 }
 
 function startDaemon() {
-  const log = fs.openSync(DAEMON_LOG, "a");
+  const log = fs.openSync(DAEMON_LOG, "a", 0o600);
+  try {
+    fs.chmodSync(DAEMON_LOG, 0o600);
+  } catch {}
   const child = spawn(process.execPath, [DAEMON], {
     detached: true,
     stdio: ["ignore", log, log],

@@ -105,8 +105,21 @@ JS
 out=$(bnk-browse run /tmp/flow.mjs "$BASE/" 2>&1);                   expect "run script while daemon was up" "script snapshot ok" "$out"
 out=$(bnk-browse open "$BASE/page2.html" 2>&1);                      expect "daemon restarts after script" '"Page Two"' "$out"
 
+# Security: hostile download filenames stay inside /workspace/downloads; file:// limited to /workspace.
+(python3 /t/evil_server.py &) ; sleep 0.5
+bnk-browse open http://127.0.0.1:8766/ --no-snapshot >/dev/null
+out=$(bnk-browse click "$(ref 'link "Get file"')" --no-snapshot 2>&1; sleep 1; bnk-browse wait 300 --no-snapshot 2>&1)
+expect "hostile download saved inside downloads dir" "download saved: /workspace/downloads/" "$out"
+[ ! -e /tmp/pwned.txt ] && [ ! -e /workspace/tmp/pwned.txt ] && ok "download path traversal blocked" || bad "download path traversal blocked" "$(ls -la /tmp/pwned.txt /workspace/tmp 2>&1)"
+out=$(bnk-browse open file:///etc/passwd 2>&1);                      expect "file:// outside workspace blocked" "file:// URLs are limited to /workspace" "$out"
+reject "no passwd content" "root:x:0:0" "$out"
+echo '<title>Local report</title><p>local ok</p>' > /workspace/report.html
+out=$(bnk-browse open file:///workspace/report.html 2>&1);           expect "file:// inside workspace allowed" "local ok" "$out"
+out=$(bnk-browse open "javascript:alert(1)" 2>&1);                   expect "other schemes blocked" "unsupported URL scheme" "$out"
+
 out=$(bnk-browse doctor 2>&1);                                       expect "doctor clean" '"warnings": []' "$out"
 bnk-browse stop >/dev/null
+perms=$(stat -c %a /tmp/bnk-browse-daemon.log 2>/dev/null); [ "$perms" = "600" ] && ok "daemon log is 0600" || bad "daemon log is 0600" "$perms"
 
 echo; echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

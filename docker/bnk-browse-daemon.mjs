@@ -92,7 +92,7 @@ function track(page, sessionName) {
   });
   page.on("download", async (dl) => {
     fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
-    const target = uniquePath(path.join(DOWNLOAD_DIR, dl.suggestedFilename() || "download"));
+    const target = uniquePath(path.join(DOWNLOAD_DIR, safeFilename(dl.suggestedFilename())));
     st.events.push(`download started: ${dl.suggestedFilename()}`);
     try {
       await dl.saveAs(target);
@@ -156,6 +156,29 @@ async function withTempPage(url, flags, fn) {
 
 // ---------------------------------------------------------------- helpers
 
+// The filename comes from the remote server (Content-Disposition): keep only a plain basename.
+function safeFilename(name) {
+  const base = path.basename(String(name || "").replace(/\\/g, "/")).replace(/[\x00-\x1f]/g, "").trim();
+  return !base || base === "." || base === ".." ? "download" : base.slice(0, 200);
+}
+
+// Only web pages, blank/data pages, and local files inside /workspace may be opened.
+function assertAllowedUrl(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new Error(`invalid URL: ${url} (include the scheme, e.g. https://)`);
+  }
+  if (["http:", "https:", "data:"].includes(u.protocol) || u.href === "about:blank") return;
+  if (u.protocol === "file:") {
+    const p = path.resolve(decodeURIComponent(u.pathname));
+    if (p === "/workspace" || p.startsWith("/workspace/")) return;
+    throw new Error(`file:// URLs are limited to /workspace (got ${p})`);
+  }
+  throw new Error(`unsupported URL scheme '${u.protocol}' — use http(s)://`);
+}
+
 function uniquePath(p) {
   if (!fs.existsSync(p)) return p;
   const { dir, name, ext } = path.parse(p);
@@ -195,6 +218,7 @@ const looksLikeUrl = (s) => typeof s === "string" && /^(https?:|file:|about:|dat
 async function navigate(page, url, flags = {}) {
   const st = track(page, pageState.get(page)?.session || "default");
   const timeout = num(flags.timeout, NAV_TIMEOUT);
+  assertAllowedUrl(url);
   const res = await page.goto(url, { waitUntil: "domcontentloaded", timeout });
   st.status = res?.status() ?? st.status;
   await lib.settle(page, { timeout: 5000 });
