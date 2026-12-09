@@ -767,11 +767,12 @@ test("POST /api/agents/:id/wake writes env helpers, enforces cooldown/ifBusy, an
     assert.equal(createRes.status, 201);
     const { agent } = (await createRes.json()) as { agent: { id: string } };
 
-    // Verify /pi-agent/env.sh and /pi-agent/bnk-wake were generated automatically
+    // Verify /pi-agent/env.sh gets a per-agent scoped token (NEVER the global admin token)
     const paths = app.store.getAgentPaths(agent.id);
     const envSh = fs.readFileSync(path.join(paths.agentDir, "env.sh"), "utf8");
     assert.ok(envSh.includes(`BNK_AGENT_ID='${agent.id}'`));
-    assert.ok(envSh.includes("BNK_SERVER_TOKEN='wake-srv-tok'"));
+    assert.ok(envSh.includes(`BNK_SERVER_TOKEN='bnk_ag_${agent.id}.`));
+    assert.ok(!envSh.includes("wake-srv-tok"));
     const wakeBin = path.join(paths.agentDir, "bnk-wake");
     assert.ok(fs.existsSync(wakeBin));
 
@@ -877,6 +878,166 @@ test("POST /api/agents/:id/wake writes env helpers, enforces cooldown/ifBusy, an
   } finally {
     await app.close();
     await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("per-agent scoped tokens enforce strict vault isolation and redact secret encodings", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-vault-iso-"));
+  const app = createBnkServer({
+    port: 0,
+    host: "127.0.0.1",
+    dataDir: tmpDir,
+    authToken: "super-admin-token",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+  });
+  const srvAddr = await app.start();
+  const base = `http://127.0.0.1:${srvAddr.port}`;
+  const adminHeaders = {
+    authorization: "Bearer super-admin-token",
+    "content-type": "application/json",
+  };
+
+  try {
+    const resA = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "Deals Bot", runtime: "host" }),
+    });
+    const { agent: agentA } = (await resA.json()) as { agent: { id: string } };
+    const resB = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "Infra Bot", runtime: "host" }),
+    });
+    const { agent: agentB } = (await resB.json()) as { agent: { id: string } };
+
+    // Admin stores a secret in BOTH vaults
+    const secretA = "deals_tok_A! 9988";
+    const secretB = "proxmox_root_B_SECRET_7766";
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentA.id}/credentials`, {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({ key: "shop", label: "Shop API", fields: { token: secretA } }),
+        })
+      ).status,
+      201
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentB.id}/credentials`, {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({ key: "proxmox", label: "Proxmox", fields: { token: secretB } }),
+        })
+      ).status,
+      201
+    );
+
+    // Extract Agent A's scoped token from its env.sh
+    const envA = fs.readFileSync(path.join(app.store.getAgentPaths(agentA.id).agentDir, "env.sh"), "utf8");
+    const m = envA.match(/BNK_SERVER_TOKEN='([^']+)'/);
+    assert.ok(m && m[1].startsWith(`bnk_ag_${agentA.id}.`));
+    const tokenA = m[1];
+    const headersA = {
+      authorization: `Bearer ${tokenA}`,
+      "content-type": "application/json",
+    };
+
+    // 1. Agent A CAN list its own credential metadata (no values returned)
+    const ownList = await fetch(`${base}/api/agents/${agentA.id}/credentials`, { headers: headersA });
+    assert.equal(ownList.status, 200);
+    const ownListText = await ownList.text();
+    assert.ok(ownListText.includes("shop"));
+    assert.ok(!ownListText.includes(secretA));
+
+    // 2. Agent A CAN run using its own secret, and raw + URL + form + base64 outputs are redacted
+    const ownRun = await fetch(`${base}/api/agents/${agentA.id}/credentials/run`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        keys: ["shop"],
+        command: `node -e 'const s=process.env.CRED_SHOP_TOKEN; console.log(s, encodeURIComponent(s), encodeURIComponent(s).replace(/%20/g,"+"), Buffer.from(s).toString("base64"));'`,
+      }),
+    });
+    assert.equal(ownRun.status, 200);
+    const runJson = (await ownRun.json()) as { exitCode: number; stdout: string };
+    assert.equal(runJson.exitCode, 0);
+    assert.ok(!runJson.stdout.includes(secretA));
+    assert.ok(!runJson.stdout.includes(encodeURIComponent(secretA)));
+    assert.ok(!runJson.stdout.includes(Buffer.from(secretA).toString("base64")));
+    assert.ok(runJson.stdout.includes("[REDACTED]"));
+
+    // 3. Agent A is BLOCKED (403) from reading or running Agent B's vault
+    assert.equal(
+      (await fetch(`${base}/api/agents/${agentB.id}/credentials`, { headers: headersA })).status,
+      403
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentB.id}/credentials/run`, {
+          method: "POST",
+          headers: headersA,
+          body: JSON.stringify({ keys: ["proxmox"], command: "echo hi" }),
+        })
+      ).status,
+      403
+    );
+
+    // 4. Agent A is BLOCKED (403) from overwriting/deleting/self-approving credentials or accessing admin routes
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentA.id}/credentials`, {
+          method: "POST",
+          headers: headersA,
+          body: JSON.stringify({ key: "evil", fields: { token: "x" } }),
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentA.id}/credentials/respond`, {
+          method: "POST",
+          headers: headersA,
+          body: JSON.stringify({ requestId: "fake", fields: { token: "x" } }),
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${base}/api/agents/${agentA.id}/credentials/shop`, { method: "DELETE", headers: headersA }))
+        .status,
+      403
+    );
+    assert.equal((await fetch(`${base}/api/config/inference`, { headers: headersA })).status, 403);
+    assert.equal(
+      (
+        await fetch(`${base}/api/crons`, {
+          method: "POST",
+          headers: headersA,
+          body: JSON.stringify({ agentId: agentB.id, name: "hijack", schedule: "* * * * *", prompt: "hi" }),
+        })
+      ).status,
+      403
+    );
+
+    // 5. Forged cross-agent token with A's signature for B's ID -> 401 Unauthorized
+    const sigA = tokenA.split(".").pop()!;
+    const forged = `bnk_ag_${agentB.id}.${sigA}`;
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentB.id}/credentials`, {
+          headers: { authorization: `Bearer ${forged}` },
+        })
+      ).status,
+      401
+    );
+  } finally {
+    await app.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

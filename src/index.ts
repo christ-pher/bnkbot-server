@@ -359,6 +359,24 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     }
   };
 
+  function mintAgentToken(agentId: string): string {
+    const sig = crypto
+      .createHmac("sha256", proxySecret)
+      .update(`agent-token:${agentId}`)
+      .digest("hex");
+    return `bnk_ag_${agentId}.${sig}`;
+  }
+
+  function verifyAgentToken(raw: string): string | null {
+    if (!raw.startsWith("bnk_ag_")) return null;
+    const dot = raw.lastIndexOf(".");
+    if (dot <= "bnk_ag_".length) return null;
+    const candidateId = raw.slice("bnk_ag_".length, dot);
+    if (!candidateId || !store.getAgent(candidateId)) return null;
+    const expected = mintAgentToken(candidateId);
+    return safeSecretEqual(raw, expected) ? candidateId : null;
+  }
+
   const runtime = new PiRuntimeManager({
     store,
     emit: broadcast,
@@ -367,7 +385,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       forDocker
         ? `http://host.docker.internal:${actualPort}`
         : `http://127.0.0.1:${actualPort}`,
-    authToken,
+    getAgentToken: mintAgentToken,
   });
 
   const groupRuntime = new GroupRuntimeManager({
@@ -377,15 +395,109 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       forDocker
         ? `http://host.docker.internal:${actualPort}`
         : `http://127.0.0.1:${actualPort}`,
-    authToken,
+    getAgentToken: mintAgentToken,
   });
 
+  type AuthContext =
+    | { ok: false }
+    | { ok: true; role: "admin" }
+    | { ok: true; role: "agent"; agentId: string };
+
+  function resolveAuth(req: IncomingMessage, url: URL): AuthContext {
+    const header = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+    const bearer = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+    const qp = url.searchParams.get("token")?.trim() || "";
+    const supplied = bearer || qp;
+
+    if (supplied.startsWith("bnk_ag_")) {
+      const scopedId = verifyAgentToken(supplied);
+      return scopedId ? { ok: true, role: "agent", agentId: scopedId } : { ok: false };
+    }
+    if (!authToken) return { ok: true, role: "admin" };
+    if (supplied && safeSecretEqual(supplied, authToken)) {
+      return { ok: true, role: "admin" };
+    }
+    return { ok: false };
+  }
+
   function isAuthorized(req: IncomingMessage, url: URL): boolean {
-    if (!authToken) return true;
-    const header = req.headers.authorization || "";
-    if (safeSecretEqual(header, `Bearer ${authToken}`)) return true;
-    const qp = url.searchParams.get("token");
-    if (qp && safeSecretEqual(qp, authToken)) return true;
+    const ctx = resolveAuth(req, url);
+    return ctx.ok && ctx.role === "admin";
+  }
+
+  function isAllowedForAgent(
+    scopedAgentId: string,
+    method: string,
+    pathname: string,
+    url: URL
+  ): boolean {
+    // 1. Own agent-scoped tool endpoints only (never another agent, never /credentials/respond or DELETE/POST /credentials)
+    const selfPrefix = `/api/agents/${encodeURIComponent(scopedAgentId)}/`;
+    const decodedAgentMatch = pathname.match(/^\/api\/agents\/([^/]+)\/(.+)$/);
+    if (decodedAgentMatch) {
+      const targetId = decodeURIComponent(decodedAgentMatch[1]);
+      const rest = decodedAgentMatch[2];
+      if (targetId !== scopedAgentId) return false;
+      if (rest === "credentials" && method === "GET") return true;
+      if (
+        (rest === "credentials/request" ||
+          rest === "credentials/run" ||
+          rest === "brain/query" ||
+          rest === "brain/write" ||
+          rest === "notify" ||
+          rest === "wake" ||
+          rest === "reload") &&
+        method === "POST"
+      ) {
+        return true;
+      }
+      return false;
+    }
+    void selfPrefix;
+
+    // 2. Own crons
+    if (pathname === "/api/crons") {
+      if (method === "GET") {
+        const q = url.searchParams.get("agentId");
+        return !q || q === scopedAgentId;
+      }
+      if (method === "POST") return true; // body.agentId enforced inside handler
+      return false;
+    }
+    const cronM = pathname.match(/^\/api\/crons\/([^/]+)$/);
+    if (cronM && (method === "PATCH" || method === "DELETE")) {
+      const c = store.getCron(decodeURIComponent(cronM[1]));
+      return Boolean(c && c.agentId === scopedAgentId);
+    }
+
+    // 3. Own tasks
+    if (pathname === "/api/tasks") {
+      if (method === "GET") {
+        const q = url.searchParams.get("agentId");
+        return !q || q === scopedAgentId;
+      }
+      if (method === "POST") return true; // body.agentId enforced inside handler
+      return false;
+    }
+    const taskM = pathname.match(/^\/api\/tasks\/([^/]+)$/);
+    if (taskM && (method === "PATCH" || method === "DELETE")) {
+      const t = store.getTask(decodeURIComponent(taskM[1]));
+      return Boolean(t && t.agentId === scopedAgentId);
+    }
+
+    // 4. Groups this agent actually belongs to (info, whiteboard, shared brain)
+    const groupM = pathname.match(/^\/api\/groups\/([^/]+)\/(info|whiteboard|brain\/query|brain\/write)$/);
+    if (groupM) {
+      const groupId = decodeURIComponent(groupM[1]);
+      const sub = groupM[2];
+      const grp = store.getGroup(groupId);
+      if (!grp || !grp.memberIds.includes(scopedAgentId)) return false;
+      if (sub === "info" && method === "GET") return true;
+      if (sub === "whiteboard" && method === "PUT") return true;
+      if ((sub === "brain/query" || sub === "brain/write") && method === "POST") return true;
+      return false;
+    }
+
     return false;
   }
 
@@ -713,8 +825,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       return;
     }
 
-    if (!isAuthorized(req, url)) {
+    const auth = resolveAuth(req, url);
+    if (!auth.ok) {
       sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+    if (auth.role === "agent" && !isAllowedForAgent(auth.agentId, method, pathname, url)) {
+      sendJson(res, 403, { error: "Forbidden for scoped agent token" });
       return;
     }
 
@@ -1114,16 +1231,16 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
               }, 300_000);
               pendingCredRequests.set(request.id, { request, resolve, timer });
               broadcast({ type: "credential_request", request });
-              if (clients.size === 0) {
-                const ag = store.getAgent(agentId);
-                void pushToDevices(
-                  `${ag?.name || "BNKBot"} needs a credential`,
-                  `Tap to securely enter "${request.label}" in your encrypted vault.`,
-                  { agentId, requestId: request.id, type: "credential_request" },
-                  agentSenderMeta(agentId),
-                  `agent:${agentId}`
-                );
-              }
+              // Always push credential alerts (foreground iOS handler suppresses redundant banners
+              // while unlocked phones / zombie WS sockets still receive the alert reliably).
+              const ag = store.getAgent(agentId);
+              void pushToDevices(
+                `${ag?.name || "BNKBot"} needs a credential`,
+                `Tap to securely enter "${request.label}" in your encrypted vault.`,
+                { agentId, requestId: request.id, type: "credential_request" },
+                agentSenderMeta(agentId),
+                `agent:${agentId}`
+              );
             }
           );
           sendJson(res, 200, outcome);
@@ -1613,7 +1730,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
       // --- Crons ---
       if (pathname === "/api/crons" && method === "GET") {
-        const agentId = url.searchParams.get("agentId") || undefined;
+        const agentId =
+          auth.role === "agent" ? auth.agentId : url.searchParams.get("agentId") || undefined;
         sendJson(res, 200, { crons: store.listCrons(agentId) });
         return;
       }
@@ -1621,6 +1739,10 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       if (pathname === "/api/crons" && method === "POST") {
         const body = await readJsonBody(req);
         const agentId = typeof body.agentId === "string" ? body.agentId : "";
+        if (auth.role === "agent" && agentId !== auth.agentId) {
+          sendJson(res, 403, { error: "Scoped agent token can only create crons for itself" });
+          return;
+        }
         const name = typeof body.name === "string" ? body.name.trim() : "";
         const schedule = typeof body.schedule === "string" ? body.schedule.trim() : "";
         const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
@@ -1659,7 +1781,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             ...(typeof body.schedule === "string" ? { schedule: body.schedule } : {}),
             ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
             ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
-            ...(typeof body.agentId === "string" ? { agentId: body.agentId } : {}),
+            ...(typeof body.agentId === "string" && auth.role === "admin"
+              ? { agentId: body.agentId }
+              : {}),
           });
           if (cron) broadcast({ type: "cron_updated", cron });
           sendJson(res, 200, { cron });
@@ -1680,7 +1804,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
       // --- Tasks ---
       if (pathname === "/api/tasks" && method === "GET") {
-        const agentId = url.searchParams.get("agentId") || undefined;
+        const agentId =
+          auth.role === "agent" ? auth.agentId : url.searchParams.get("agentId") || undefined;
         sendJson(res, 200, { tasks: store.listTasks(agentId) });
         return;
       }
@@ -1688,6 +1813,10 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       if (pathname === "/api/tasks" && method === "POST") {
         const body = await readJsonBody(req);
         const agentId = typeof body.agentId === "string" ? body.agentId : "";
+        if (auth.role === "agent" && agentId !== auth.agentId) {
+          sendJson(res, 403, { error: "Scoped agent token can only create tasks for itself" });
+          return;
+        }
         const title = typeof body.title === "string" ? body.title.trim() : "";
         const prompt = typeof body.prompt === "string" ? body.prompt.trim() : title;
         if (!agentId || !store.getAgent(agentId)) {

@@ -227,7 +227,12 @@ export function redactSecrets(text: string, secretValues: string[]): string {
     (a, b) => b.length - a.length
   );
   for (const secret of unique) {
-    const variants = [secret, encodeURIComponent(secret)];
+    const uri = encodeURIComponent(secret);
+    const variants = [secret, uri];
+    const formUri = uri.replace(/%20/g, "+");
+    if (formUri !== uri) variants.push(formUri);
+    const jsonEsc = JSON.stringify(secret).slice(1, -1);
+    if (jsonEsc !== secret) variants.push(jsonEsc);
     if (secret.length >= 8) {
       variants.push(Buffer.from(secret, "utf8").toString("base64"));
     }

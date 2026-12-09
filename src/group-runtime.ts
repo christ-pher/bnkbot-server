@@ -94,18 +94,18 @@ export class GroupRuntimeManager {
   private readonly store: Store;
   private readonly emit: (event: ServerEvent) => void;
   private readonly getInternalUrl: (forDocker: boolean) => string;
-  private readonly authToken: string;
+  private readonly getAgentToken: (agentId: string) => string;
 
   constructor(opts: {
     store: Store;
     emit: (event: ServerEvent) => void;
     getInternalUrl: (forDocker: boolean) => string;
-    authToken: string;
+    getAgentToken: (agentId: string) => string;
   }) {
     this.store = opts.store;
     this.emit = opts.emit;
     this.getInternalUrl = opts.getInternalUrl;
-    this.authToken = opts.authToken;
+    this.getAgentToken = opts.getAgentToken;
   }
 
   getStatus(groupId: string): { isRunning: boolean; activeAgentId?: string; activeAgentName?: string } {
@@ -420,7 +420,7 @@ export class GroupRuntimeManager {
         "-e",
         "BNK_WORKSPACE_DIR=/workspace",
         "-e",
-        `BNK_SERVER_TOKEN=${this.authToken}`,
+        "BNK_SERVER_TOKEN",
         containerName,
         "pi",
         "--mode",
@@ -439,7 +439,10 @@ export class GroupRuntimeManager {
         "--approve",
         "--offline",
       ];
-      return spawn("docker", dockerArgs, { stdio: ["pipe", "pipe", "pipe"] });
+      return spawn("docker", dockerArgs, {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, BNK_SERVER_TOKEN: this.getAgentToken(agent.id) },
+      });
     }
 
     const piBin = resolvePiBinary();
@@ -469,7 +472,7 @@ export class GroupRuntimeManager {
         BNK_AGENT_ID: agent.id,
         BNK_GROUP_ID: groupId,
         BNK_WORKSPACE_DIR: paths.workspace,
-        BNK_SERVER_TOKEN: this.authToken,
+        BNK_SERVER_TOKEN: this.getAgentToken(agent.id),
       },
     });
   }

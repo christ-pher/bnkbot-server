@@ -357,7 +357,7 @@ class AgentProcess {
         "-e",
         "BNK_WORKSPACE_DIR=/workspace",
         "-e",
-        `BNK_SERVER_TOKEN=${this.authToken}`,
+        "BNK_SERVER_TOKEN",
         containerName,
         "pi",
         "--mode",
@@ -378,6 +378,7 @@ class AgentProcess {
       ];
       child = spawn("docker", dockerArgs, {
         stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, BNK_SERVER_TOKEN: this.authToken },
       });
     } else {
       const piBin = resolvePiBinary();
@@ -1098,13 +1099,22 @@ class AgentProcess {
     return new Promise((resolve, reject) => {
       let child: ChildProcessWithoutNullStreams;
       if (agent.runtime === "docker") {
-        const containerName = ensureContainerRunning(agent.id, paths);
+        const containerName = ensureContainerRunning(
+          agent.id,
+          paths,
+          undefined,
+          this.store.getAgentGroupIds(agent.id)
+        );
         const args = ["exec", "-i", "-w", "/workspace"];
-        for (const [k, v] of Object.entries(envVars)) {
-          args.push("-e", `${k}=${v}`);
+        // Pass bare `-e KEY` and supply values via child process env so secrets never appear in host ps/argv.
+        for (const k of Object.keys(envVars)) {
+          args.push("-e", k);
         }
         args.push(containerName, "bash", "-lc", command);
-        child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
+        child = spawn("docker", args, {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, ...envVars },
+        });
       } else {
         child = spawn("bash", ["-lc", command], {
           cwd: paths.workspace,
@@ -1208,20 +1218,20 @@ export class PiRuntimeManager {
   private readonly emit: (event: ServerEvent) => void;
   private readonly hasConnectedClients: () => boolean;
   private readonly getInternalUrl: (forDocker: boolean) => string;
-  private readonly authToken: string;
+  private readonly getAgentToken: (agentId: string) => string;
 
   constructor(opts: {
     store: Store;
     emit: (event: ServerEvent) => void;
     hasConnectedClients: () => boolean;
     getInternalUrl: (forDocker: boolean) => string;
-    authToken: string;
+    getAgentToken: (agentId: string) => string;
   }) {
     this.store = opts.store;
     this.emit = opts.emit;
     this.hasConnectedClients = opts.hasConnectedClients;
     this.getInternalUrl = opts.getInternalUrl;
-    this.authToken = opts.authToken;
+    this.getAgentToken = opts.getAgentToken;
   }
 
   private getOrCreate(agentId: string): AgentProcess {
@@ -1233,7 +1243,7 @@ export class PiRuntimeManager {
         emit: this.emit,
         hasConnectedClients: this.hasConnectedClients,
         getInternalUrl: this.getInternalUrl,
-        authToken: this.authToken,
+        authToken: this.getAgentToken(agentId),
       });
       this.processes.set(agentId, proc);
     }
@@ -1311,7 +1321,7 @@ export class PiRuntimeManager {
         agentDir: paths.agentDir,
         internalUrl: this.getInternalUrl(ag.runtime === "docker"),
         agentId: ag.id,
-        authToken: this.authToken,
+        authToken: this.getAgentToken(ag.id),
       });
     }
   }
@@ -1373,9 +1383,9 @@ export class PiRuntimeManager {
       agentDir: paths.agentDir,
       internalUrl: this.getInternalUrl(agent.runtime === "docker"),
       agentId: agent.id,
-      authToken: this.authToken,
+      authToken: this.getAgentToken(agent.id),
     });
-    ensureContainerRunning(agent.id, paths);
+    ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id));
   }
 
   async stopAll(): Promise<void> {
