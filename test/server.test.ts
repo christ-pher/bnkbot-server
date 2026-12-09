@@ -22,7 +22,7 @@ import { parseMentionedAgents } from "../src/group-runtime.ts";
 import { createBnkServer } from "../src/index.ts";
 import { isSilentCronReply, LfLineSplitter } from "../src/pi-runtime.ts";
 import { createPushRelayServer } from "../push-relay/src/index.ts";
-import { CredentialVault, redactSecrets } from "../src/vault.ts";
+import { CredentialVault, extractAllowedDomains, redactSecrets } from "../src/vault.ts";
 
 test("cron parser matches schedules and computes next runs", () => {
   assert.equal(matchesCron("30 8 * * 1-5", new Date("2026-12-07T08:30:00")), true); // Monday
@@ -913,7 +913,14 @@ test("per-agent scoped tokens enforce strict vault isolation and redact secret e
     });
     const { agent: agentB } = (await resB.json()) as { agent: { id: string } };
 
-    // Admin stores a secret in BOTH vaults
+    // Admin stores a secret in BOTH vaults (with service domain on Shop API for domain-lock)
+    assert.deepEqual(extractAllowedDomains("https://www.bestbuy.com/login, signin.bestbuy.com"), [
+      "bestbuy.com",
+      "signin.bestbuy.com",
+    ]);
+    assert.deepEqual(extractAllowedDomains("10.0.20.10:8006"), ["10.0.20.10"]);
+    assert.deepEqual(extractAllowedDomains("not a domain"), []);
+
     const secretA = "deals_tok_A! 9988";
     const secretB = "proxmox_root_B_SECRET_7766";
     assert.equal(
@@ -921,7 +928,12 @@ test("per-agent scoped tokens enforce strict vault isolation and redact secret e
         await fetch(`${base}/api/agents/${agentA.id}/credentials`, {
           method: "POST",
           headers: adminHeaders,
-          body: JSON.stringify({ key: "shop", label: "Shop API", fields: { token: secretA } }),
+          body: JSON.stringify({
+            key: "shop",
+            label: "Shop API",
+            service: "https://www.bestbuy.com/login",
+            fields: { token: secretA },
+          }),
         })
       ).status,
       201
@@ -954,18 +966,19 @@ test("per-agent scoped tokens enforce strict vault isolation and redact secret e
     assert.ok(ownListText.includes("shop"));
     assert.ok(!ownListText.includes(secretA));
 
-    // 2. Agent A CAN run using its own secret, and raw + URL + form + base64 outputs are redacted
+    // 2. Agent A CAN run using its own secret, receives CRED_SHOP_ALLOWED_DOMAINS, and raw/URL/form/base64 outputs are redacted
     const ownRun = await fetch(`${base}/api/agents/${agentA.id}/credentials/run`, {
       method: "POST",
       headers: headersA,
       body: JSON.stringify({
         keys: ["shop"],
-        command: `node -e 'const s=process.env.CRED_SHOP_TOKEN; console.log(s, encodeURIComponent(s), encodeURIComponent(s).replace(/%20/g,"+"), Buffer.from(s).toString("base64"));'`,
+        command: `node -e 'const s=process.env.CRED_SHOP_TOKEN; console.log("DOMAINS=" + process.env.CRED_SHOP_ALLOWED_DOMAINS, s, encodeURIComponent(s), encodeURIComponent(s).replace(/%20/g,"+"), Buffer.from(s).toString("base64"));'`,
       }),
     });
     assert.equal(ownRun.status, 200);
     const runJson = (await ownRun.json()) as { exitCode: number; stdout: string };
     assert.equal(runJson.exitCode, 0);
+    assert.ok(runJson.stdout.includes("DOMAINS=bestbuy.com"));
     assert.ok(!runJson.stdout.includes(secretA));
     assert.ok(!runJson.stdout.includes(encodeURIComponent(secretA)));
     assert.ok(!runJson.stdout.includes(Buffer.from(secretA).toString("base64")));

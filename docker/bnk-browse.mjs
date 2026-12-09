@@ -115,6 +115,23 @@ if (envVar) {
     process.exit(1);
   }
   payload.secret = process.env[envVar];
+  // Propagate domain-lock allowlist injected by the host vault (CRED_<KEY>_ALLOWED_DOMAINS).
+  let matchedPrefix = "";
+  let matchedDomains = "";
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!k.endsWith("_ALLOWED_DOMAINS") || !v) continue;
+    const prefix = k.slice(0, -"_ALLOWED_DOMAINS".length);
+    if ((envVar === prefix || envVar.startsWith(`${prefix}_`)) && prefix.length > matchedPrefix.length) {
+      matchedPrefix = prefix;
+      matchedDomains = v;
+    }
+  }
+  if (matchedDomains) {
+    payload.allowedDomains = matchedDomains
+      .split(",")
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean);
+  }
 }
 
 try {

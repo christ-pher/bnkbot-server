@@ -182,6 +182,7 @@ Credentials are encrypted at rest on the host VM (AES-256-GCM) and **never** wri
 - **NEVER** ask the user to type or paste a password, API key, or secret token into chat.
 - **ALWAYS** check \`bnk_credentials({ "action": "list" })\` first so you don't re-prompt for a credential already in the vault.
 - **NEVER** write \`$CRED_*\` values into files inside \`/workspace\`.
+- **ALWAYS** set \`service\` to the site's domain (e.g. \`"bestbuy.com"\`, \`"github.com"\`) when requesting website logins — \`bnk-browse\` automatically domain-locks \`--env\` credential typing to that domain (and its subdomains) and refuses to type the secret on lookalike/phishing sites.
 
 ## Workflow
 1. **List existing credentials (metadata only):**

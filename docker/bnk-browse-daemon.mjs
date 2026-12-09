@@ -179,6 +179,49 @@ function assertAllowedUrl(url) {
   throw new Error(`unsupported URL scheme '${u.protocol}' — use http(s)://`);
 }
 
+function hostnameMatchesAllowed(rawUrl, allowedDomains) {
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return { ok: false, host: rawUrl || "(unknown)" };
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    return { ok: false, host: u.protocol };
+  }
+  let host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const normalizedHost = host.startsWith("www.") && host.split(".").length >= 3 ? host.slice(4) : host;
+  const ok = allowedDomains.some((raw) => {
+    const d = String(raw || "").trim().toLowerCase().replace(/^www\./, "");
+    if (!d) return false;
+    return (
+      host === d ||
+      normalizedHost === d ||
+      host.endsWith(`.${d}`) ||
+      normalizedHost.endsWith(`.${d}`)
+    );
+  });
+  return { ok, host };
+}
+
+function assertSecretDomainAllowed(pageUrl, frameUrl, allowedDomains, envName) {
+  if (!Array.isArray(allowedDomains) || allowedDomains.length === 0) return;
+  const mainCheck = hostnameMatchesAllowed(pageUrl, allowedDomains);
+  if (!mainCheck.ok) {
+    throw new Error(
+      `refused to type $${envName || "SECRET"} on "${mainCheck.host}" — credential is domain-locked to: ${allowedDomains.join(", ")}`
+    );
+  }
+  if (frameUrl && frameUrl !== "about:blank") {
+    const frameCheck = hostnameMatchesAllowed(frameUrl, allowedDomains);
+    if (!frameCheck.ok) {
+      throw new Error(
+        `refused to type $${envName || "SECRET"} into embedded frame "${frameCheck.host}" — credential is domain-locked to: ${allowedDomains.join(", ")}`
+      );
+    }
+  }
+}
+
 function uniquePath(p) {
   if (!fs.existsSync(p)) return p;
   const { dir, name, ext } = path.parse(p);
@@ -379,6 +422,12 @@ async function handle(req) {
       }
       if (text === undefined) throw new Error('usage: type <ref> "<text>"  or  type <ref> --env VAR');
       const loc = lib.resolveTarget(p, target);
+      if (req.secret !== undefined && Array.isArray(req.allowedDomains) && req.allowedDomains.length > 0) {
+        const frameUrl = await loc
+          .evaluate((el) => el.ownerDocument?.defaultView?.location?.href || "")
+          .catch(() => "");
+        assertSecretDomainAllowed(p.url(), frameUrl, req.allowedDomains, flags.env);
+      }
       await lib.humanType(p, loc, text, { clear: !flags.append, fast: !!flags.fast || cmd === "fill", timeout });
       if (flags.submit) await p.keyboard.press("Enter");
       return afterAction(p, sessionName, flags, `ok: typed ${req.secret !== undefined ? shown : JSON.stringify(shown)} into ${target}${flags.submit ? " and pressed Enter" : ""}`);

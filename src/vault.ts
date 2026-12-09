@@ -38,6 +38,41 @@ function normalizeCredKey(raw: string): string {
   return key;
 }
 
+/**
+ * Extracts normalized hostnames/IPs from a credential's `service` field
+ * (e.g. "https://www.bestbuy.com/login, signin.bestbuy.com" -> ["bestbuy.com", "signin.bestbuy.com"]).
+ */
+export function extractAllowedDomains(service?: string): string[] {
+  if (!service || !service.trim()) return [];
+  const out = new Set<string>();
+  for (const rawPart of service.split(/[\s,;]+/)) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    let host = "";
+    try {
+      const parsed = new URL(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(part) ? part : `https://${part}`);
+      host = parsed.hostname.toLowerCase();
+    } catch {
+      continue;
+    }
+    host = host.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    if (host.startsWith("www.") && host.split(".").length >= 3) {
+      host = host.slice(4);
+    }
+    // Require a valid IPv4/IPv6 literal or a domain with a dot (or localhost)
+    if (
+      host &&
+      (host === "localhost" ||
+        /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+        host.includes(":") ||
+        /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host))
+    ) {
+      out.add(host);
+    }
+  }
+  return [...out];
+}
+
 export class CredentialVault {
   readonly dataDir: string;
   private readonly masterKey: Buffer;
@@ -212,6 +247,10 @@ export class CredentialVault {
       }
       if (entries.length === 1) {
         envVars[`CRED_${upperKey}`] = entries[0][1];
+      }
+      const allowedDomains = extractAllowedDomains(cred.service);
+      if (allowedDomains.length > 0) {
+        envVars[`CRED_${upperKey}_ALLOWED_DOMAINS`] = allowedDomains.join(",");
       }
     }
 
