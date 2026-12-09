@@ -83,6 +83,32 @@ When a workflow takes 3+ steps and you'll likely run it again:
 `,
   },
   {
+    name: "bnk-web-search",
+    content: `---
+name: bnk-web-search
+description: Fast, low-token web search via the built-in bnk_web_search tool (backed by the user's configured SearXNG, Brave, Tavily, or DuckDuckGo). Trigger FIRST whenever you need current information, prices, docs, news, or URLs—before launching Chrome with bnk-browse.
+---
+
+# Web Search (\`bnk_web_search\`)
+
+Use \`bnk_web_search\` for fast discovery without spinning up Chrome, then hand off only the URLs you actually need to read to \`bnk-browse\`.
+
+## Recommended 2-Step Research Flow
+1. **Search first (\`bnk_web_search\`):**
+   \`\`\`json
+   { "query": "proxmox 8 zfs arc limit", "maxResults": 6 }
+   \`\`\`
+   - Optional filters: \`timeRange\` (\`"day"\` | \`"week"\` | \`"month"\` | \`"year"\`) and \`categories\` (SearXNG: \`"general"\`, \`"news"\`, \`"it"\`, \`"shopping"\`, \`"science"\`).
+2. **Read promising hits (\`bnk-browse markdown <url>\`):**
+   - For articles, docs, and product pages, fetch clean Markdown with \`bnk-browse markdown <url> --max-chars 12000\`.
+   - Use full interactive \`bnk-browse open <url>\` only when you need to click, fill forms, scroll JS apps, or log in.
+
+## Tips
+- Keep queries short and specific (like a real search box); run 2 focused queries instead of one giant sentence.
+- Cite the source URL when answering time-sensitive questions (prices, releases, news, specs).
+`,
+  },
+  {
     name: "bnk-browser",
     content: `---
 name: bnk-browser

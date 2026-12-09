@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1051,6 +1052,177 @@ test("per-agent scoped tokens enforce strict vault isolation and redact secret e
     );
   } finally {
     await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("web search config, SearXNG JSON execution, 403 hint, and scoped agent access", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-search-test-"));
+  let searxMode: "ok" | "forbidden" = "ok";
+  let lastSearxQuery = "";
+  const mockSearx = http.createServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    if (u.pathname !== "/search") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    lastSearxQuery = u.search;
+    if (searxMode === "forbidden") {
+      res.writeHead(403, { "content-type": "text/plain" });
+      res.end("Forbidden");
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        results: [
+          {
+            title: "<b>Proxmox</b> VE Docs",
+            url: "https://pve.proxmox.com/wiki/Main_Page",
+            content: "Official &amp; complete ZFS docs.",
+            engine: "duckduckgo",
+          },
+          {
+            title: "Duplicate URL should be deduped",
+            url: "https://pve.proxmox.com/wiki/Main_Page",
+            content: "dup",
+          },
+          {
+            title: "Second Hit",
+            url: "https://kernel.org/",
+            content: "Linux kernel archives.",
+            engine: "google",
+            publishedDate: "2026-12-01",
+          },
+        ],
+      })
+    );
+  });
+
+  await new Promise<void>((resolve) => mockSearx.listen(0, "127.0.0.1", () => resolve()));
+  const searxPort = (mockSearx.address() as { port: number }).port;
+  const searxUrl = `http://127.0.0.1:${searxPort}`;
+
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "admin-search-token",
+    defaultRuntime: "host",
+  });
+  const srvAddr = await app.start();
+  const base = `http://127.0.0.1:${srvAddr.port}`;
+  const adminHeaders = {
+    authorization: "Bearer admin-search-token",
+    "content-type": "application/json",
+  };
+
+  try {
+    const agent = app.store.listAgents()[0];
+    const paths = app.store.getAgentPaths(agent.id);
+    const envSh = fs.readFileSync(path.join(paths.agentDir, "env.sh"), "utf8");
+    const m = envSh.match(/BNK_SERVER_TOKEN='([^']+)'/);
+    assert.ok(m && m[1].startsWith(`bnk_ag_${agent.id}.`));
+    const agentToken = m[1];
+    const agentHeaders = {
+      authorization: `Bearer ${agentToken}`,
+      "content-type": "application/json",
+    };
+
+    // Built-in skill & bnk_web_search tool are provisioned automatically
+    assert.ok(fs.existsSync(path.join(paths.skillsDir, "bnk-web-search", "SKILL.md")));
+    const bridgeCode = fs.readFileSync(path.join(paths.extensionsDir, "bnk-bridge.ts"), "utf8");
+    assert.ok(bridgeCode.includes('name: "bnk_web_search"'));
+
+    // Default config falls back to duckduckgo
+    const initRes = await fetch(`${base}/api/config/search`, { headers: adminHeaders });
+    assert.equal(initRes.status, 200);
+    const initJson = (await initRes.json()) as {
+      search: { provider: string; effectiveProvider: string; searxngUrl: string };
+    };
+    assert.equal(initJson.search.provider, "auto");
+    assert.equal(initJson.search.effectiveProvider, "duckduckgo");
+
+    // Invalid SearXNG URL rejected with 400
+    const badRes = await fetch(`${base}/api/config/search`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({ searxngUrl: "ftp://bad-scheme.local" }),
+    });
+    assert.equal(badRes.status, 400);
+
+    // Save SearXNG URL + Brave key; verify key is masked on GET
+    const putRes = await fetch(`${base}/api/config/search`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        provider: "auto",
+        searxngUrl: `${searxUrl}/`,
+        braveApiKey: "BSA_secret_key_never_leaked",
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const putText = await putRes.text();
+    assert.equal(putText.includes("BSA_secret_key_never_leaked"), false);
+    const putJson = JSON.parse(putText) as {
+      search: { effectiveProvider: string; searxngUrl: string; hasBraveApiKey: boolean };
+    };
+    assert.equal(putJson.search.effectiveProvider, "searxng");
+    assert.equal(putJson.search.searxngUrl, searxUrl);
+    assert.equal(putJson.search.hasBraveApiKey, true);
+
+    // Scoped agent token is BLOCKED from reading or modifying /api/config/search
+    assert.equal((await fetch(`${base}/api/config/search`, { headers: agentHeaders })).status, 403);
+    assert.equal(
+      (
+        await fetch(`${base}/api/config/search`, {
+          method: "PUT",
+          headers: agentHeaders,
+          body: JSON.stringify({ provider: "duckduckgo" }),
+        })
+      ).status,
+      403
+    );
+
+    // Scoped agent token CAN execute POST /api/web/search
+    const searchRes = await fetch(`${base}/api/web/search`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({
+        query: "proxmox zfs",
+        maxResults: 5,
+        categories: "it",
+        timeRange: "month",
+      }),
+    });
+    assert.equal(searchRes.status, 200);
+    const searchJson = (await searchRes.json()) as {
+      provider: string;
+      results: Array<{ title: string; url: string; snippet: string; engine?: string }>;
+    };
+    assert.equal(searchJson.provider, "searxng");
+    assert.equal(searchJson.results.length, 2);
+    assert.equal(searchJson.results[0].title, "Proxmox VE Docs");
+    assert.equal(searchJson.results[0].snippet, "Official & complete ZFS docs.");
+    assert.ok(lastSearxQuery.includes("format=json"));
+    assert.ok(lastSearxQuery.includes("categories=it"));
+    assert.ok(lastSearxQuery.includes("time_range=month"));
+
+    // SearXNG HTTP 403 returns actionable settings.yml JSON hint
+    searxMode = "forbidden";
+    const errRes = await fetch(`${base}/api/web/search`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({ query: "test" }),
+    });
+    assert.equal(errRes.status, 502);
+    const errJson = (await errRes.json()) as { error: string };
+    assert.ok(errJson.error.includes("settings.yml"));
+    assert.ok(errJson.error.includes("json"));
+  } finally {
+    await app.close();
+    await new Promise<void>((resolve) => mockSearx.close(() => resolve()));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

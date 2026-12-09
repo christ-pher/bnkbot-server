@@ -35,6 +35,7 @@ import type {
   ThinkingLevel,
 } from "./types.ts";
 import { CredentialVault, redactSecrets, type CredentialMeta } from "./vault.ts";
+import { executeWebSearch, type WebSearchProvider } from "./web-search.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MB for base64 image attachments
@@ -498,6 +499,11 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       return false;
     }
 
+    // 5. Built-in web search (uses host-configured SearXNG/Brave/Tavily/DDG without exposing API keys to containers)
+    if (pathname === "/api/web/search" && method === "POST") {
+      return true;
+    }
+
     return false;
   }
 
@@ -855,6 +861,55 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           await runtime.reloadAgent(a.id, runtime.isStreaming(a.id)).catch(() => {});
         }
         sendJson(res, 200, { profile, syncedAgents: allAgents.length });
+        return;
+      }
+
+      // --- Web Search Config (admin only) & Search Proxy (admin + scoped agents) ---
+      if (pathname === "/api/config/search" && method === "GET") {
+        sendJson(res, 200, { search: store.getPublicSearchConfig() });
+        return;
+      }
+
+      if (pathname === "/api/config/search" && (method === "PUT" || method === "PATCH")) {
+        const body = await readJsonBody(req);
+        try {
+          const search = store.updateSearchConfig({
+            ...(typeof body.provider === "string"
+              ? { provider: body.provider.trim().toLowerCase() as WebSearchProvider }
+              : {}),
+            ...(typeof body.searxngUrl === "string" ? { searxngUrl: body.searxngUrl } : {}),
+            ...(typeof body.braveApiKey === "string" ? { braveApiKey: body.braveApiKey } : {}),
+            ...(typeof body.tavilyApiKey === "string" ? { tavilyApiKey: body.tavilyApiKey } : {}),
+            ...(body.clearBraveApiKey === true ? { clearBraveApiKey: true } : {}),
+            ...(body.clearTavilyApiKey === true ? { clearTavilyApiKey: true } : {}),
+          });
+          sendJson(res, 200, { search });
+        } catch (err) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      if (pathname === "/api/web/search" && method === "POST") {
+        const body = await readJsonBody(req);
+        const query = typeof body.query === "string" ? body.query.trim() : "";
+        if (!query) {
+          sendJson(res, 400, { error: "query is required" });
+          return;
+        }
+        try {
+          const result = await executeWebSearch(store.getSearchConfig(), {
+            query,
+            maxResults: typeof body.maxResults === "number" ? body.maxResults : undefined,
+            categories: typeof body.categories === "string" ? body.categories.trim() : undefined,
+            timeRange: typeof body.timeRange === "string" ? body.timeRange.trim() : undefined,
+          });
+          sendJson(res, 200, result);
+        } catch (err) {
+          sendJson(res, 502, {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         return;
       }
 

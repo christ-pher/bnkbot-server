@@ -10,6 +10,12 @@ import {
   syncDefaultExtensions,
 } from "./default-extensions.ts";
 import { syncDefaultSkills } from "./default-skills.ts";
+import {
+  toPublicSearchConfig,
+  type PublicWebSearchConfig,
+  type WebSearchConfig,
+  type WebSearchProvider,
+} from "./web-search.ts";
 import type {
   AgentRecord,
   AgentRuntimeMode,
@@ -579,6 +585,82 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
+    name: "bnk_web_search",
+    label: "Web Search",
+    description:
+      "Search the web fast without launching Chrome (uses the host's configured SearXNG, Brave, Tavily, or DuckDuckGo backend). Use this first for lookups, news, docs, and finding URLs; then use bnk-browse markdown <url> to read specific pages.",
+    parameters: Type.Object({
+      query: Type.String({ description: "Search query" }),
+      maxResults: Type.Optional(
+        Type.Number({ description: "Max results to return (1-15, default 6)" })
+      ),
+      categories: Type.Optional(
+        Type.String({
+          description:
+            "Optional SearXNG category filter, e.g. 'general', 'news', 'it', 'shopping', 'science'",
+        })
+      ),
+      timeRange: Type.Optional(
+        Type.Union([
+          Type.Literal("day"),
+          Type.Literal("week"),
+          Type.Literal("month"),
+          Type.Literal("year"),
+        ])
+      ),
+    }),
+    async execute(_id, params) {
+      const data = await apiFetch("/api/web/search", {
+        method: "POST",
+        body: JSON.stringify({
+          query: params.query,
+          ...(params.maxResults !== undefined ? { maxResults: params.maxResults } : {}),
+          ...(params.categories ? { categories: params.categories } : {}),
+          ...(params.timeRange ? { timeRange: params.timeRange } : {}),
+        }),
+      });
+      const results = (data.results || []) as Array<{
+        title: string;
+        url: string;
+        snippet?: string;
+        engine?: string;
+        publishedDate?: string;
+      }>;
+      if (results.length === 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: \`No results found for "\${params.query}" (via \${data.provider || "web"}).\`,
+            },
+          ],
+          details: data,
+        };
+      }
+      const formatted = results
+        .map((r, i) => {
+          const meta = [r.engine, r.publishedDate].filter(Boolean).join(" · ");
+          const lines = [
+            \`\${i + 1}. \${r.title}\${meta ? \` [\${meta}]\` : ""}\`,
+            \`   \${r.url}\`,
+          ];
+          if (r.snippet) lines.push(\`   \${r.snippet}\`);
+          return lines.join("\\n");
+        })
+        .join("\\n\\n");
+      return {
+        content: [
+          {
+            type: "text",
+            text: \`Search results via \${data.provider || "web"} (\${results.length}):\\n\\n\${formatted}\`,
+          },
+        ],
+        details: data,
+      };
+    },
+  });
+
+  pi.registerTool({
     name: "bnk_reload_self",
     label: "Reload Extensions & Skills",
     description:
@@ -639,7 +721,7 @@ Do not wait to be told which tool or skill to use. Before guessing, improvising,
 - **Skills first (progressive disclosure):** Check the available skills listed in your system prompt (in \`${skillsPath}\`). Whenever a task matches a built-in or custom skill, read its \`SKILL.md\` (via \`read\` or \`bnk_manage_skill(action="read")\`) before acting.
 - **Environment & shell:** ${envLine} You can run commands, edit files, write scripts, and install packages to get work done.
 - **SQLite FTS5 Brain (\`${brainPath}\`):** Use \`bnk_brain_query\` (BM25 \`fts\` or read-only \`sql\`) **before** asking the user to repeat prior context or guessing server/project details. Store durable facts, entities, and lessons with \`bnk_brain_write\` (keep \`AGENTS.md\` pinned memory minimal).
-- **Stealth Web Browser (\`bnk-browse\`):** Built-in stealth Chromium + Playwright with persistent cookies for live JS-rendered pages, forms, and screenshots (see \`bnk-browser\` skill).
+- **Web Search (\`bnk_web_search\`) & Stealth Browser (\`bnk-browse\`):** Use \`bnk_web_search\` first for fast web lookups and finding URLs (zero browser overhead); then use \`bnk-browse markdown <url>\` to read full pages or \`bnk-browse open\` for JS-heavy sites, forms, logins, and screenshots (see \`bnk-web-search\` and \`bnk-browser\` skills).
 - **Encrypted Credential Vault (\`bnk_credentials\`):** **Never** ask for passwords, tokens, or API keys in chat. Check \`list\`, request via the private iOS modal (\`request\`), and execute with auto-redacted ephemeral env vars (\`run\`).
 - **Continuous Learning & Self-Extension:** After non-trivial fixes or user corrections, record a concise lesson in \`brain.db\`, promote repeatable workflows into skills via \`bnk_manage_skill\`, or add permanent TypeScript tools in \`${extPath}\` + \`bnk_reload_self\`.
 - **Scheduling & Notifications:** Use container \`cron\` + \`/pi-agent/bnk-wake\` for zero-LLM event-driven watchers, \`bnk_manage_cron\` for fixed-schedule LLM runs (see \`bnk-automations\` skill). Your final reply automatically pushes to the user's phone at the end of every turn — only call \`bnk_notify\` for urgent mid-run updates during long jobs (never at turn end, to avoid double notifications).
@@ -656,6 +738,7 @@ export class Store {
   readonly defaultRuntime: AgentRuntimeMode;
   private readonly getDockerInferenceProxy?: () => { baseUrl: string; apiKey: string } | null;
   private inference: InferenceConfig;
+  private searchConfig: WebSearchConfig;
   private profile: UserProfile;
   private agents: AgentRecord[];
   private groups: GroupRecord[];
@@ -669,6 +752,7 @@ export class Store {
     this.getDockerInferenceProxy = options.getDockerInferenceProxy;
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.inference = this.loadInitialInferenceConfig();
+    this.searchConfig = this.loadInitialSearchConfig();
     this.profile = readJson<UserProfile>(this.file("profile.json"), {
       name: "",
       location: "",
@@ -802,6 +886,105 @@ export class Store {
     };
     writeJsonAtomic(this.file("inference.json"), fallback, 0o600);
     return fallback;
+  }
+
+  private loadInitialSearchConfig(): WebSearchConfig {
+    const validProviders: WebSearchProvider[] = ["auto", "searxng", "brave", "tavily", "duckduckgo"];
+    const envProviderRaw = (process.env.BNK_SEARCH_PROVIDER || "").trim().toLowerCase();
+    const envProvider: WebSearchProvider = validProviders.includes(envProviderRaw as WebSearchProvider)
+      ? (envProviderRaw as WebSearchProvider)
+      : "auto";
+    const envSearxngUrl = (process.env.BNK_SEARXNG_URL || "").trim().replace(/\/+$/, "");
+    const envBraveKey = (process.env.BNK_BRAVE_API_KEY || "").trim();
+    const envTavilyKey = (process.env.BNK_TAVILY_API_KEY || "").trim();
+
+    const saved = readJson<Partial<WebSearchConfig> | null>(this.file("search.json"), null);
+    if (saved) {
+      try {
+        fs.chmodSync(this.file("search.json"), 0o600);
+      } catch {
+        // ignore
+      }
+      const provider: WebSearchProvider = validProviders.includes(saved.provider as WebSearchProvider)
+        ? (saved.provider as WebSearchProvider)
+        : "auto";
+      return {
+        provider,
+        searxngUrl: typeof saved.searxngUrl === "string" ? saved.searxngUrl.trim().replace(/\/+$/, "") : envSearxngUrl,
+        braveApiKey: typeof saved.braveApiKey === "string" ? saved.braveApiKey.trim() : envBraveKey,
+        tavilyApiKey: typeof saved.tavilyApiKey === "string" ? saved.tavilyApiKey.trim() : envTavilyKey,
+      };
+    }
+
+    const initial: WebSearchConfig = {
+      provider: envProvider,
+      searxngUrl: envSearxngUrl,
+      braveApiKey: envBraveKey,
+      tavilyApiKey: envTavilyKey,
+    };
+    writeJsonAtomic(this.file("search.json"), initial, 0o600);
+    return initial;
+  }
+
+  getSearchConfig(): WebSearchConfig {
+    return { ...this.searchConfig };
+  }
+
+  getPublicSearchConfig(): PublicWebSearchConfig {
+    return toPublicSearchConfig(this.searchConfig);
+  }
+
+  updateSearchConfig(
+    patch: Partial<WebSearchConfig> & { clearBraveApiKey?: boolean; clearTavilyApiKey?: boolean }
+  ): PublicWebSearchConfig {
+    const validProviders: WebSearchProvider[] = ["auto", "searxng", "brave", "tavily", "duckduckgo"];
+    let nextProvider = this.searchConfig.provider;
+    if (patch.provider !== undefined) {
+      if (!validProviders.includes(patch.provider)) {
+        throw new Error(`Invalid search provider "${patch.provider}"`);
+      }
+      nextProvider = patch.provider;
+    }
+
+    let nextSearxngUrl = this.searchConfig.searxngUrl;
+    if (patch.searxngUrl !== undefined) {
+      const cleaned = patch.searxngUrl.trim().replace(/\/+$/, "");
+      if (cleaned) {
+        let parsed: URL;
+        try {
+          parsed = new URL(cleaned);
+        } catch {
+          throw new Error("SearXNG URL must be a valid http:// or https:// URL");
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          throw new Error("SearXNG URL must use http:// or https://");
+        }
+      }
+      nextSearxngUrl = cleaned;
+    }
+
+    let nextBraveApiKey = this.searchConfig.braveApiKey;
+    if (patch.clearBraveApiKey) {
+      nextBraveApiKey = "";
+    } else if (typeof patch.braveApiKey === "string" && patch.braveApiKey.trim()) {
+      nextBraveApiKey = patch.braveApiKey.trim();
+    }
+
+    let nextTavilyApiKey = this.searchConfig.tavilyApiKey;
+    if (patch.clearTavilyApiKey) {
+      nextTavilyApiKey = "";
+    } else if (typeof patch.tavilyApiKey === "string" && patch.tavilyApiKey.trim()) {
+      nextTavilyApiKey = patch.tavilyApiKey.trim();
+    }
+
+    this.searchConfig = {
+      provider: nextProvider,
+      searxngUrl: nextSearxngUrl,
+      braveApiKey: nextBraveApiKey,
+      tavilyApiKey: nextTavilyApiKey,
+    };
+    writeJsonAtomic(this.file("search.json"), this.searchConfig, 0o600);
+    return toPublicSearchConfig(this.searchConfig);
   }
 
   defaultQualifiedModel(): string {
