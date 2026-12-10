@@ -177,7 +177,7 @@ export async function launchStealthContext(opts = {}) {
       : requestedChannel || (fs.existsSync(CHROME_PATH) ? "chrome" : undefined);
 
   const locale = opts.locale || process.env.BNK_BROWSER_LOCALE || "en-US";
-  const timezoneId = opts.timezoneId || process.env.BNK_BROWSER_TIMEZONE || undefined;
+  const timezoneId = opts.timezoneId || process.env.BNK_BROWSER_TIMEZONE || process.env.TZ || undefined;
 
   const context = await chromium.launchPersistentContext(profileDir, {
     channel,
@@ -186,6 +186,7 @@ export async function launchStealthContext(opts = {}) {
     viewport: headless ? { width: 1440, height: 900 } : null,
     locale,
     ...(timezoneId ? { timezoneId } : {}),
+    ...(timezoneId ? { env: { ...process.env, TZ: timezoneId } } : {}),
     ...(opts.proxy ? { proxy: opts.proxy } : {}),
     args: [
       `--window-size=${SCREEN.width},${SCREEN.height}`,

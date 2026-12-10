@@ -18,7 +18,7 @@ import {
   upsertMemory,
 } from "../src/brain.ts";
 import { computeNextRun, matchesCron } from "../src/cron.ts";
-import { getContainerState, getDockerStatus } from "../src/docker.ts";
+import { detectHostTimezone, getContainerState, getDockerStatus } from "../src/docker.ts";
 import { parseMentionedAgents } from "../src/group-runtime.ts";
 import { createBnkServer } from "../src/index.ts";
 import { isSilentCronReply, LfLineSplitter } from "../src/pi-runtime.ts";
@@ -2197,6 +2197,57 @@ test("extension_ui_request pushes APNs notification when phone is offline and re
   } finally {
     await app.close();
     await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("detectHostTimezone resolves env, /etc/localtime zoneinfo symlink, and /etc/timezone cleanly", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-tz-test-"));
+  try {
+    // 1. Explicit env overrides win (and strip leading colon)
+    assert.equal(
+      detectHostTimezone({ env: { BNK_TIMEZONE: "America/New_York" }, localtimePath: "/nonexistent", timezoneFilePath: "/nonexistent" }),
+      "America/New_York"
+    );
+    assert.equal(
+      detectHostTimezone({ env: { TZ: ":America/Detroit" }, localtimePath: "/nonexistent", timezoneFilePath: "/nonexistent" }),
+      "America/Detroit"
+    );
+
+    // 2. /etc/localtime symlink -> .../zoneinfo/America/New_York (and posix/ prefix)
+    const fakeZoneDir = path.join(tmpDir, "zoneinfo", "America");
+    const fakePosixDir = path.join(tmpDir, "zoneinfo", "posix", "America");
+    fs.mkdirSync(fakeZoneDir, { recursive: true });
+    fs.mkdirSync(fakePosixDir, { recursive: true });
+    const nyFile = path.join(fakeZoneDir, "New_York");
+    const chiFile = path.join(fakePosixDir, "Chicago");
+    fs.writeFileSync(nyFile, "TZif2");
+    fs.writeFileSync(chiFile, "TZif2");
+
+    const lt1 = path.join(tmpDir, "localtime1");
+    fs.symlinkSync(nyFile, lt1);
+    assert.equal(
+      detectHostTimezone({ env: {}, localtimePath: lt1, timezoneFilePath: "/nonexistent" }),
+      "America/New_York"
+    );
+
+    const lt2 = path.join(tmpDir, "localtime2");
+    fs.symlinkSync(chiFile, lt2);
+    assert.equal(
+      detectHostTimezone({ env: {}, localtimePath: lt2, timezoneFilePath: "/nonexistent" }),
+      "America/Chicago"
+    );
+
+    // 3. /etc/timezone fallback when /etc/localtime is a plain file (not a zoneinfo symlink)
+    const plainLt = path.join(tmpDir, "plain-localtime");
+    const tzFile = path.join(tmpDir, "timezone");
+    fs.writeFileSync(plainLt, "TZif2");
+    fs.writeFileSync(tzFile, "America/Toronto\n");
+    assert.equal(
+      detectHostTimezone({ env: { TZ: "Invalid/Not_A_Zone" }, localtimePath: plainLt, timezoneFilePath: tzFile }),
+      "America/Toronto"
+    );
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

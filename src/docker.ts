@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import type { AgentPaths } from "./store.ts";
 
 export const DEFAULT_DOCKER_IMAGE = process.env.BNK_DOCKER_IMAGE || "bnk-pi-agent";
@@ -75,6 +76,76 @@ function getContainerGroupLabel(name: string): string | null {
   }
 }
 
+function isValidTimeZone(tz: string): boolean {
+  if (!tz) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve the host VM's live IANA timezone (e.g. "America/New_York").
+ * Checks explicit env overrides first, then reads /etc/localtime & /etc/timezone directly
+ * so changes via `timedatectl` take effect even when Bun/systemd starts without TZ set.
+ */
+export function detectHostTimezone(opts?: {
+  env?: NodeJS.ProcessEnv;
+  localtimePath?: string;
+  timezoneFilePath?: string;
+}): string {
+  const env = opts?.env ?? process.env;
+  for (const raw of [env.BNK_TIMEZONE, env.TZ]) {
+    const candidate = raw?.trim().replace(/^:/, "");
+    if (candidate && isValidTimeZone(candidate)) return candidate;
+  }
+
+  const localtimePath = opts?.localtimePath ?? "/etc/localtime";
+  try {
+    const resolved = fs.realpathSync(localtimePath);
+    const marker = "/zoneinfo/";
+    const idx = resolved.indexOf(marker);
+    if (idx !== -1) {
+      const candidate = resolved
+        .slice(idx + marker.length)
+        .replace(/^(?:posix|right)\//, "")
+        .trim();
+      if (isValidTimeZone(candidate)) return candidate;
+    }
+  } catch {
+    // /etc/localtime missing or not a zoneinfo symlink
+  }
+
+  const timezoneFilePath = opts?.timezoneFilePath ?? "/etc/timezone";
+  try {
+    const candidate = fs.readFileSync(timezoneFilePath, "utf8").trim();
+    if (isValidTimeZone(candidate)) return candidate;
+  } catch {
+    // /etc/timezone absent
+  }
+
+  const intlTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return intlTz && isValidTimeZone(intlTz) ? intlTz : "UTC";
+}
+
+function getContainerTimezoneLabel(name: string): string | null {
+  try {
+    return execFileSync(
+      "docker",
+      ["inspect", "-f", '{{index .Config.Labels "bnk.tz"}}', name],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 3000,
+      }
+    ).trim();
+  } catch {
+    return null;
+  }
+}
+
 function getContainerHasInit(name: string): boolean | null {
   try {
     const out = execFileSync("docker", ["inspect", "-f", "{{.HostConfig.Init}}", name], {
@@ -137,15 +208,22 @@ export function ensureContainerRunning(
   const state = getContainerState(agentId);
   const sortedGroups = [...new Set(groupIds)].sort();
   const desiredLabel = sortedGroups.join(",");
+  const hostTz = detectHostTimezone();
+  const browserTz =
+    process.env.BNK_BROWSER_TIMEZONE && isValidTimeZone(process.env.BNK_BROWSER_TIMEZONE.trim())
+      ? process.env.BNK_BROWSER_TIMEZONE.trim()
+      : hostTz;
 
   if (state !== "missing") {
     const existingLabel = getContainerGroupLabel(name);
+    const existingTz = getContainerTimezoneLabel(name);
     const hasInit = getContainerHasInit(name);
     if (
       (existingLabel !== null && existingLabel !== desiredLabel) ||
+      (existingTz !== null && existingTz !== hostTz) ||
       hasInit === false
     ) {
-      // Group memberships changed or legacy container lacks --init zombie reaper:
+      // Group memberships changed, VM timezone changed, or legacy container lacks --init:
       // recreate cleanly. Private /workspace, /pi-agent, /pi-sessions, and crontab persist.
       removeContainer(agentId);
     } else if (state === "running") {
@@ -163,6 +241,13 @@ export function ensureContainerRunning(
   for (const gid of sortedGroups) {
     const vol = ensureGroupVolume(gid);
     volumeArgs.push("-v", `${vol}:/groups/${gid}`);
+  }
+  const tzMountArgs: string[] = [];
+  if (fs.existsSync("/etc/localtime")) {
+    tzMountArgs.push("-v", "/etc/localtime:/etc/localtime:ro");
+  }
+  if (fs.existsSync("/etc/timezone")) {
+    tzMountArgs.push("-v", "/etc/timezone:/etc/timezone:ro");
   }
 
   execFileSync(
@@ -195,9 +280,12 @@ export function ensureContainerRunning(
       "no-new-privileges:true",
       "--add-host",
       "host.docker.internal:host-gateway",
-      // Browser timezone should match the VM's real location/IP, not the container's UTC.
+      // Match the host VM's timezone across shell, Node/Pi, cron, and Chrome.
       "-e",
-      `BNK_BROWSER_TIMEZONE=${process.env.BNK_BROWSER_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone}`,
+      `TZ=${hostTz}`,
+      "-e",
+      `BNK_BROWSER_TIMEZONE=${browserTz}`,
+      ...tzMountArgs,
       "-v",
       `${paths.workspace}:/workspace`,
       "-v",
@@ -211,6 +299,8 @@ export function ensureContainerRunning(
       `bnk.agent=${agentId}`,
       "--label",
       `bnk.groups=${desiredLabel}`,
+      "--label",
+      `bnk.tz=${hostTz}`,
       image,
     ],
     {
