@@ -4,7 +4,7 @@ import type { AgentPaths } from "./store.ts";
 export const DEFAULT_DOCKER_IMAGE = process.env.BNK_DOCKER_IMAGE || "bnk-pi-agent";
 const DEFAULT_MEMORY = process.env.BNK_DOCKER_MEMORY || "2g";
 const DEFAULT_CPUS = process.env.BNK_DOCKER_CPUS || "2";
-const DEFAULT_PIDS = process.env.BNK_DOCKER_PIDS_LIMIT || "256";
+const DEFAULT_PIDS = process.env.BNK_DOCKER_PIDS_LIMIT || "1024";
 
 export type ContainerState = "running" | "stopped" | "missing";
 
@@ -75,6 +75,19 @@ function getContainerGroupLabel(name: string): string | null {
   }
 }
 
+function getContainerHasInit(name: string): boolean | null {
+  try {
+    const out = execFileSync("docker", ["inspect", "-f", "{{.HostConfig.Init}}", name], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 3000,
+    }).trim();
+    return out === "true";
+  } catch {
+    return null;
+  }
+}
+
 export function getDockerStatus(image = DEFAULT_DOCKER_IMAGE): {
   available: boolean;
   imageReady: boolean;
@@ -127,9 +140,13 @@ export function ensureContainerRunning(
 
   if (state !== "missing") {
     const existingLabel = getContainerGroupLabel(name);
-    if (existingLabel !== null && existingLabel !== desiredLabel) {
-      // Group memberships changed: recreate container cleanly so Docker mounts match.
-      // Private /workspace, /pi-agent, /pi-sessions, and crontab all persist automatically.
+    const hasInit = getContainerHasInit(name);
+    if (
+      (existingLabel !== null && existingLabel !== desiredLabel) ||
+      hasInit === false
+    ) {
+      // Group memberships changed or legacy container lacks --init zombie reaper:
+      // recreate cleanly. Private /workspace, /pi-agent, /pi-sessions, and crontab persist.
       removeContainer(agentId);
     } else if (state === "running") {
       return name;
@@ -153,6 +170,7 @@ export function ensureContainerRunning(
     [
       "run",
       "-d",
+      "--init",
       "--name",
       name,
       "--restart",
