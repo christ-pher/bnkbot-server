@@ -958,7 +958,7 @@ class AgentProcess {
     source: "cron" | "task" | "wake";
     timeoutMs?: number;
   }): Promise<string> {
-    const defaultTimeout = Number(process.env.BNK_RUN_TIMEOUT_MS) || 900_000;
+    const defaultTimeout = Number(process.env.BNK_RUN_TIMEOUT_MS) || 2_700_000;
     const timeoutMs = opts.timeoutMs ?? defaultTimeout;
 
     const run = async (): Promise<string> => {

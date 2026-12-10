@@ -414,14 +414,24 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     }
   >();
 
-  const pushToDevices = (
+  const activePromptWaiters = new Map<string, number>();
+  const incPromptWaiter = (agentId: string) => {
+    activePromptWaiters.set(agentId, (activePromptWaiters.get(agentId) || 0) + 1);
+  };
+  const decPromptWaiter = (agentId: string) => {
+    const next = (activePromptWaiters.get(agentId) || 0) - 1;
+    if (next <= 0) activePromptWaiters.delete(agentId);
+    else activePromptWaiters.set(agentId, next);
+  };
+
+  const pushToDevices = async (
     title: string,
     body: string,
     data: Record<string, unknown>,
     sender?: PushSenderMeta,
     threadId?: string
-  ) =>
-    sendPushNotifications({
+  ) => {
+    const res = await sendPushNotifications({
       tokens: store.getPushTokens(),
       title,
       body,
@@ -432,6 +442,11 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       relayToken: pushRelayToken || undefined,
       onUnregistered: (tok) => store.removePushToken(tok),
     });
+    if (res.failed > 0 && res.delivered === 0 && res.lastError) {
+      console.error(`[push] delivery failed (${title}): ${res.lastError}`);
+    }
+    return res;
+  };
 
   const agentSenderMeta = (agentId?: string): PushSenderMeta | undefined => {
     if (!agentId) return undefined;
@@ -463,19 +478,19 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         ws.send(serialized);
       }
     }
-    // Push once when a chat turn finishes (not on intermediate tool turns, and regardless of
-    // zombie backgrounded WS sockets — the mobile app suppresses banners for the chat already on screen).
+    // Push once when a turn finishes: always for chat turns, and as a safety net for
+    // long-running cron/task/wake turns whose promptAndWait waiter already timed out.
     if (
       event.type === "run_settled" &&
       !event.aborted &&
-      event.source === "chat" &&
-      event.finalText?.trim()
+      event.finalText?.trim() &&
+      (event.source === "chat" || !activePromptWaiters.has(event.agentId))
     ) {
       const agent = store.getAgent(event.agentId);
       void pushToDevices(
         agent?.name || "BNKBot",
         event.finalText.trim(),
-        { agentId: event.agentId, type: "chat_reply" },
+        { agentId: event.agentId, type: event.source === "chat" ? "chat_reply" : `agent_${event.source || "reply"}` },
         agentSenderMeta(event.agentId),
         `agent:${event.agentId}`
       );
@@ -718,6 +733,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     if (!agent) return;
 
     runningCrons.add(cronId);
+    incPromptWaiter(cron.agentId);
     const startedAt = new Date().toISOString();
     try {
       const output = await runtime.promptAndWait(cron.agentId, {
@@ -755,6 +771,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         broadcast({ type: "cron_updated", cron: updated });
       }
     } finally {
+      decPromptWaiter(cron.agentId);
       runningCrons.delete(cronId);
     }
   }
@@ -766,6 +783,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     if (!agent) return;
 
     runningTasks.add(taskId);
+    incPromptWaiter(task.agentId);
     const started = store.updateTask(taskId, { status: "running" });
     if (started) broadcast({ type: "task_updated", task: started });
 
@@ -795,6 +813,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       });
       if (failed) broadcast({ type: "task_updated", task: failed });
     } finally {
+      decPromptWaiter(task.agentId);
       runningTasks.delete(taskId);
     }
   }
@@ -1999,6 +2018,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
           wakeCooldowns.set(cooldownKey, now);
           const wakePrompt = `[Automation: ${label}]\n${message}`;
+          incPromptWaiter(agentId);
           void runtime
             .promptAndWait(agentId, {
               message: wakePrompt,
@@ -2018,6 +2038,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             })
             .catch(() => {
               // Errors during agent turns are already surfaced in chat by PiRuntimeManager.
+            })
+            .finally(() => {
+              decPromptWaiter(agentId);
             });
 
           sendJson(res, 202, {
