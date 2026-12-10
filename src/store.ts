@@ -544,15 +544,16 @@ export default function (pi: ExtensionAPI) {
     name: "bnk_credentials",
     label: "Secure Credential Vault",
     description:
-      "Securely list, request (via a private iOS modal — NEVER stored in chat), generate (host-generated random password for creating a brand-new site account — ONLY after asking the user first if they already have an account and getting confirmation to create one; requires domain + email/username, never overwrites existing keys, password never exposed to chat), or run commands using stored credentials injected only as ephemeral env vars with automatic output redaction.",
+      "Securely list, request (via a private iOS modal — NEVER stored in chat), generate (host-generated random password for creating a brand-new site account — ONLY after asking the user first if they already have an account and getting confirmation to create one; requires domain + email/username, never overwrites existing keys, password never exposed to chat), browser_fill (type vault fields directly into live bnk_browser form refs with strict host-enforced domain locking and zero shell/script access — REQUIRED for all website logins), or run commands with API tokens/keys injected as ephemeral env vars with automatic output redaction.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("list"),
         Type.Literal("request"),
         Type.Literal("generate"),
+        Type.Literal("browser_fill"),
         Type.Literal("run"),
       ]),
-      key: Type.Optional(Type.String({ description: "For request/generate: unique lowercase slug, e.g. greenhouse_jobs, acme_portal" })),
+      key: Type.Optional(Type.String({ description: "For request/generate/browser_fill: lowercase slug, e.g. greenhouse_jobs, acme_portal" })),
       label: Type.Optional(Type.String({ description: "For request/generate: human label shown in vault (required for generate)" })),
       service: Type.Optional(Type.String({ description: "For request/generate: website domain/URL e.g. greenhouse.io (REQUIRED for generate — enforces browser domain-locking)" })),
       email: Type.Optional(Type.String({ description: "For generate: account email address (email or username required)" })),
@@ -561,6 +562,19 @@ export default function (pi: ExtensionAPI) {
       includeSymbols: Type.Optional(Type.Boolean({ description: "For generate: include symbols !@#%^&*-_=+ (default true)" })),
       extraFields: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "For generate: optional non-secret metadata fields (e.g. phone, recovery_email)" })),
       reason: Type.Optional(Type.String({ description: "For request: why the agent needs this credential" })),
+      steps: Type.Optional(
+        Type.Array(
+          Type.Object({
+            target: Type.String({ description: "Live bnk_browser element ref (e.g. 'e7', 'f1e3') or selector" }),
+            field: Type.String({ description: "Vault field name to type (e.g. 'email', 'username', 'password')" }),
+            submit: Type.Optional(Type.Boolean({ description: "Press Enter after typing this field" })),
+            fast: Type.Optional(Type.Boolean()),
+            append: Type.Optional(Type.Boolean()),
+          }),
+          { description: "For browser_fill: 1-10 live browser fields to fill directly from the vault (strictly domain-locked)" }
+        )
+      ),
+      session: Type.Optional(Type.String({ description: "For browser_fill: optional bnk_browser session name (default 'default')" })),
       fields: Type.Optional(
         Type.Array(
           Type.Object({
@@ -639,9 +653,33 @@ export default function (pi: ExtensionAPI) {
           content: [
             {
               type: "text",
-              text: \`Host generated a strong password and saved credential '\${c.key}' ("\${c.label}") in your encrypted vault (domain-locked to: \${(c.allowedDomains || []).join(", ")}). Env vars available via action="run": \${(c.envVars || []).join(", ")}. The user can reveal/copy it anytime via Face ID in the Agent Inspector.\`,
+              text: \`Host generated a strong password and saved credential '\${c.key}' ("\${c.label}") in your encrypted vault (browser-only, domain-locked to: \${(c.allowedDomains || []).join(", ")}; fields: \${(c.fields || []).join(", ")}). Use bnk_credentials(action="browser_fill", key="\${c.key}", steps=[{target:"e7", field:"email"}, {target:"e9", field:"password"}]) to fill the live signup/login form. The user can reveal/copy it anytime via Face ID in the Agent Inspector.\`,
             },
           ],
+          details: data,
+        };
+      }
+      if (params.action === "browser_fill") {
+        if (!params.key || !params.steps || params.steps.length === 0) {
+          return {
+            content: [{ type: "text", text: "key and steps are required for action='browser_fill'." }],
+            details: {},
+          };
+        }
+        const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/credentials/browser-fill\`, {
+          method: "POST",
+          body: JSON.stringify({
+            key: params.key,
+            steps: params.steps,
+            ...(params.session ? { session: params.session } : {}),
+            ...(params.timeoutMs ? { timeoutMs: params.timeoutMs } : {}),
+          }),
+        });
+        const summary = (data.results || [])
+          .map((r: { step: number; target: string; field: string; ok: boolean }) => \`\${r.ok ? "✓" : "✗"} \${r.step}. \${r.field} -> \${r.target}\`)
+          .join("\\n");
+        return {
+          content: [{ type: "text", text: [summary, data.lastOutput].filter(Boolean).join("\\n\\n") }],
           details: data,
         };
       }

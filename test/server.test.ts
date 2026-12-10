@@ -1646,14 +1646,37 @@ test("bnk_browser Pi extension executes open, forms, batch, select, and vision l
   }
 });
 
-test("host-side credential generate requires domain+email, blocks overwrites/reveal for agents, redacts secrets, and allows admin reveal", async () => {
+test("host-side credential generate requires domain+email, blocks overwrites/reveal/script-bypass, and enforces shell-free browser-fill", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-cred-gen-test-"));
+  const mockBrowse = path.join(tmpDir, "mock-bnk-browse");
+  const mockLog = path.join(tmpDir, "browse-calls.jsonl");
+  fs.writeFileSync(
+    mockBrowse,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const envIdx = args.indexOf("--env");
+const envName = envIdx !== -1 ? args[envIdx + 1] : "";
+const credEnvKeys = Object.keys(process.env).filter((k) => k.startsWith("CRED_")).sort();
+fs.appendFileSync(${JSON.stringify(mockLog)}, JSON.stringify({
+  args,
+  envName,
+  hasValue: Boolean(envName && process.env[envName]),
+  domains: process.env.CRED_ACME_JOBS_ALLOWED_DOMAINS || "",
+  credEnvKeys,
+}) + "\\n");
+console.log("ok: typed " + (process.env[envName] || "") + " into " + args[1]);
+`,
+    { encoding: "utf8", mode: 0o755 }
+  );
+
   const app = createBnkServer({
     host: "127.0.0.1",
     port: 0,
     dataDir: tmpDir,
     authToken: "admin-gen-token",
     defaultRuntime: "host",
+    bnkBrowseBin: mockBrowse,
   });
   const srvAddr = await app.start();
   const base = `http://127.0.0.1:${srvAddr.port}`;
@@ -1783,22 +1806,144 @@ test("host-side credential generate requires domain+email, blocks overwrites/rev
     assert.ok(/[a-z]/.test(pw) && /[A-Z]/.test(pw) && /[0-9]/.test(pw) && /[!@#%^&*\-_=+]/.test(pw));
     assert.equal(genText.includes(pw), false);
 
-    // 6. Agent A runs with generated credential -> gets domain-lock env var & values are redacted from stdout
-    const runRes = await fetch(`${base}/api/agents/${agentA.id}/credentials/run`, {
+    // 6. Script/shell bypass attempts are HARD-BLOCKED (403) for host-generated AND manual website password logins
+    const bypassRun = await fetch(`${base}/api/agents/${agentA.id}/credentials/run`, {
       method: "POST",
       headers: headersA,
       body: JSON.stringify({
         keys: ["acme_jobs"],
-        command: `node -e 'console.log("DOM=" + process.env.CRED_ACME_JOBS_ALLOWED_DOMAINS, "EMAIL_MATCH=" + (process.env.CRED_ACME_JOBS_EMAIL === "chris@example.com"), "PW=" + process.env.CRED_ACME_JOBS_PASSWORD)'`,
+        command: `node -e 'console.log(process.env.CRED_ACME_JOBS_PASSWORD)'`,
       }),
     });
-    assert.equal(runRes.status, 200);
-    const runJson = (await runRes.json()) as { exitCode: number; stdout: string };
-    assert.equal(runJson.exitCode, 0);
-    assert.ok(runJson.stdout.includes("DOM=boards.greenhouse.io"));
-    assert.ok(runJson.stdout.includes("EMAIL_MATCH=true"));
-    assert.equal(runJson.stdout.includes(pw), false);
-    assert.ok(runJson.stdout.includes("[REDACTED]"));
+    assert.equal(bypassRun.status, 403);
+    const bypassJson = (await bypassRun.json()) as { error: string };
+    assert.ok(bypassJson.error.includes("browser_fill"));
+
+    // Manual admin-saved website password login (service domain + password field) is ALSO browser-only (403 on run)
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentA.id}/credentials`, {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            key: "linkedin",
+            label: "LinkedIn",
+            service: "linkedin.com",
+            fields: { email: "chris@example.com", password: "ManualSitePassword!99" },
+          }),
+        })
+      ).status,
+      201
+    );
+    const manualBypass = await fetch(`${base}/api/agents/${agentA.id}/credentials/run`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({ keys: ["linkedin"], command: "python3 sneaky.py" }),
+    });
+    assert.equal(manualBypass.status, 403);
+
+    // Non-password API token STILL works in credentials/run, EXCEPT bnk-browse run script smuggling is blocked (403)
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentA.id}/credentials`, {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            key: "proxmox_api",
+            label: "Proxmox API",
+            service: "pve.local",
+            fields: { token: "pve_secret_token_999" },
+          }),
+        })
+      ).status,
+      201
+    );
+    const apiOk = await fetch(`${base}/api/agents/${agentA.id}/credentials/run`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        keys: ["proxmox_api"],
+        command: `node -e 'console.log("TOK_OK=" + (process.env.CRED_PROXMOX_API_TOKEN === "pve_secret_token_999"), process.env.CRED_PROXMOX_API_TOKEN)'`,
+      }),
+    });
+    assert.equal(apiOk.status, 200);
+    const apiOkJson = (await apiOk.json()) as { stdout: string };
+    assert.ok(apiOkJson.stdout.includes("TOK_OK=true"));
+    assert.equal(apiOkJson.stdout.includes("pve_secret_token_999"), false);
+
+    const apiBrowseRunBlocked = await fetch(`${base}/api/agents/${agentA.id}/credentials/run`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        keys: ["proxmox_api"],
+        command: "bnk-browse run /workspace/bypass.mjs",
+      }),
+    });
+    assert.equal(apiBrowseRunBlocked.status, 403);
+
+    // 7. Shell-free browser-fill invokes bnk-browse directly with ONLY the step's field + ALLOWED_DOMAINS, redacts output, and blocks flag injection/cross-agent
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentA.id}/credentials/browser-fill`, {
+          method: "POST",
+          headers: headersA,
+          body: JSON.stringify({
+            key: "acme_jobs",
+            steps: [{ target: "--flag-injection", field: "password" }],
+          }),
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentB.id}/credentials/browser-fill`, {
+          method: "POST",
+          headers: headersA,
+          body: JSON.stringify({
+            key: "acme_jobs",
+            steps: [{ target: "e7", field: "email" }],
+          }),
+        })
+      ).status,
+      403
+    );
+
+    const fillRes = await fetch(`${base}/api/agents/${agentA.id}/credentials/browser-fill`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        key: "acme_jobs",
+        steps: [
+          { target: "e7", field: "email" },
+          { target: "e9", field: "password", submit: true },
+        ],
+      }),
+    });
+    assert.equal(fillRes.status, 200);
+    const fillJson = (await fillRes.json()) as {
+      ok: boolean;
+      lastOutput: string;
+      results: Array<{ step: number; ok: boolean; output: string }>;
+    };
+    assert.equal(fillJson.ok, true);
+    assert.equal(fillJson.results.length, 2);
+    assert.equal(fillJson.lastOutput.includes(pw), false);
+    assert.ok(fillJson.lastOutput.includes("[REDACTED]"));
+
+    const calls = fs
+      .readFileSync(mockLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { args: string[]; domains: string; credEnvKeys: string[]; hasValue: boolean });
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].args, ["type", "e7", "--env", "CRED_ACME_JOBS_EMAIL", "--no-snapshot"]);
+    assert.equal(calls[0].domains, "boards.greenhouse.io");
+    assert.deepEqual(calls[0].credEnvKeys, ["CRED_ACME_JOBS_ALLOWED_DOMAINS", "CRED_ACME_JOBS_EMAIL"]);
+    assert.deepEqual(calls[1].args, ["type", "e9", "--env", "CRED_ACME_JOBS_PASSWORD", "--submit"]);
+    assert.equal(calls[1].domains, "boards.greenhouse.io");
+    assert.deepEqual(calls[1].credEnvKeys, ["CRED_ACME_JOBS_ALLOWED_DOMAINS", "CRED_ACME_JOBS_PASSWORD"]);
+    assert.equal(calls[1].hasValue, true);
   } finally {
     await app.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

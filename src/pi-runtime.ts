@@ -1087,6 +1087,80 @@ class AgentProcess {
     return this.refreshContextStats();
   }
 
+  async execBinaryWithEnv(
+    bin: string,
+    binArgs: string[],
+    envVars: Record<string, string>,
+    timeoutMs = 60_000
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const agent = this.store.getAgent(this.agentId);
+    if (!agent) throw new Error(`Agent not found: ${this.agentId}`);
+    const paths = this.store.ensureAgentFilesystem(agent);
+
+    return new Promise((resolve, reject) => {
+      let child: ChildProcessWithoutNullStreams;
+      if (agent.runtime === "docker") {
+        const containerName = ensureContainerRunning(
+          agent.id,
+          paths,
+          undefined,
+          this.store.getAgentGroupIds(agent.id)
+        );
+        const args = ["exec", "-i", "-w", "/workspace"];
+        for (const k of Object.keys(envVars)) {
+          args.push("-e", k);
+        }
+        args.push(containerName, bin, ...binArgs);
+        child = spawn("docker", args, {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, ...envVars },
+        });
+      } else {
+        child = spawn(bin, binArgs, {
+          cwd: paths.workspace,
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, ...envVars },
+        });
+      }
+      child.stdin.end();
+
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        resolve({ exitCode: 124, stdout, stderr: `${stderr}\nCommand timed out after ${timeoutMs}ms`.trim() });
+      }, timeoutMs);
+
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (d: string) => {
+        if (stdout.length < 64_000) stdout += d;
+      });
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (d: string) => {
+        if (stderr.length < 32_000) stderr += d;
+      });
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ exitCode: code ?? 1, stdout, stderr });
+      });
+    });
+  }
+
   async execWithEnv(
     command: string,
     envVars: Record<string, string>,
@@ -1293,6 +1367,16 @@ export class PiRuntimeManager {
 
   execWithEnv(agentId: string, command: string, envVars: Record<string, string>, timeoutMs?: number) {
     return this.getOrCreate(agentId).execWithEnv(command, envVars, timeoutMs);
+  }
+
+  execBinaryWithEnv(
+    agentId: string,
+    bin: string,
+    binArgs: string[],
+    envVars: Record<string, string>,
+    timeoutMs?: number
+  ) {
+    return this.getOrCreate(agentId).execBinaryWithEnv(bin, binArgs, envVars, timeoutMs);
   }
 
   prompt(

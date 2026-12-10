@@ -7,6 +7,7 @@ export interface StoredCredential {
   label: string;
   service?: string;
   fields: Record<string, string>;
+  browserOnly?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -16,8 +17,23 @@ export interface CredentialMeta {
   label: string;
   service?: string;
   fields: string[];
+  browserOnly?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * Returns true if this credential is a browser website login that must NEVER be exposed
+ * to arbitrary shell commands or scripts (must use host-enforced browser_fill instead).
+ * - Explicitly flagged `browserOnly: true` (always set on host-generated account creds)
+ * - Or any domain-locked credential containing a `password` field (unless admin explicitly set `browserOnly: false`).
+ */
+export function isBrowserOnlyCredential(cred: StoredCredential): boolean {
+  if (cred.browserOnly === true) return true;
+  if (cred.browserOnly === false) return false;
+  const hasDomain = extractAllowedDomains(cred.service).length > 0;
+  const hasPassword = Object.keys(cred.fields || {}).some((f) => f === "password");
+  return hasDomain && hasPassword;
 }
 
 interface EncryptedEnvelope {
@@ -177,6 +193,7 @@ export class CredentialVault {
       label: c.label,
       service: c.service,
       fields: Object.keys(c.fields),
+      browserOnly: isBrowserOnlyCredential(c),
       createdAt: c.createdAt,
       updatedAt: c.updatedAt,
     }));
@@ -335,6 +352,7 @@ export class CredentialVault {
       label,
       service,
       fields,
+      browserOnly: true,
       createdAt: now,
       updatedAt: now,
     };
@@ -348,6 +366,7 @@ export class CredentialVault {
       label: next.label,
       service: next.service,
       fields: Object.keys(next.fields),
+      browserOnly: true,
       allowedDomains,
       envVars,
       createdAt: next.createdAt,
@@ -361,13 +380,22 @@ export class CredentialVault {
    */
   resolveForExec(
     agentId: string,
-    keys: string[]
-  ): { envVars: Record<string, string>; secretValues: string[]; missing: string[] } {
+    keys: string[],
+    opts?: { allowBrowserOnly?: boolean }
+  ): {
+    envVars: Record<string, string>;
+    secretValues: string[];
+    missing: string[];
+    blockedBrowserOnly: Array<{ key: string; allowedDomains: string[] }>;
+    hasDomainLocked: boolean;
+  } {
     const list = this.loadAll(agentId);
     const byKey = new Map(list.map((c) => [c.key, c]));
     const envVars: Record<string, string> = {};
     const secretValues: string[] = [];
     const missing: string[] = [];
+    const blockedBrowserOnly: Array<{ key: string; allowedDomains: string[] }> = [];
+    let hasDomainLocked = false;
 
     for (const raw of keys) {
       let k: string;
@@ -382,6 +410,12 @@ export class CredentialVault {
         missing.push(k);
         continue;
       }
+      const allowedDomains = extractAllowedDomains(cred.service);
+      if (allowedDomains.length > 0) hasDomainLocked = true;
+      if (!opts?.allowBrowserOnly && isBrowserOnlyCredential(cred)) {
+        blockedBrowserOnly.push({ key: k, allowedDomains });
+        continue;
+      }
       const upperKey = k.toUpperCase();
       const entries = Object.entries(cred.fields);
       for (const [fieldName, val] of entries) {
@@ -392,13 +426,12 @@ export class CredentialVault {
       if (entries.length === 1) {
         envVars[`CRED_${upperKey}`] = entries[0][1];
       }
-      const allowedDomains = extractAllowedDomains(cred.service);
       if (allowedDomains.length > 0) {
         envVars[`CRED_${upperKey}_ALLOWED_DOMAINS`] = allowedDomains.join(",");
       }
     }
 
-    return { envVars, secretValues, missing };
+    return { envVars, secretValues, missing, blockedBrowserOnly, hasDomainLocked };
   }
 }
 

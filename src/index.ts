@@ -58,6 +58,7 @@ export interface BnkServerOptions {
   pushRelayUrl?: string;
   pushRelayToken?: string;
   updateScriptPath?: string;
+  bnkBrowseBin?: string;
 }
 
 interface ServerUpdateStatus {
@@ -263,6 +264,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   const pushRelayUrl = (opts.pushRelayUrl ?? process.env.BNK_PUSH_RELAY_URL ?? "").trim();
   const pushRelayToken = (opts.pushRelayToken ?? process.env.BNK_PUSH_RELAY_TOKEN ?? "").trim();
   const updateScriptPath = opts.updateScriptPath ?? path.resolve(__dirname, "../update.sh");
+  const bnkBrowseBin = opts.bnkBrowseBin ?? "/usr/local/bin/bnk-browse";
   const updateStatusFile = path.join(dataDir, "update-status.json");
   const updateLogFile = path.join(dataDir, "update.log");
 
@@ -594,6 +596,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       if (
         (rest === "credentials/request" ||
           rest === "credentials/generate" ||
+          rest === "credentials/browser-fill" ||
           rest === "credentials/run" ||
           rest === "brain/query" ||
           rest === "brain/write" ||
@@ -1705,6 +1708,123 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           return;
         }
 
+        if (subOp === "browser-fill" && method === "POST") {
+          const body = await readJsonBody(req);
+          const key = typeof body.key === "string" ? body.key.trim() : "";
+          const rawSteps = Array.isArray(body.steps) ? body.steps : [];
+          const session = typeof body.session === "string" ? body.session.trim() : "";
+          const timeoutMs =
+            typeof body.timeoutMs === "number"
+              ? Math.max(2000, Math.min(60_000, body.timeoutMs))
+              : 30_000;
+
+          if (!key || rawSteps.length === 0) {
+            sendJson(res, 400, { error: "key and a non-empty steps array are required" });
+            return;
+          }
+          if (rawSteps.length > 10) {
+            sendJson(res, 400, { error: "browser-fill supports at most 10 steps per call" });
+            return;
+          }
+          if (session && !/^[a-zA-Z0-9._-]{1,48}$/.test(session)) {
+            sendJson(res, 400, { error: "Invalid session name" });
+            return;
+          }
+
+          const resolved = vault.resolveForExec(agentId, [key], { allowBrowserOnly: true });
+          if (resolved.missing.length > 0) {
+            sendJson(res, 404, {
+              error: `Stored credential "${key}" not found. Check bnk_credentials(action="list") first.`,
+            });
+            return;
+          }
+          const normalizedKey = key.trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 48);
+          const upperKey = normalizedKey.toUpperCase();
+          const domainsVar = `CRED_${upperKey}_ALLOWED_DOMAINS`;
+
+          // Validate all steps before executing any
+          const parsedSteps: Array<{
+            target: string;
+            field: string;
+            envVar: string;
+            submit: boolean;
+            fast: boolean;
+            append: boolean;
+          }> = [];
+          for (let i = 0; i < rawSteps.length; i++) {
+            const st = rawSteps[i] as Record<string, unknown>;
+            const target = typeof st?.target === "string" ? st.target.trim() : "";
+            const rawField = typeof st?.field === "string" ? st.field.trim().toLowerCase() : "";
+            if (!target || target.startsWith("-") || /[\r\n\0]/.test(target)) {
+              sendJson(res, 400, { error: `Step ${i + 1}: invalid target "${target}"` });
+              return;
+            }
+            if (!rawField || !/^[a-z0-9_]+$/.test(rawField)) {
+              sendJson(res, 400, { error: `Step ${i + 1}: invalid field name "${rawField}"` });
+              return;
+            }
+            const envVar = `CRED_${upperKey}_${rawField.toUpperCase()}`;
+            if (resolved.envVars[envVar] === undefined) {
+              const avail = Object.keys(resolved.envVars)
+                .filter((k) => k.startsWith(`CRED_${upperKey}_`) && k !== domainsVar)
+                .map((k) => k.slice(`CRED_${upperKey}_`.length).toLowerCase());
+              sendJson(res, 400, {
+                error: `Step ${i + 1}: field "${rawField}" not found in credential "${normalizedKey}" (available: ${avail.join(", ")})`,
+              });
+              return;
+            }
+            parsedSteps.push({
+              target,
+              field: rawField,
+              envVar,
+              submit: st.submit === true,
+              fast: st.fast === true,
+              append: st.append === true,
+            });
+          }
+
+          const results: Array<{ step: number; target: string; field: string; ok: boolean; output: string }> = [];
+          let lastOutput = "";
+          let allOk = true;
+
+          for (let i = 0; i < parsedSteps.length; i++) {
+            const st = parsedSteps[i];
+            const isLast = i === parsedSteps.length - 1;
+            const args = ["type", st.target, "--env", st.envVar];
+            if (st.submit) args.push("--submit");
+            if (st.fast) args.push("--fast");
+            if (st.append) args.push("--append");
+            if (!isLast) args.push("--no-snapshot");
+            if (session) args.push("--session", session);
+
+            // Inject ONLY this single field + the domain-lock allowlist directly into bnk-browse (no shell, no scripts)
+            const stepEnv: Record<string, string> = {
+              [st.envVar]: resolved.envVars[st.envVar],
+              ...(resolved.envVars[domainsVar] ? { [domainsVar]: resolved.envVars[domainsVar] } : {}),
+            };
+            const execRes = await runtime.execBinaryWithEnv(agentId, bnkBrowseBin, args, stepEnv, timeoutMs);
+            const combinedOut = redactSecrets(
+              [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim(),
+              resolved.secretValues
+            );
+            lastOutput = combinedOut;
+            const ok = execRes.exitCode === 0;
+            results.push({ step: i + 1, target: st.target, field: st.field, ok, output: combinedOut });
+            if (!ok) {
+              allOk = false;
+              break;
+            }
+          }
+
+          sendJson(res, allOk ? 200 : 403, {
+            ok: allOk,
+            key: normalizedKey,
+            results,
+            lastOutput,
+          });
+          return;
+        }
+
         if (subOp === "run" && method === "POST") {
           const body = await readJsonBody(req);
           const keys = Array.isArray(body.keys) ? body.keys.map(String) : [];
@@ -1721,6 +1841,21 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           if (resolved.missing.length > 0) {
             sendJson(res, 404, {
               error: `Stored credential(s) not found: ${resolved.missing.join(", ")}. Request them via bnk_credentials(action="request") first.`,
+            });
+            return;
+          }
+          if (resolved.blockedBrowserOnly.length > 0) {
+            const detail = resolved.blockedBrowserOnly
+              .map((b) => `${b.key} (${b.allowedDomains.join(", ") || "browser-only"})`)
+              .join(", ");
+            sendJson(res, 403, {
+              error: `Refused: ${detail} is a domain-locked browser login and CANNOT be injected into shell commands or scripts. Use bnk_credentials(action="browser_fill", key=..., steps=[...]) instead so domain verification is strictly enforced.`,
+            });
+            return;
+          }
+          if (resolved.hasDomainLocked && /\bbnk-browse\s+run\b|launchStealthContext/i.test(command)) {
+            sendJson(res, 403, {
+              error: `Refused: domain-locked credentials cannot be passed into custom browser scripts. Use bnk_credentials(action="browser_fill", key=..., steps=[...]) instead.`,
             });
             return;
           }

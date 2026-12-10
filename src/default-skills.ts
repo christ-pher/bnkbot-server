@@ -160,10 +160,19 @@ Use the first-class **\`bnk_browser\`** tool directly — it talks to the persis
 - **Parallel / cron isolation:** Pass \`session: "my-job"\` to keep separate tabs without moving the main \`default\` tab.
 
 ## Logging In (Pair with the Encrypted Credential Vault)
-NEVER pass passwords or API tokens into \`bnk_browser\`. For logins:
-1. Open the login page with \`bnk_browser({ "action": "open", "url": "https://site.com/login", "includeForms": true })\` to get the username/password refs.
-2. Check or request the credential via \`bnk_credentials\`, then type it with \`--env\` via \`bnk_credentials(action="run")\` so the secret stays domain-locked and auto-redacted:
-   \`bnk_credentials({ "action": "run", "keys": ["mysite"], "command": "bnk-browse type e7 --env CRED_MYSITE_USERNAME && bnk-browse type e9 --env CRED_MYSITE_PASSWORD --submit" })\`
+NEVER pass passwords or API tokens into \`bnk_browser\`, and NEVER try to inject website login credentials into bash or custom scripts (the host blocks shell/script access for domain-locked browser logins). For logins & signups:
+1. Open the login/signup page with \`bnk_browser({ "action": "open", "url": "https://site.com/login", "includeForms": true })\` to get the email/username/password refs.
+2. Check \`bnk_credentials(action="list")\` (or ask the user to enter/generate credentials via \`bnk_credentials\`), then type them directly with \`browser_fill\` (strictly domain-locked on the host — zero shell/script access):
+   \`\`\`json
+   bnk_credentials({
+     "action": "browser_fill",
+     "key": "mysite",
+     "steps": [
+       { "target": "e7", "field": "email" },
+       { "target": "e9", "field": "password", "submit": true }
+     ]
+   })
+   \`\`\`
 3. Continue right on the logged-in page with \`bnk_browser\`!
 
 ## Handling Warnings & Repeatable Cron Scripts
@@ -223,9 +232,21 @@ Credentials are encrypted at rest on the host VM (AES-256-GCM) and **never** wri
    }
    \`\`\`
    - The **host VM** generates a strong random password, encrypts it in the vault (never overwriting an existing key), and never exposes the password to chat or LLM context.
-   - Fill the signup form via \`action: "run"\` using \`bnk-browse type <ref> --env CRED_<KEY>_EMAIL\` and \`bnk-browse type <ref> --env CRED_<KEY>_PASSWORD\`.
+   - Fill the signup/login form directly via \`action: "browser_fill"\` (domain-locked website logins are **browser-only** and blocked from shell/script \`run\`):
+   \`\`\`json
+   bnk_credentials({
+     "action": "browser_fill",
+     "key": "greenhouse_acme",
+     "steps": [
+       { "target": "e7", "field": "email" },
+       { "target": "e9", "field": "password" },
+       { "target": "e10", "field": "password", "submit": true }
+     ]
+   })
+   \`\`\`
    - Tell the user the vault label so they can Face ID reveal/copy the password into their password manager anytime from the Agent Inspector.
-4. **Run commands with ephemeral env vars (auto-redacted output):**
+4. **Run CLI/API commands with API tokens (\`action: "run"\`):**
+   - For non-browser API tokens/keys (Proxmox, GitHub, Cloudflare, etc.):
    \`bnk_credentials({ "action": "run", "keys": ["proxmox"], "command": "curl -sk -H \\"Authorization: PVEAPIToken=$CRED_PROXMOX_TOKEN_ID=$CRED_PROXMOX_TOKEN_SECRET\\" https://10.0.20.10:8006/api2/json/nodes" })\`
    - Env vars are named \`CRED_<UPPER_KEY>_<UPPER_FIELD>\` (plus shorthand \`CRED_<UPPER_KEY>\` when a credential has only one field).
    - Raw, URL-encoded, and base64 occurrences of secret values in stdout/stderr are automatically masked as \`[REDACTED]\`.
