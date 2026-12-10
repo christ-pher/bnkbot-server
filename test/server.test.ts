@@ -1401,3 +1401,104 @@ test("bnk_send_file delivers workspace files securely and blocks traversal, syml
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("server self-update endpoint enforces admin-only auth, single-flight lock, flags, and token redaction", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-update-test-"));
+  const mockUpdateScript = path.join(tmpDir, "mock-update.sh");
+  fs.writeFileSync(
+    mockUpdateScript,
+    `#!/usr/bin/env bash
+echo "ARGS=$*"
+echo "LEAK_CHECK=admin-update-secret"
+sleep 0.35
+echo "UPDATE_DONE"
+`,
+    { encoding: "utf8", mode: 0o755 }
+  );
+
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "admin-update-secret",
+    defaultRuntime: "host",
+    updateScriptPath: mockUpdateScript,
+  });
+  const srvAddr = await app.start();
+  const base = `http://127.0.0.1:${srvAddr.port}`;
+  const adminHeaders = {
+    authorization: "Bearer admin-update-secret",
+    "content-type": "application/json",
+  };
+
+  try {
+    const agent = app.store.listAgents()[0];
+    const envSh = fs.readFileSync(path.join(app.store.getAgentPaths(agent.id).agentDir, "env.sh"), "utf8");
+    const agentToken = envSh.match(/BNK_SERVER_TOKEN='([^']+)'/)![1];
+    const agentHeaders = {
+      authorization: `Bearer ${agentToken}`,
+      "content-type": "application/json",
+    };
+
+    // Scoped agent token is BLOCKED (403) from server updates and container restart
+    assert.equal((await fetch(`${base}/api/server/update/status`, { headers: agentHeaders })).status, 403);
+    assert.equal(
+      (
+        await fetch(`${base}/api/server/update`, {
+          method: "POST",
+          headers: agentHeaders,
+          body: JSON.stringify({ rebuildContainers: true }),
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${base}/api/agents/${agent.id}/restart`, { method: "POST", headers: agentHeaders })).status,
+      403
+    );
+
+    // Admin triggers update + rebuild containers -> 202
+    const triggerRes = await fetch(`${base}/api/server/update`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ rebuildContainers: true }),
+    });
+    assert.equal(triggerRes.status, 202);
+    const triggerJson = (await triggerRes.json()) as { started: boolean; status: { running: boolean; mode: string } };
+    assert.equal(triggerJson.started, true);
+    assert.equal(triggerJson.status.running, true);
+    assert.equal(triggerJson.status.mode, "bnkbot-update --rebuild-containers");
+
+    // Concurrent trigger immediately rejected with 409 Conflict
+    const dupRes = await fetch(`${base}/api/server/update`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ rebuildContainers: false }),
+    });
+    assert.equal(dupRes.status, 409);
+
+    // Poll until finished
+    type UpdateResp = { status: { running: boolean; ok?: boolean; exitCode?: number } | null; logTail: string };
+    let finalData: UpdateResp | null = null;
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      const stRes = await fetch(`${base}/api/server/update/status`, { headers: adminHeaders });
+      assert.equal(stRes.status, 200);
+      const stJson = (await stRes.json()) as UpdateResp;
+      if (stJson?.status && !stJson.status.running) {
+        finalData = stJson;
+        break;
+      }
+    }
+    assert.ok(finalData && finalData.status);
+    assert.equal(finalData.status.ok, true);
+    assert.equal(finalData.status.exitCode, 0);
+    assert.ok(finalData.logTail.includes("ARGS=--rebuild-containers"));
+    assert.ok(finalData.logTail.includes("UPDATE_DONE"));
+    assert.equal(finalData.logTail.includes("admin-update-secret"), false);
+    assert.ok(finalData.logTail.includes("[REDACTED]"));
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

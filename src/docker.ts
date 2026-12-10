@@ -221,6 +221,16 @@ export function ensureContainerRunning(
   return name;
 }
 
+export function restartContainer(agentId: string): boolean {
+  const name = getContainerName(agentId);
+  if (getContainerState(agentId) === "missing") return false;
+  execFileSync("docker", ["restart", "-t", "5", name], {
+    stdio: ["ignore", "ignore", "pipe"],
+    timeout: 25_000,
+  });
+  return true;
+}
+
 export function removeContainer(agentId: string): void {
   const name = getContainerName(agentId);
   try {

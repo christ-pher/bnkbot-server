@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -57,6 +57,17 @@ export interface BnkServerOptions {
   defaultRuntime?: AgentRuntimeMode;
   pushRelayUrl?: string;
   pushRelayToken?: string;
+  updateScriptPath?: string;
+}
+
+interface ServerUpdateStatus {
+  running: boolean;
+  mode: string;
+  startedAt: string;
+  finishedAt?: string;
+  ok?: boolean;
+  exitCode?: number | null;
+  pid?: number;
 }
 
 function getNetworkAddresses(): { lan: string[]; tailscale: string[] } {
@@ -251,6 +262,131 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   const proxySecret = (process.env.BNK_PROXY_SECRET || crypto.randomBytes(24).toString("hex")).trim();
   const pushRelayUrl = (opts.pushRelayUrl ?? process.env.BNK_PUSH_RELAY_URL ?? "").trim();
   const pushRelayToken = (opts.pushRelayToken ?? process.env.BNK_PUSH_RELAY_TOKEN ?? "").trim();
+  const updateScriptPath = opts.updateScriptPath ?? path.resolve(__dirname, "../update.sh");
+  const updateStatusFile = path.join(dataDir, "update-status.json");
+  const updateLogFile = path.join(dataDir, "update.log");
+
+  function isPidAlive(pid?: number): boolean {
+    if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function readUpdateStatus(): ServerUpdateStatus | null {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(updateStatusFile, "utf8")) as ServerUpdateStatus;
+      if (parsed && parsed.running) {
+        const ageMs = Date.now() - Date.parse(parsed.startedAt || "");
+        const stale = (Number.isFinite(ageMs) && ageMs > 15 * 60_000) || (parsed.pid && !isPidAlive(parsed.pid));
+        if (stale) {
+          return {
+            ...parsed,
+            running: false,
+            ok: false,
+            exitCode: parsed.exitCode ?? null,
+            finishedAt: parsed.finishedAt || new Date().toISOString(),
+          };
+        }
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function readUpdateLogTail(): string {
+    try {
+      const stat = fs.statSync(updateLogFile);
+      const maxBytes = 6144;
+      const start = Math.max(0, stat.size - maxBytes);
+      const len = stat.size - start;
+      if (len <= 0) return "";
+      const fd = fs.openSync(updateLogFile, "r");
+      try {
+        const buf = Buffer.alloc(len);
+        fs.readSync(fd, buf, 0, len, start);
+        let text = buf.toString("utf8");
+        if (authToken) text = text.split(authToken).join("[REDACTED]");
+        if (pushRelayToken) text = text.split(pushRelayToken).join("[REDACTED]");
+        return text;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return "";
+    }
+  }
+
+  function startServerUpdate(reqOpts: { rebuildContainers?: boolean; rebuildImage?: boolean }): ServerUpdateStatus {
+    if (!fs.existsSync(updateScriptPath)) {
+      throw new Error("update.sh not found on server");
+    }
+    const existing = readUpdateStatus();
+    if (existing?.running) {
+      const err = new Error("An update is already in progress");
+      (err as Error & { statusCode?: number }).statusCode = 409;
+      throw err;
+    }
+
+    const flags: string[] = [];
+    if (reqOpts.rebuildImage) flags.push("--rebuild-image");
+    if (reqOpts.rebuildContainers) flags.push("--rebuild-containers");
+    const mode = flags.length ? `bnkbot-update ${flags.join(" ")}` : "bnkbot-update";
+    const startedAt = new Date().toISOString();
+
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(updateLogFile, `==> Triggered ${mode} at ${startedAt}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    const initial: ServerUpdateStatus = { running: true, mode, startedAt };
+    fs.writeFileSync(updateStatusFile, JSON.stringify(initial, null, 2) + "\n", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    // Wrapper writes its own PID, executes update.sh, then atomically records final status.
+    // All user-controlled values are strictly boolean-mapped flags; no user strings interpolated.
+    const wrapper = [
+      'UPDATE_SCRIPT="$1"; STATUS_FILE="$2"; LOG_FILE="$3"; MODE="$4"; STARTED="$5"; shift 5',
+      'TMP_FILE="${STATUS_FILE}.tmp.$$"',
+      'printf \'{"running":true,"mode":"%s","startedAt":"%s","pid":%d}\\n\' "$MODE" "$STARTED" "$$" > "$TMP_FILE" && chmod 600 "$TMP_FILE" && mv "$TMP_FILE" "$STATUS_FILE"',
+      'set +e',
+      'bash "$UPDATE_SCRIPT" "$@" >> "$LOG_FILE" 2>&1',
+      'RC=$?',
+      'FINISHED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
+      'OK="false"; [ "$RC" -eq 0 ] && OK="true"',
+      'printf \'{"running":false,"mode":"%s","startedAt":"%s","finishedAt":"%s","ok":%s,"exitCode":%d}\\n\' "$MODE" "$STARTED" "$FINISHED" "$OK" "$RC" > "$TMP_FILE" && chmod 600 "$TMP_FILE" && mv "$TMP_FILE" "$STATUS_FILE"',
+      'exit "$RC"',
+    ].join("\n");
+
+    const bashArgs = ["-c", wrapper, "bnk-updater", updateScriptPath, updateStatusFile, updateLogFile, mode, startedAt, ...flags];
+    let useSystemdRun = false;
+    if (process.env.INVOCATION_ID && process.platform === "linux") {
+      try {
+        execFileSync("systemd-run", ["--version"], { stdio: "ignore", timeout: 2000 });
+        useSystemdRun = true;
+      } catch {
+        useSystemdRun = false;
+      }
+    }
+
+    const child = useSystemdRun
+      ? spawn(
+          "systemd-run",
+          ["--scope", "--quiet", "--unit", `bnkbot-update-${Date.now()}`, "bash", ...bashArgs],
+          { detached: true, stdio: "ignore" }
+        )
+      : spawn("bash", bashArgs, { detached: true, stdio: "ignore" });
+    child.unref();
+
+    const withPid: ServerUpdateStatus = { ...initial, ...(child.pid ? { pid: child.pid } : {}) };
+    return withPid;
+  }
 
   let actualPort = port;
   const dockerInfo = getDockerStatus();
@@ -843,6 +979,30 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     }
 
     try {
+      // --- VM Server Self-Update (admin only) ---
+      if (pathname === "/api/server/update/status" && method === "GET") {
+        sendJson(res, 200, {
+          status: readUpdateStatus(),
+          logTail: readUpdateLogTail(),
+        });
+        return;
+      }
+
+      if (pathname === "/api/server/update" && method === "POST") {
+        const body = await readJsonBody(req);
+        try {
+          const status = startServerUpdate({
+            rebuildContainers: body.rebuildContainers === true,
+            rebuildImage: body.rebuildImage === true,
+          });
+          sendJson(res, 202, { started: true, status });
+        } catch (err) {
+          const code = (err as Error & { statusCode?: number }).statusCode || 500;
+          sendJson(res, code, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
       // --- Shared User Profile ("About Me" synced to all agents) ---
       if (pathname === "/api/profile" && method === "GET") {
         sendJson(res, 200, { profile: store.getUserProfile() });
@@ -1668,6 +1828,15 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           const deferred = url.searchParams.get("deferred") === "1";
           await runtime.reloadAgent(agentId, deferred);
           sendJson(res, 200, { reloaded: true, deferred });
+          return;
+        }
+
+        if (sub === "restart" && method === "POST") {
+          await runtime.restartContainer(agentId);
+          sendJson(res, 200, {
+            restarted: true,
+            containerState: getContainerState(agentId),
+          });
           return;
         }
 

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { recordEpisode } from "./brain.ts";
-import { ensureContainerRunning, removeContainer } from "./docker.ts";
+import { ensureContainerRunning, removeContainer, restartContainer } from "./docker.ts";
 import type { Store } from "./store.ts";
 import type {
   ChatMessage,
@@ -1367,6 +1367,31 @@ export class PiRuntimeManager {
     }
     if (removeDockerContainer) {
       removeContainer(agentId);
+    }
+  }
+
+  async restartContainer(agentId: string): Promise<void> {
+    const agent = this.store.getAgent(agentId);
+    if (!agent) throw new Error(`Agent not found: ${agentId}`);
+    if (agent.runtime !== "docker") {
+      throw new Error("Agent is not running in Docker mode");
+    }
+    await this.stopAgent(agentId, false);
+    const paths = this.store.ensureAgentFilesystem(agent);
+    this.store.syncAgentPiConfig(agent);
+    writeAgentWakeHelpers({
+      agentDir: paths.agentDir,
+      internalUrl: this.getInternalUrl(true),
+      agentId: agent.id,
+      authToken: this.getAgentToken(agent.id),
+    });
+    // Ensure container exists (and auto-upgrades if lacking --init), then restart it cleanly.
+    const existed = restartContainer(agent.id);
+    if (!existed) {
+      ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id));
+    } else {
+      // Also run ensureContainerRunning in case the restarted container was legacy (no --init / group change)
+      ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id));
     }
   }
 
