@@ -186,6 +186,7 @@ Credentials are encrypted at rest on the host VM (AES-256-GCM) and **never** wri
 ## Hard Rules
 - **NEVER** ask the user to type or paste a password, API key, or secret token into chat.
 - **ALWAYS** check \`bnk_credentials({ "action": "list" })\` first so you don't re-prompt for a credential already in the vault.
+- **ALWAYS** ask the user before signing up for a new account: if a login isn't in the vault, ask whether they already have credentials (so you can send a private \`request\` modal) or want you to create a new account (via \`generate\`). **NEVER** call \`action: "generate"\` or create an account on a site without explicit user confirmation first.
 - **NEVER** write \`$CRED_*\` values into files inside \`/workspace\`.
 - **ALWAYS** set \`service\` to the site's domain (e.g. \`"bestbuy.com"\`, \`"github.com"\`) when requesting website logins — \`bnk-browse\` automatically domain-locks \`--env\` credential typing to that domain (and its subdomains) and refuses to type the secret on lookalike/phishing sites.
 
@@ -209,8 +210,9 @@ Credentials are encrypted at rest on the host VM (AES-256-GCM) and **never** wri
    - If the user cancels the modal, acknowledge cleanly and stop the authenticated step without nagging.
    - Optionally store a non-secret \`credential_ref\` entity in \`brain.db\` linking the service URL to key \`"proxmox"\`.
 3. **Create a new website account with a host-generated password (\`action: "generate"\`):**
-   - Only create an account when the user asks/confirms.
-   - Supply a unique \`key\`, human \`label\`, valid website domain in \`service\` (REQUIRED — enforces browser domain-lock), and the user's \`email\` (and/or \`username\`):
+   - **Ask first, never assume:** If the vault has no login for a site, first ask the user (in chat or via \`ask_user\` with choices like \`["I already have an account", "Create a new account for me", "Skip"]\`) whether they already have credentials or want you to create a new account.
+   - If they already have an account → use \`action: "request"\` (step 2).
+   - ONLY after they explicitly choose to create a new account → call \`action: "generate"\` with a unique \`key\`, human \`label\`, valid website domain in \`service\` (REQUIRED — enforces browser domain-lock), and the user's \`email\` (and/or \`username\`):
    \`\`\`json
    {
      "action": "generate",
