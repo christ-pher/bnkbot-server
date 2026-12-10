@@ -510,6 +510,20 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         groupSenderMeta(event.groupId),
         `group:${event.groupId}`
       );
+    } else if (event.type === "extension_ui_request") {
+      const agent = store.getAgent(event.agentId);
+      const body =
+        [event.request.title, event.request.message]
+          .map((s) => (typeof s === "string" ? s.trim() : ""))
+          .filter(Boolean)
+          .join(" — ") || "Tap to respond.";
+      void pushToDevices(
+        `${agent?.name || "BNKBot"} needs your input`,
+        body,
+        { agentId: event.agentId, requestId: event.request.id, type: "ui_request" },
+        agentSenderMeta(event.agentId),
+        `agent:${event.agentId}`
+      );
     }
   };
 
@@ -534,7 +548,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   const runtime = new PiRuntimeManager({
     store,
     emit: broadcast,
-    hasConnectedClients: () => clients.size > 0,
+    hasConnectedClients: () => clients.size > 0 || store.getPushTokens().length > 0,
     getInternalUrl: (forDocker) =>
       forDocker
         ? `http://host.docker.internal:${actualPort}`
@@ -2811,6 +2825,20 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     clients.add(ws);
     ws.on("close", () => clients.delete(ws));
     ws.on("error", () => clients.delete(ws));
+    // Replay any in-flight UI or credential prompts so a phone waking from a push notification
+    // immediately sees the prompt on reconnect.
+    for (const agent of store.listAgents()) {
+      for (const req of runtime.getPendingUiRequests(agent.id)) {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({ type: "extension_ui_request", agentId: agent.id, request: req }));
+        }
+      }
+    }
+    for (const pending of pendingCredRequests.values()) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: "credential_request", request: pending.request }));
+      }
+    }
     ws.on("message", async (raw) => {
       try {
         const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;

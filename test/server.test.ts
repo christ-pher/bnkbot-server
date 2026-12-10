@@ -1949,3 +1949,135 @@ console.log("ok: typed " + (process.env[envName] || "") + " into " + args[1]);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("extension_ui_request pushes APNs notification when phone is offline and replays on WS reconnect", async () => {
+  const pushed: Array<{ title: string; body: string; data?: Record<string, string> }> = [];
+  const relay = createPushRelayServer({
+    host: "127.0.0.1",
+    port: 0,
+    authToken: "ui-relay-secret",
+    apnsSender: async (payload) => {
+      pushed.push({ title: payload.title, body: payload.body, data: payload.data });
+      return { ok: true, status: 200, apnsId: "ui-apns-1" };
+    },
+  });
+  const relayAddr = await relay.start();
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-ui-push-test-"));
+  const app = createBnkServer({
+    port: 0,
+    host: "127.0.0.1",
+    dataDir: tmpDir,
+    authToken: "ui-srv-tok",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+    pushRelayUrl: `http://127.0.0.1:${relayAddr.port}/v1/push`,
+    pushRelayToken: "ui-relay-secret",
+  });
+  const srvAddr = await app.start();
+  const base = `http://127.0.0.1:${srvAddr.port}`;
+  const headers = {
+    authorization: "Bearer ui-srv-tok",
+    "content-type": "application/json",
+  };
+
+  try {
+    const createRes = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "Karl", emoji: "💼", runtime: "host" }),
+    });
+    const { agent } = (await createRes.json()) as { agent: { id: string; name: string } };
+
+    type InternalProc = {
+      handleExtensionUiRequest(rec: Record<string, unknown>): void;
+      writeRecord(rec: Record<string, unknown>): void;
+    };
+    const proc = (
+      app.runtime as unknown as { getOrCreate(id: string): InternalProc }
+    ).getOrCreate(agent.id);
+    const sentToPi: Array<Record<string, unknown>> = [];
+    proc.writeRecord = (rec) => {
+      sentToPi.push(rec);
+    };
+
+    // Without any WS client OR push token, UI requests still immediately auto-cancel
+    proc.handleExtensionUiRequest({
+      id: "ui-no-device",
+      method: "confirm",
+      title: "Unattended confirm",
+    });
+    assert.equal(sentToPi.length, 1);
+    assert.equal(sentToPi[0].id, "ui-no-device");
+    assert.equal(sentToPi[0].cancelled, true);
+    assert.equal(app.runtime.getPendingUiRequests(agent.id).length, 0);
+    assert.equal(pushed.length, 0);
+
+    // Register a device push token (still 0 WS clients connected — simulates locked/backgrounded iPhone)
+    const tokenRes = await fetch(`${base}/api/push-tokens`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ token: "c3".repeat(32) }),
+    });
+    assert.equal(tokenRes.status, 200);
+
+    // Emit ask_user select prompt while phone is disconnected
+    proc.handleExtensionUiRequest({
+      id: "ui-offline-1",
+      method: "select",
+      title: "Apply to Senior DevOps role?",
+      message: "Company requires relocation",
+      options: ["Yes", "Skip"],
+    });
+
+    // Must remain pending (not auto-cancelled) and deliver APNs push
+    assert.equal(sentToPi.length, 1);
+    assert.equal(app.runtime.getPendingUiRequests(agent.id).length, 1);
+
+    for (let i = 0; i < 30 && pushed.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(pushed.length, 1);
+    assert.equal(pushed[0].title, "Karl needs your input");
+    assert.equal(pushed[0].body, "Apply to Senior DevOps role? — Company requires relocation");
+    assert.equal(pushed[0].data?.type, "ui_request");
+    assert.equal(pushed[0].data?.agentId, agent.id);
+    assert.equal(pushed[0].data?.requestId, "ui-offline-1");
+
+    // Reconnecting WS (e.g., tapping the lock-screen notification) must immediately replay the pending prompt
+    const ws = new WebSocket(`ws://127.0.0.1:${srvAddr.port}/ws?token=ui-srv-tok`);
+    const replayed = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for WS replay")), 3000);
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+        if (msg.type === "extension_ui_request") {
+          clearTimeout(timer);
+          resolve(msg);
+        }
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    assert.equal(replayed.agentId, agent.id);
+    assert.equal((replayed.request as { id: string }).id, "ui-offline-1");
+
+    // Responding via WS resolves the prompt back to Pi and clears pending state
+    ws.send(JSON.stringify({ type: "ui_response", agentId: agent.id, id: "ui-offline-1", value: "Yes" }));
+    for (let i = 0; i < 30 && sentToPi.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(sentToPi.length, 2);
+    assert.equal(sentToPi[1].id, "ui-offline-1");
+    assert.equal(sentToPi[1].value, "Yes");
+    assert.equal(app.runtime.getPendingUiRequests(agent.id).length, 0);
+
+    ws.close();
+  } finally {
+    await app.close();
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

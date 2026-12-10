@@ -859,7 +859,7 @@ class AgentProcess {
       this.pendingUi.set(id, req);
       this.emit({ type: "extension_ui_request", agentId: this.agentId, request: req });
 
-      const fallbackMs = req.timeout ? req.timeout + 1000 : 60_000;
+      const fallbackMs = req.timeout ? req.timeout + 1000 : 300_000;
       const timer = setTimeout(() => {
         if (this.pendingUi.has(id)) {
           this.pendingUi.delete(id);
