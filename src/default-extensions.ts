@@ -87,6 +87,7 @@ export default function (pi: ExtensionAPI) {
 
 const PROTECTED_CORE_FILES = [
   "/pi-agent/extensions/bnk-bridge.ts",
+  "/pi-agent/extensions/bnk-browser.ts",
   "/pi-agent/extensions/bnk-safety-gate.ts",
   "/pi-agent/extensions/bnk-secret-guard.ts",
   "/pi-agent/extensions/bnk-context-guard.ts",
@@ -332,6 +333,459 @@ export default function (pi: ExtensionAPI) {
     } catch {
       // non-fatal
     }
+  });
+}
+`,
+  },
+  {
+    id: "bnk-browser",
+    fileName: "bnk-browser.ts",
+    label: "Stealth Live Browser",
+    description:
+      "First-class bnk_browser tool for live interactive Chrome automation with batch form-filling, form field inspection, smart React/ARIA combobox selection, and inline visual screenshots.",
+    content: `import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+const SOCK = process.env.BNK_BROWSE_SOCK || "/tmp/bnk-browse.sock";
+const DAEMON = process.env.BNK_BROWSE_DAEMON || "/usr/local/lib/bnk-browser/bnk-browse-daemon.mjs";
+const DAEMON_LOG = process.env.BNK_BROWSE_LOG || "/tmp/bnk-browse-daemon.log";
+
+interface DaemonReply {
+  ok: boolean;
+  text?: string;
+  data?: Record<string, unknown>;
+  error?: string;
+  hint?: string;
+}
+
+function sendSocket(payload: Record<string, unknown>, timeoutMs = 95_000): Promise<DaemonReply> {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(SOCK);
+    let buf = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      reject(new Error(\`Browser action timed out after \${Math.round(timeoutMs / 1000)}s\`));
+    }, timeoutMs);
+
+    sock.setEncoding("utf8");
+    sock.on("connect", () => sock.write(JSON.stringify(payload) + "\\n"));
+    sock.on("data", (chunk) => {
+      buf += chunk;
+    });
+    sock.on("end", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        resolve(JSON.parse(buf) as DaemonReply);
+      } catch {
+        reject(new Error(\`Browser daemon closed unexpectedly (see \${DAEMON_LOG})\`));
+      }
+    });
+    sock.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+function startDaemon(): void {
+  if (!fs.existsSync(DAEMON)) {
+    throw new Error(\`Stealth browser daemon not installed at \${DAEMON} (available in Docker agent containers).\`);
+  }
+  const logFd = fs.openSync(DAEMON_LOG, "a", 0o600);
+  try {
+    fs.chmodSync(DAEMON_LOG, 0o600);
+  } catch {
+    // ignore
+  }
+  const child = spawn(process.execPath, [DAEMON], {
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+    env: { ...process.env, NODE_PATH: process.env.NODE_PATH || "/usr/local/lib/node_modules" },
+  });
+  child.unref();
+  try {
+    fs.closeSync(logFd);
+  } catch {
+    // ignore
+  }
+}
+
+async function daemonCall(payload: Record<string, unknown>, timeoutMs = 95_000): Promise<DaemonReply> {
+  try {
+    return await sendSocket(payload, timeoutMs);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT" && code !== "ECONNREFUSED") throw err;
+  }
+  startDaemon();
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 150));
+    try {
+      return await sendSocket(payload, timeoutMs);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && code !== "ECONNREFUSED") throw err;
+    }
+  }
+  throw new Error(\`Browser daemon did not start within 15s (see \${DAEMON_LOG})\`);
+}
+
+function assertOk(reply: DaemonReply): DaemonReply {
+  if (!reply.ok) {
+    throw new Error(\`\${reply.error || "Browser command failed"}\${reply.hint ? \` (hint: \${reply.hint})\` : ""}\`);
+  }
+  return reply;
+}
+
+const BatchStepSchema = Type.Object({
+  action: Type.Union([
+    Type.Literal("click"),
+    Type.Literal("type"),
+    Type.Literal("fill"),
+    Type.Literal("select"),
+    Type.Literal("check"),
+    Type.Literal("uncheck"),
+    Type.Literal("press"),
+    Type.Literal("hover"),
+    Type.Literal("scroll"),
+    Type.Literal("upload"),
+    Type.Literal("wait"),
+  ]),
+  target: Type.Optional(Type.String({ description: "Element ref (e.g. 'e12', 'f1e3'), selector, or scroll direction ('down'|'up'|'top'|'bottom')" })),
+  text: Type.Optional(Type.String({ description: "Text to type/fill or wait for" })),
+  value: Type.Optional(Type.String({ description: "Option value/label for select" })),
+  key: Type.Optional(Type.String({ description: "Key name for press (e.g. 'Enter', 'Tab', 'Escape')" })),
+  at: Type.Optional(Type.String({ description: "Viewport coordinates 'x,y' for click" })),
+  files: Type.Optional(Type.Array(Type.String(), { description: "File paths for upload" })),
+  path: Type.Optional(Type.String({ description: "Single file path for upload" })),
+  append: Type.Optional(Type.Boolean()),
+  submit: Type.Optional(Type.Boolean()),
+  fast: Type.Optional(Type.Boolean()),
+  double: Type.Optional(Type.Boolean()),
+  right: Type.Optional(Type.Boolean()),
+  ms: Type.Optional(Type.Number()),
+  px: Type.Optional(Type.Number()),
+  gone: Type.Optional(Type.String()),
+  url: Type.Optional(Type.String()),
+  timeout: Type.Optional(Type.Number()),
+});
+
+export default function (pi: ExtensionAPI) {
+  pi.registerTool({
+    name: "bnk_browser",
+    label: "Stealth Browser",
+    description:
+      "Drive the live persistent stealth Chrome browser directly without writing throwaway scripts or shell escaping. One real browser stays open across calls with live element refs (e1, e14, f1e2) and persistent cookies. Best workflow for forms/applications/multi-step flows: (1) open URL (with includeForms:true) or forms to see every field's ref, label, required flag, current value, and options; (2) use batch to fill multiple fields/dropdowns/uploads in ONE turn—it pauses cleanly with fresh refs if any field fails or navigates so you adapt live without restarting; (3) use look whenever a layout is visual or ambiguous to see an annotated screenshot with clickable refs directly. Note: NEVER pass vault passwords here—for logins, use bnk_credentials(action='run', command='bnk-browse type <ref> --env CRED_...').",
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("open"),
+        Type.Literal("look"),
+        Type.Literal("forms"),
+        Type.Literal("snapshot"),
+        Type.Literal("read"),
+        Type.Literal("batch"),
+        Type.Literal("click"),
+        Type.Literal("type"),
+        Type.Literal("select"),
+        Type.Literal("check"),
+        Type.Literal("uncheck"),
+        Type.Literal("hover"),
+        Type.Literal("press"),
+        Type.Literal("scroll"),
+        Type.Literal("wait"),
+        Type.Literal("upload"),
+        Type.Literal("back"),
+        Type.Literal("forward"),
+        Type.Literal("reload"),
+        Type.Literal("tabs"),
+        Type.Literal("tab_new"),
+        Type.Literal("tab_switch"),
+        Type.Literal("tab_close"),
+        Type.Literal("dialogs"),
+        Type.Literal("eval"),
+        Type.Literal("status"),
+        Type.Literal("stop"),
+      ]),
+      url: Type.Optional(Type.String({ description: "URL for open, read, tab_new, or wait" })),
+      target: Type.Optional(Type.String({ description: "Element ref ('e12', 'f1e3'), selector, or scroll direction ('down'|'up'|'top'|'bottom')" })),
+      text: Type.Optional(Type.String({ description: "Text to type, wait for, or JS code for eval" })),
+      value: Type.Optional(Type.String({ description: "Option value/label for select (works on native <select> AND React/ARIA comboboxes), or 'accept'|'dismiss' for dialogs" })),
+      key: Type.Optional(Type.String({ description: "Key for press (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown')" })),
+      at: Type.Optional(Type.String({ description: "Viewport coordinates 'x,y' for click (from look screenshot)" })),
+      files: Type.Optional(Type.Array(Type.String(), { description: "File path(s) inside /workspace for upload" })),
+      file: Type.Optional(Type.String({ description: "Single file path inside /workspace for upload" })),
+      steps: Type.Optional(Type.Array(BatchStepSchema, { description: "2-20 live actions to run sequentially for action='batch'" })),
+      includeForms: Type.Optional(Type.Boolean({ description: "Include live form field checklist (refs, required, values, options, errors)" })),
+      screenshot: Type.Optional(Type.Boolean({ description: "Attach an inline annotated screenshot image in the tool result (automatic on action='look')" })),
+      savePath: Type.Optional(Type.String({ description: "Optional /workspace path to also save the screenshot PNG" })),
+      interactive: Type.Optional(Type.Boolean({ description: "Compact interactive-only snapshot (default true for interactive actions, false for full snapshot)" })),
+      readMode: Type.Optional(Type.Union([Type.Literal("markdown"), Type.Literal("text"), Type.Literal("map")])),
+      waitFor: Type.Optional(Type.String({ description: "CSS selector to wait for on open/read" })),
+      gone: Type.Optional(Type.String({ description: "Text to wait to disappear on action='wait'" })),
+      ms: Type.Optional(Type.Number({ description: "Milliseconds for wait" })),
+      px: Type.Optional(Type.Number({ description: "Pixels for scroll" })),
+      tabIndex: Type.Optional(Type.Number({ description: "Tab index for tab_switch or tab_close" })),
+      append: Type.Optional(Type.Boolean({ description: "Keep existing text when typing" })),
+      submit: Type.Optional(Type.Boolean({ description: "Press Enter after typing" })),
+      fast: Type.Optional(Type.Boolean({ description: "Fast fill instead of human-paced typing (good for long essays/cover letters)" })),
+      double: Type.Optional(Type.Boolean()),
+      right: Type.Optional(Type.Boolean()),
+      newTab: Type.Optional(Type.Boolean()),
+      fullPage: Type.Optional(Type.Boolean()),
+      maxChars: Type.Optional(Type.Number()),
+      offset: Type.Optional(Type.Number()),
+      scrollRounds: Type.Optional(Type.Number()),
+      filter: Type.Optional(Type.String()),
+      allOrigins: Type.Optional(Type.Boolean()),
+      session: Type.Optional(Type.String({ description: "Named tab session (default 'default'; use a dedicated name in background/cron runs)" })),
+      timeout: Type.Optional(Type.Number({ description: "Action timeout in ms" })),
+    }),
+    async execute(_id, params) {
+      const session = params.session || process.env.BNK_BROWSE_SESSION || "default";
+      const wantScreenshot = params.action === "look" || params.screenshot === true;
+      const pushCommonFlags = (argv: string[], defaultInteractive: boolean) => {
+        const useInteractive = params.interactive ?? defaultInteractive;
+        if (useInteractive) argv.push("--interactive");
+        if (params.includeForms) argv.push("--forms");
+        if (params.maxChars) argv.push("--max-chars", String(params.maxChars));
+        if (params.offset) argv.push("--offset", String(params.offset));
+        if (params.timeout) argv.push("--timeout", String(params.timeout));
+      };
+
+      let reply: DaemonReply | null = null;
+      let textParts: string[] = [];
+      let details: Record<string, unknown> = {};
+
+      if (params.action === "look") {
+        // Live visual inspection: annotated screenshot + element legend + live form checklist
+        const tmpShot = params.savePath || path.join(os.tmpdir(), \`bnk-look-\${crypto.randomBytes(6).toString("hex")}.png\`);
+        const shotReply = assertOk(
+          await daemonCall({ argv: ["screenshot", tmpShot, "--annotate"], session })
+        );
+        textParts.push(shotReply.text || "");
+        details = { ...(shotReply.data || {}) };
+
+        if (params.includeForms !== false) {
+          const formsReply = await daemonCall({ argv: ["forms"], session }).catch(() => null);
+          if (formsReply?.ok && formsReply.text) {
+            const formLines = formsReply.text.split("\\n").filter((l) => !l.startsWith("page:") && !l.startsWith("warning:") && !l.startsWith("event:"));
+            if (formLines.length > 0) textParts.push(formLines.join("\\n"));
+            if (formsReply.data) details.forms = (formsReply.data as Record<string, unknown>).forms;
+          }
+        }
+
+        const content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [
+          { type: "text", text: textParts.filter(Boolean).join("\\n\\n") },
+        ];
+        if (fs.existsSync(tmpShot)) {
+          const b64 = fs.readFileSync(tmpShot).toString("base64");
+          content.push({ type: "image", data: b64, mimeType: "image/png" });
+          if (!params.savePath) {
+            try {
+              fs.unlinkSync(tmpShot);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return { content, details };
+      }
+
+      if (params.action === "batch") {
+        if (!params.steps || params.steps.length === 0) {
+          throw new Error("action='batch' requires a non-empty steps array");
+        }
+        const argv = ["batch"];
+        if (params.interactive !== false) argv.push("--interactive");
+        if (params.includeForms) argv.push("--forms");
+        if (params.maxChars) argv.push("--max-chars", String(params.maxChars));
+        if (params.timeout) argv.push("--timeout", String(params.timeout));
+        reply = assertOk(
+          await daemonCall({
+            argv,
+            session,
+            steps: params.steps,
+            includeForms: Boolean(params.includeForms),
+          })
+        );
+      } else {
+        const argv: string[] = [];
+        switch (params.action) {
+          case "open":
+            if (!params.url) throw new Error("action='open' requires url");
+            argv.push("open", params.url);
+            if (params.waitFor) argv.push("--wait-for", params.waitFor);
+            if (params.newTab) argv.push("--new-tab");
+            pushCommonFlags(argv, true);
+            break;
+          case "forms":
+            argv.push("forms");
+            if (params.url) argv.push(params.url);
+            break;
+          case "snapshot":
+            argv.push("snapshot");
+            if (params.url) argv.push(params.url);
+            pushCommonFlags(argv, false);
+            break;
+          case "read": {
+            const mode = params.readMode || "markdown";
+            argv.push(mode);
+            if (params.url) argv.push(params.url);
+            if (params.waitFor) argv.push("--wait-for", params.waitFor);
+            if (params.scrollRounds) argv.push("--scroll", String(params.scrollRounds));
+            if (params.filter) argv.push("--filter", params.filter);
+            if (params.allOrigins) argv.push("--all-origins");
+            if (params.maxChars) argv.push("--max-chars", String(params.maxChars));
+            if (params.offset) argv.push("--offset", String(params.offset));
+            break;
+          }
+          case "click":
+            argv.push("click");
+            if (params.at) argv.push("--at", params.at);
+            else if (params.target) argv.push(params.target);
+            else throw new Error("action='click' requires target or at");
+            if (params.double) argv.push("--double");
+            if (params.right) argv.push("--right");
+            pushCommonFlags(argv, true);
+            break;
+          case "type":
+            if (!params.target || params.text === undefined) {
+              throw new Error("action='type' requires target and text");
+            }
+            argv.push("type", params.target, params.text);
+            if (params.append) argv.push("--append");
+            if (params.submit) argv.push("--submit");
+            if (params.fast) argv.push("--fast");
+            pushCommonFlags(argv, true);
+            break;
+          case "select":
+            if (!params.target || !params.value) {
+              throw new Error("action='select' requires target and value");
+            }
+            argv.push("select", params.target, params.value);
+            pushCommonFlags(argv, true);
+            break;
+          case "check":
+          case "uncheck":
+          case "hover":
+            if (!params.target) throw new Error(\`action='\${params.action}' requires target\`);
+            argv.push(params.action, params.target);
+            pushCommonFlags(argv, true);
+            break;
+          case "press":
+            if (!params.key) throw new Error("action='press' requires key");
+            argv.push("press", params.key);
+            if (params.target) argv.push(params.target);
+            pushCommonFlags(argv, true);
+            break;
+          case "scroll":
+            argv.push("scroll", params.target || "down");
+            if (params.px) argv.push("--px", String(params.px));
+            pushCommonFlags(argv, true);
+            break;
+          case "wait":
+            argv.push("wait");
+            if (params.text) argv.push("--text", params.text);
+            else if (params.gone) argv.push("--gone", params.gone);
+            else if (params.target) argv.push("--for", params.target);
+            else if (params.url) argv.push("--url", params.url);
+            else argv.push(String(params.ms ?? 1000));
+            pushCommonFlags(argv, true);
+            break;
+          case "upload": {
+            const list = params.files?.length ? params.files : params.file ? [params.file] : [];
+            if (!params.target || list.length === 0) {
+              throw new Error("action='upload' requires target and file/files");
+            }
+            argv.push("upload", params.target, ...list);
+            pushCommonFlags(argv, true);
+            break;
+          }
+          case "back":
+          case "forward":
+          case "reload":
+            argv.push(params.action);
+            pushCommonFlags(argv, true);
+            break;
+          case "tabs":
+            argv.push("tabs");
+            break;
+          case "tab_new":
+            argv.push("tab", "new");
+            if (params.url) argv.push(params.url);
+            pushCommonFlags(argv, true);
+            break;
+          case "tab_switch":
+            if (params.tabIndex === undefined) throw new Error("action='tab_switch' requires tabIndex");
+            argv.push("tab", String(params.tabIndex));
+            pushCommonFlags(argv, true);
+            break;
+          case "tab_close":
+            argv.push("tab", "close");
+            if (params.tabIndex !== undefined) argv.push(String(params.tabIndex));
+            break;
+          case "dialogs":
+            if (params.value !== "accept" && params.value !== "dismiss") {
+              throw new Error("action='dialogs' requires value='accept' or 'dismiss'");
+            }
+            argv.push("dialogs", params.value);
+            break;
+          case "eval":
+            if (!params.text) throw new Error("action='eval' requires text (JS expression or body)");
+            argv.push("eval");
+            if (params.url) argv.push(params.url);
+            argv.push(params.text);
+            break;
+          case "status":
+            argv.push("status");
+            break;
+          case "stop":
+            argv.push("stop");
+            break;
+        }
+        reply = assertOk(await daemonCall({ argv, session }));
+      }
+
+      textParts.push(reply.text || "ok");
+      details = { ...(reply.data || {}) };
+
+      const content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [
+        { type: "text", text: textParts.filter(Boolean).join("\\n\\n") },
+      ];
+
+      if (wantScreenshot && params.action !== "stop") {
+        const tmpShot = params.savePath || path.join(os.tmpdir(), \`bnk-shot-\${crypto.randomBytes(6).toString("hex")}.png\`);
+        const shotArgv = ["screenshot", tmpShot, params.fullPage ? "--full-page" : "--annotate"];
+        const shotReply = await daemonCall({ argv: shotArgv, session }).catch(() => null);
+        if (shotReply?.ok && fs.existsSync(tmpShot)) {
+          const b64 = fs.readFileSync(tmpShot).toString("base64");
+          content.push({ type: "image", data: b64, mimeType: "image/png" });
+          if (!params.savePath) {
+            try {
+              fs.unlinkSync(tmpShot);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      return { content, details };
+    },
   });
 }
 `,

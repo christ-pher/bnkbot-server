@@ -226,7 +226,8 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
     assert.ok(wsInfo.extensions.some((e) => e.name === "bnk-safety-gate.ts" && e.builtIn));
     assert.ok(wsInfo.extensions.some((e) => e.name === "bnk-secret-guard.ts" && e.builtIn));
     assert.ok(wsInfo.extensions.some((e) => e.name === "bnk-context-guard.ts" && e.builtIn));
-    assert.equal(wsInfo.builtInExtensions.length, 4);
+    assert.ok(wsInfo.extensions.some((e) => e.name === "bnk-browser.ts" && e.builtIn));
+    assert.equal(wsInfo.builtInExtensions.length, 5);
     assert.ok(wsInfo.builtInExtensions.every((e) => e.enabled));
     assert.deepEqual(wsInfo.packages, []);
 
@@ -1499,6 +1500,148 @@ echo "UPDATE_DONE"
     assert.ok(finalData.logTail.includes("[REDACTED]"));
   } finally {
     await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("bnk_browser Pi extension executes open, forms, batch, select, and vision look over daemon socket", async () => {
+  const net = await import("node:net");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-browser-ext-test-"));
+  const sockPath = path.join(tmpDir, "browse.sock");
+  const receivedReqs: Array<{ argv: string[]; steps?: unknown[] }> = [];
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64"
+  );
+
+  const mockDaemon = net.createServer((sock) => {
+    let buf = "";
+    sock.setEncoding("utf8");
+    sock.on("data", (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl === -1) return;
+      const req = JSON.parse(buf.slice(0, nl)) as { argv: string[]; steps?: unknown[] };
+      receivedReqs.push(req);
+      const cmd = req.argv[0];
+      if (cmd === "screenshot") {
+        const outPath = req.argv[1];
+        fs.writeFileSync(outPath, tinyPng);
+        sock.end(
+          JSON.stringify({
+            ok: true,
+            text: `saved: ${outPath}\ne5\ttextbox "Email" @ 200,120`,
+            data: { saved: outPath, elements: [{ ref: "e5", role: "textbox", name: "Email" }] },
+          }) + "\n"
+        );
+        return;
+      }
+      if (cmd === "forms") {
+        sock.end(
+          JSON.stringify({
+            ok: true,
+            text: 'page: "Apply" https://jobs.example/apply\nform fields (1 total, 1 required empty):\n- [e5] textbox "Email" (REQUIRED) = ""',
+            data: { forms: { requiredEmptyCount: 1 } },
+          }) + "\n"
+        );
+        return;
+      }
+      sock.end(
+        JSON.stringify({
+          ok: true,
+          text: `ok: ${cmd}`,
+          data: { cmd, stepsCount: Array.isArray(req.steps) ? req.steps.length : 0 },
+        }) + "\n"
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => mockDaemon.listen(sockPath, () => resolve()));
+
+  const prevSock = process.env.BNK_BROWSE_SOCK;
+  process.env.BNK_BROWSE_SOCK = sockPath;
+
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "browser-ext-token",
+    defaultRuntime: "host",
+  });
+
+  try {
+    const agent = app.store.listAgents()[0];
+    const paths = app.store.getAgentPaths(agent.id);
+    const extPath = path.join(paths.extensionsDir, "bnk-browser.ts");
+    const safetyPath = path.join(paths.extensionsDir, "bnk-safety-gate.ts");
+    const skillPath = path.join(paths.skillsDir, "bnk-browser", "SKILL.md");
+
+    assert.ok(fs.existsSync(extPath));
+    assert.ok(fs.readFileSync(safetyPath, "utf8").includes("/pi-agent/extensions/bnk-browser.ts"));
+    const skillText = fs.readFileSync(skillPath, "utf8");
+    assert.ok(skillText.includes("bnk_browser"));
+    assert.ok(skillText.includes("batch"));
+    assert.ok(skillText.includes("forms"));
+
+    // Load the generated extension (stubbing Pi's container-provided typebox import for host test)
+    const stubExtPath = path.join(tmpDir, "bnk-browser-testable.ts");
+    const rawExtCode = fs.readFileSync(extPath, "utf8");
+    const stubbedCode = rawExtCode
+      .replace(/import type \{ ExtensionAPI \} from "@earendil-works\/pi-coding-agent";/, "type ExtensionAPI = { registerTool: (def: unknown) => void };")
+      .replace(
+        /import \{ Type \} from "typebox";/,
+        "const Type = { Object: (o: unknown) => o, Optional: (x: unknown) => x, String: (o?: unknown) => o, Number: (o?: unknown) => o, Boolean: (o?: unknown) => o, Array: (x: unknown) => x, Union: (x: unknown) => x, Literal: (x: unknown) => x };"
+      );
+    fs.writeFileSync(stubExtPath, stubbedCode, "utf8");
+
+    type ToolDef = {
+      name: string;
+      execute: (
+        id: string,
+        params: Record<string, unknown>
+      ) => Promise<{
+        content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+        details: Record<string, unknown>;
+      }>;
+    };
+    const mod = (await import(`${stubExtPath}?t=${Date.now()}`)) as {
+      default: (pi: { registerTool: (def: unknown) => void }) => void;
+    };
+    const registered: ToolDef[] = [];
+    mod.default({
+      registerTool(def) {
+        registered.push(def as ToolDef);
+      },
+    });
+    assert.equal(registered.length, 1);
+    const tool = registered[0];
+    assert.equal(tool.name, "bnk_browser");
+
+    // 1. batch action forwards structured steps + includeForms
+    const batchRes = await tool.execute("call-1", {
+      action: "batch",
+      includeForms: true,
+      steps: [
+        { action: "fill", target: "e5", text: "jane@example.com" },
+        { action: "select", target: "e9", value: "United States" },
+      ],
+    });
+    assert.equal(batchRes.details.stepsCount, 2);
+    assert.ok(receivedReqs[0].argv.includes("--forms"));
+
+    // 2. look action returns BOTH text (legend + forms) AND inline image/png base64, and cleans temp file
+    const lookRes = await tool.execute("call-2", { action: "look" });
+    const textBlock = lookRes.content.find((c) => c.type === "text");
+    const imgBlock = lookRes.content.find((c) => c.type === "image");
+    assert.ok(textBlock && textBlock.text?.includes("form fields"));
+    assert.ok(imgBlock && imgBlock.mimeType === "image/png" && imgBlock.data === tinyPng.toString("base64"));
+    const tmpShotUsed = String(lookRes.details.saved || "");
+    assert.ok(tmpShotUsed && !fs.existsSync(tmpShotUsed), "temp look screenshot should be cleaned up");
+  } finally {
+    if (prevSock === undefined) delete process.env.BNK_BROWSE_SOCK;
+    else process.env.BNK_BROWSE_SOCK = prevSock;
+    await app.close();
+    await new Promise<void>((resolve) => mockDaemon.close(() => resolve()));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

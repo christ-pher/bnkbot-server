@@ -22,7 +22,7 @@ const SNAPSHOT_AFTER_ACTION_CHARS = 5000;
 
 const BOOL_FLAGS = new Set([
   "full", "json", "submit", "full-page", "annotate", "interactive", "all-origins", "fast", "append",
-  "no-snapshot", "double", "right", "new-tab", "boxes",
+  "no-snapshot", "double", "right", "new-tab", "boxes", "forms",
 ]);
 
 let context = null;
@@ -305,6 +305,11 @@ async function stateWithSnapshot(page, sessionName, flags, okLine) {
     data.snapshot = snap;
     parts.push("snapshot:\n" + lib.sliceText(snap, num(flags.offset, 0), num(flags["max-chars"], SNAPSHOT_AFTER_ACTION_CHARS)));
   }
+  if (flags.forms) {
+    const f = await lib.inspectForms(page).catch((e) => ({ text: `(forms failed: ${firstLine(e)})`, data: null }));
+    data.forms = f.data;
+    parts.push(f.text);
+  }
   return { text: parts.join("\n"), data };
 }
 
@@ -323,8 +328,10 @@ async function afterAction(page, sessionName, flags, okLine) {
 const HELP = `bnk-browse — stealth Chrome for agents (one persistent browser per agent)
 
 Interactive (stateful — refs like e12 come from the latest snapshot):
-  open <url> [--wait-for "<css>"] [--new-tab] [--timeout ms]   navigate, then print page state + snapshot
+  open <url> [--wait-for "<css>"] [--new-tab] [--forms] [--timeout ms]   navigate, then print page state + snapshot
   snapshot [url] [--interactive] [--max-chars 12000] [--offset N]   accessibility tree with refs
+  forms                      inspect every form field (refs, labels, required, current values, options, errors)
+  batch '<json-steps>' [--forms] [--interactive]   execute multiple live actions in one turn (stops on error or navigation)
   click <ref|selector> [--double] [--right]     |  click --at <x>,<y>   (coords from screenshot --annotate)
   type <ref|selector> "<text>" [--submit] [--append] [--fast]   |  type <ref> --env CRED_SITE_PASSWORD
   press <key> [ref]          (Enter, Tab, Escape, ArrowDown, ControlOrMeta+A, ...)
@@ -396,6 +403,158 @@ async function handle(req) {
       return stateWithSnapshot(p, sessionName, { ...flags, "max-chars": flags["max-chars"] || "12000" }, null);
     }
 
+    case "forms": {
+      const p = await page();
+      if (pos[0] && looksLikeUrl(pos[0])) await navigate(p, pos[0], flags);
+      const header = await pageHeader(p, sessionName);
+      const forms = await lib.inspectForms(p);
+      return {
+        text: `${header.text}\n${forms.text}`,
+        data: { ...header.data, forms: forms.data },
+      };
+    }
+
+    case "batch": {
+      const p = await page();
+      let steps = Array.isArray(req.steps) ? req.steps : null;
+      if (!steps && pos[0]) {
+        try {
+          steps = JSON.parse(pos[0]);
+        } catch {
+          throw new Error('usage: batch \'[{"action":"type","target":"e5","text":"Ada"}, ...]\'');
+        }
+      }
+      if (!Array.isArray(steps) || steps.length === 0) {
+        throw new Error("batch requires a non-empty array of steps");
+      }
+      if (steps.length > 20) {
+        throw new Error("batch supports at most 20 steps per call");
+      }
+      const startUrl = p.url();
+      const s = getSession(sessionName);
+      const startTabCount = s.pages.length;
+      const log = [];
+      let stoppedAt = null;
+      let stoppedReason = null;
+
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i] || {};
+        const act = String(step.action || "").toLowerCase();
+        const stepTimeout = num(step.timeout, timeout);
+        try {
+          if (act === "click") {
+            const opts = { button: step.right ? "right" : "left", clickCount: step.double ? 2 : 1, timeout: stepTimeout };
+            if (step.at) {
+              const [x, y] = String(step.at).split(",").map(Number);
+              if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("click at requires 'x,y'");
+              await lib.clickAt(p, x, y, opts);
+              log.push(`✓ ${i + 1}. click @ ${x},${y}`);
+            } else {
+              await lib.humanClick(p, lib.resolveTarget(p, step.target), opts);
+              log.push(`✓ ${i + 1}. click ${step.target}`);
+            }
+          } else if (act === "type" || act === "fill") {
+            if (step.text === undefined || step.text === null) throw new Error(`${act} requires text`);
+            const val = String(step.text);
+            const loc = lib.resolveTarget(p, step.target);
+            await lib.humanType(p, loc, val, { clear: !step.append, fast: !!step.fast || act === "fill", timeout: stepTimeout });
+            if (step.submit) await p.keyboard.press("Enter");
+            log.push(`✓ ${i + 1}. ${act} ${step.target}${step.submit ? " + Enter" : ""}`);
+          } else if (act === "select") {
+            const vals = Array.isArray(step.values) ? step.values : [step.value ?? step.text];
+            const loc = lib.resolveTarget(p, step.target);
+            const chosen = await lib.smartSelect(p, loc, vals, { timeout: stepTimeout });
+            log.push(`✓ ${i + 1}. select ${step.target} -> ${JSON.stringify(chosen)}`);
+          } else if (act === "check" || act === "uncheck") {
+            const loc = lib.resolveTarget(p, step.target);
+            const want = act === "check";
+            if ((await loc.isChecked({ timeout: stepTimeout })) !== want) await lib.humanClick(p, loc, { timeout: stepTimeout });
+            if ((await loc.isChecked({ timeout: stepTimeout }).catch(() => want)) !== want) await loc.setChecked(want, { timeout: stepTimeout });
+            log.push(`✓ ${i + 1}. ${act} ${step.target}`);
+          } else if (act === "press") {
+            if (!step.key) throw new Error("press requires key");
+            if (step.target) await lib.resolveTarget(p, step.target).press(String(step.key), { timeout: stepTimeout });
+            else await p.keyboard.press(String(step.key));
+            log.push(`✓ ${i + 1}. press ${step.key}`);
+          } else if (act === "hover") {
+            const loc = lib.resolveTarget(p, step.target);
+            await loc.scrollIntoViewIfNeeded({ timeout: stepTimeout });
+            const box = await loc.boundingBox();
+            if (box) await lib.humanMoveTo(p, box.x + box.width / 2, box.y + box.height / 2);
+            else await loc.hover({ timeout: stepTimeout });
+            log.push(`✓ ${i + 1}. hover ${step.target}`);
+          } else if (act === "scroll") {
+            const how = step.target || "down";
+            if (["down", "up", "top", "bottom"].includes(how)) await lib.humanScroll(p, how, num(step.px, 0) || undefined);
+            else await lib.resolveTarget(p, how).scrollIntoViewIfNeeded({ timeout: stepTimeout });
+            log.push(`✓ ${i + 1}. scroll ${how}`);
+          } else if (act === "upload") {
+            const files = Array.isArray(step.files) ? step.files : step.path ? [step.path] : [];
+            if (files.length === 0) throw new Error("upload requires files or path");
+            for (const f of files) if (!fs.existsSync(f)) throw new Error(`file not found: ${f}`);
+            const loc = lib.resolveTarget(p, step.target);
+            const tag = await loc.evaluate((el) => `${el.tagName}:${el.getAttribute("type") || ""}`).catch(() => "");
+            if (/^INPUT:file$/i.test(tag)) {
+              await loc.setInputFiles(files, { timeout: stepTimeout });
+            } else {
+              const [chooser] = await Promise.all([p.waitForEvent("filechooser", { timeout: stepTimeout }), lib.humanClick(p, loc, { timeout: stepTimeout })]);
+              await chooser.setFiles(files);
+            }
+            log.push(`✓ ${i + 1}. upload ${files.join(", ")} -> ${step.target}`);
+          } else if (act === "wait") {
+            const wt = num(step.timeout, 10_000);
+            if (step.text) {
+              await p.getByText(String(step.text)).first().waitFor({ state: "visible", timeout: wt });
+              log.push(`✓ ${i + 1}. wait text "${step.text}"`);
+            } else if (step.gone) {
+              await p.getByText(String(step.gone)).first().waitFor({ state: "hidden", timeout: wt });
+              log.push(`✓ ${i + 1}. wait gone "${step.gone}"`);
+            } else if (step.for || step.target) {
+              await lib.resolveTarget(p, step.for || step.target).waitFor({ state: "visible", timeout: wt });
+              log.push(`✓ ${i + 1}. wait for ${step.for || step.target}`);
+            } else if (step.url) {
+              await p.waitForURL((u) => u.href.includes(String(step.url)), { timeout: wt });
+              log.push(`✓ ${i + 1}. wait url "${step.url}"`);
+            } else {
+              const ms = Math.min(num(step.ms, 500), 15_000);
+              await p.waitForTimeout(ms);
+              log.push(`✓ ${i + 1}. wait ${ms}ms`);
+            }
+          } else {
+            throw new Error(`unsupported batch step action "${act}"`);
+          }
+
+          // Stop cleanly if this step navigated or opened a new tab so remaining steps don't hit stale refs.
+          await p.waitForTimeout(120).catch(() => {});
+          if (i < steps.length - 1 && (p.url() !== startUrl || s.pages.length !== startTabCount)) {
+            stoppedAt = i + 1;
+            stoppedReason = "page navigated or opened a new tab — paused so you can inspect fresh refs before continuing";
+            log.push(`⏸ paused after step ${i + 1}: ${stoppedReason}`);
+            break;
+          }
+        } catch (err) {
+          const { error, hint } = explain(err);
+          stoppedAt = i + 1;
+          stoppedReason = `${error}${hint ? ` (hint: ${hint})` : ""}`;
+          log.push(`✗ ${i + 1}. ${act}${step.target ? ` ${step.target}` : ""} failed: ${stoppedReason}`);
+          break;
+        }
+      }
+
+      const active = s.pages[s.current] || p;
+      await lib.settle(active, { timeout: 5000 });
+      const res = await stateWithSnapshot(
+        active,
+        sessionName,
+        { ...flags, interactive: flags.interactive !== false, forms: Boolean(flags.forms || req.includeForms) },
+        `batch (${log.length}/${steps.length} steps):\n${log.join("\n")}`
+      );
+      return {
+        text: res.text,
+        data: { ...res.data, log, stoppedAt, stoppedReason, completedSteps: stoppedAt ? stoppedAt - 1 : steps.length, totalSteps: steps.length },
+      };
+    }
+
     case "click": {
       const p = await page();
       const opts = { button: flags.right ? "right" : "left", clickCount: flags.double ? 2 : 1, timeout };
@@ -445,10 +604,7 @@ async function handle(req) {
       const p = await page();
       if (pos.length < 2) throw new Error("usage: select <ref> <value> [value...]");
       const loc = lib.resolveTarget(p, pos[0]);
-      // Match by value first, then by visible label.
-      const chosen = await loc
-        .selectOption(pos.slice(1), { timeout })
-        .catch(() => loc.selectOption(pos.slice(1).map((label) => ({ label })), { timeout }));
+      const chosen = await lib.smartSelect(p, loc, pos.slice(1), { timeout });
       return afterAction(p, sessionName, flags, `ok: selected ${JSON.stringify(chosen)} in ${pos[0]}`);
     }
 

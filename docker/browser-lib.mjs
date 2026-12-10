@@ -548,3 +548,341 @@ const MAP_IN_PAGE = ({ maxLinks, substr, includeAllOrigins }) => {
     links,
   };
 };
+
+// ---------------------------------------------------------------- forms & smart combobox
+
+const FORM_CONTROL_ROLES = new Set([
+  "textbox",
+  "searchbox",
+  "combobox",
+  "listbox",
+  "checkbox",
+  "radio",
+  "switch",
+  "spinbutton",
+  "slider",
+]);
+
+/**
+ * Inspect all interactive form controls on the current page (including iframes),
+ * returning live aria-refs, labels, required status, current values (passwords redacted),
+ * select options, submit/upload buttons, and visible validation errors.
+ */
+export async function inspectForms(page) {
+  const snap = await aiSnapshot(page, { interactive: false });
+  const refs = parseSnapshotRefs(snap);
+
+  const fields = [];
+  const buttons = [];
+
+  for (const item of refs) {
+    if (FORM_CONTROL_ROLES.has(item.role)) {
+      if (fields.length >= 70) continue;
+      const loc = resolveTarget(page, item.ref);
+      const meta = await loc
+        .evaluate((el) => {
+          const tag = el.tagName ? el.tagName.toLowerCase() : "";
+          const inputType = (el.getAttribute("type") || "").toLowerCase();
+          const role = el.getAttribute("role") || "";
+          const required = Boolean(el.required || el.getAttribute("aria-required") === "true");
+          const disabled = Boolean(el.disabled || el.getAttribute("aria-disabled") === "true");
+          const invalid = el.getAttribute("aria-invalid") === "true";
+          const placeholder = (el.getAttribute("placeholder") || "").trim();
+          const validationMessage = typeof el.validationMessage === "string" ? el.validationMessage.trim() : "";
+
+          // Derive best human label if accessible name is empty
+          let fallbackLabel = (el.getAttribute("aria-label") || "").trim();
+          if (!fallbackLabel && el.id) {
+            const lbl = el.ownerDocument.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+            if (lbl) fallbackLabel = (lbl.textContent || "").replace(/\s+/g, " ").trim();
+          }
+          if (!fallbackLabel) {
+            const closestLabel = el.closest("label");
+            if (closestLabel) fallbackLabel = (closestLabel.textContent || "").replace(/\s+/g, " ").trim();
+          }
+          if (!fallbackLabel) fallbackLabel = placeholder || el.getAttribute("name") || "";
+
+          let value = "";
+          let empty = true;
+          let options = [];
+
+          if (tag === "input" && inputType === "password") {
+            value = el.value ? "[PASSWORD SET]" : "";
+            empty = !el.value;
+          } else if (tag === "input" && (inputType === "checkbox" || inputType === "radio")) {
+            value = el.checked ? "checked" : "unchecked";
+            empty = !el.checked;
+          } else if (role === "checkbox" || role === "radio" || role === "switch") {
+            const checked = el.getAttribute("aria-checked") === "true";
+            value = checked ? "checked" : "unchecked";
+            empty = !checked;
+          } else if (tag === "input" && inputType === "file") {
+            const names = el.files ? Array.from(el.files).map((f) => f.name) : [];
+            value = names.join(", ");
+            empty = names.length === 0;
+          } else if (tag === "select") {
+            const sel = Array.from(el.selectedOptions || [])
+              .map((o) => (o.textContent || o.value || "").trim())
+              .filter(Boolean);
+            value = sel.join(", ");
+            empty = !el.value || sel.length === 0;
+            options = Array.from(el.options || [])
+              .map((o) => (o.textContent || o.value || "").trim())
+              .filter(Boolean)
+              .slice(0, 12);
+          } else if (tag === "input" || tag === "textarea") {
+            value = String(el.value || "").trim().slice(0, 140);
+            empty = value.length === 0;
+          } else {
+            value = (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 140);
+            empty = value.length === 0 || value === placeholder;
+          }
+
+          return {
+            tag,
+            inputType,
+            required,
+            disabled,
+            invalid,
+            validationMessage,
+            fallbackLabel: fallbackLabel.slice(0, 120),
+            value,
+            empty,
+            options,
+          };
+        })
+        .catch(() => null);
+
+      if (!meta) continue;
+      const label = (item.name || meta.fallbackLabel || "(unlabeled)").slice(0, 120);
+      const kind =
+        meta.tag === "select"
+          ? "select"
+          : meta.tag === "textarea"
+          ? "textarea"
+          : meta.tag === "input" && meta.inputType
+          ? meta.inputType
+          : item.role;
+
+      fields.push({
+        ref: item.ref,
+        kind,
+        role: item.role,
+        label,
+        required: meta.required,
+        disabled: meta.disabled,
+        invalid: meta.invalid,
+        validationMessage: meta.validationMessage,
+        value: meta.value,
+        empty: meta.empty,
+        options: meta.options,
+      });
+    } else if (item.role === "button") {
+      if (buttons.length >= 25) continue;
+      const loc = resolveTarget(page, item.ref);
+      const meta = await loc
+        .evaluate((el) => ({
+          disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
+          type: (el.getAttribute("type") || "").toLowerCase(),
+        }))
+        .catch(() => ({ disabled: false, type: "" }));
+      const name = (item.name || "").trim();
+      if (!name) continue;
+      const isInteresting =
+        meta.type === "submit" ||
+        /submit|apply|next|continue|save|upload|attach|resume|cv|sign in|log in|send|confirm|checkout/i.test(name);
+      if (isInteresting) {
+        buttons.push({ ref: item.ref, name: name.slice(0, 80), disabled: meta.disabled });
+      }
+    }
+  }
+
+  // Also detect hidden <input type="file"> controls not represented in the ARIA tree
+  const fileInputs = await page
+    .evaluate(() => {
+      const out = [];
+      for (const el of document.querySelectorAll('input[type="file"]')) {
+        const names = el.files ? Array.from(el.files).map((f) => f.name) : [];
+        let label = el.getAttribute("aria-label") || el.getAttribute("name") || el.id || "file";
+        if (el.id) {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl) label = (lbl.textContent || "").replace(/\s+/g, " ").trim();
+        }
+        const selector = el.id
+          ? `#${CSS.escape(el.id)}`
+          : el.getAttribute("name")
+          ? `input[type="file"][name="${el.getAttribute("name")}"]`
+          : 'input[type="file"]';
+        out.push({
+          selector,
+          label: label.slice(0, 100),
+          required: Boolean(el.required || el.getAttribute("aria-required") === "true"),
+          value: names.join(", "),
+          empty: names.length === 0,
+        });
+        if (out.length >= 10) break;
+      }
+      return out;
+    })
+    .catch(() => []);
+
+  const validationErrors = await page
+    .evaluate(() => {
+      const msgs = new Set();
+      const sels = '[role="alert"], [aria-live="assertive"], .error, .field-error, .form-error, [data-error]';
+      for (const el of document.querySelectorAll(sels)) {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+        if (txt && txt.length <= 220) msgs.add(txt);
+        if (msgs.size >= 8) break;
+      }
+      return [...msgs];
+    })
+    .catch(() => []);
+
+  const requiredEmptyCount =
+    fields.filter((f) => f.required && f.empty).length +
+    fileInputs.filter((f) => f.required && f.empty).length;
+
+  const lines = [];
+  if (fields.length === 0 && fileInputs.length === 0) {
+    lines.push("form fields: none detected on current page");
+  } else {
+    lines.push(
+      `form fields (${fields.length + fileInputs.length} total${requiredEmptyCount > 0 ? `, ${requiredEmptyCount} required empty` : ""}):`
+    );
+    for (const f of fields) {
+      const tags = [
+        f.required ? "REQUIRED" : "",
+        f.disabled ? "disabled" : "",
+        f.invalid ? "INVALID" : "",
+      ].filter(Boolean);
+      const tagStr = tags.length ? ` (${tags.join(", ")})` : "";
+      const valStr = f.value ? JSON.stringify(f.value) : '""';
+      const optStr = f.options.length ? ` | options: ${f.options.join(", ")}` : "";
+      const errStr = f.validationMessage ? ` | error: ${f.validationMessage}` : "";
+      lines.push(`- [${f.ref}] ${f.kind} "${f.label}"${tagStr} = ${valStr}${optStr}${errStr}`);
+    }
+    for (const fi of fileInputs) {
+      const reqStr = fi.required ? " (REQUIRED)" : "";
+      lines.push(`- [${fi.selector}] file "${fi.label}"${reqStr} = ${fi.value ? JSON.stringify(fi.value) : "(none)"}`);
+    }
+  }
+  if (buttons.length > 0) {
+    lines.push(
+      "action buttons: " +
+        buttons.map((b) => `[${b.ref}] "${b.name}"${b.disabled ? " (disabled)" : ""}`).join(" · ")
+    );
+  }
+  if (validationErrors.length > 0) {
+    lines.push("validation errors: " + validationErrors.map((e) => JSON.stringify(e)).join(" | "));
+  }
+
+  return {
+    text: lines.join("\n"),
+    data: {
+      fields,
+      fileInputs,
+      buttons,
+      validationErrors,
+      requiredEmptyCount,
+    },
+  };
+}
+
+/**
+ * Select an option from either a native <select> OR a custom ARIA/React combobox/listbox
+ * (Ashby, Greenhouse, Lever, Workday, Radix, MUI, React-Select).
+ */
+export async function smartSelect(page, locator, values, { timeout = 15_000 } = {}) {
+  const list = Array.isArray(values) ? values : [values];
+  const primary = String(list[0] ?? "").trim();
+  if (!primary) throw new Error("select requires a non-empty value");
+
+  const meta = await locator
+    .evaluate((el) => ({
+      tag: el.tagName ? el.tagName.toLowerCase() : "",
+      role: (el.getAttribute("role") || "").toLowerCase(),
+      isInput: el.tagName === "INPUT" || Boolean(el.querySelector("input")),
+    }))
+    .catch(() => ({ tag: "", role: "", isInput: false }));
+
+  // 1. Native <select>
+  if (meta.tag === "select") {
+    try {
+      return await locator.selectOption(list, { timeout });
+    } catch {
+      try {
+        return await locator.selectOption(
+          list.map((label) => ({ label })),
+          { timeout }
+        );
+      } catch {
+        // Case-insensitive exact or substring match on native <option> labels
+        const needle = primary.toLowerCase();
+        const opts = await locator.evaluate((el) =>
+          Array.from(el.options || []).map((o) => ({
+            value: o.value,
+            label: (o.textContent || "").trim(),
+          }))
+        );
+        const exact = opts.find((o) => o.label.toLowerCase() === needle || o.value.toLowerCase() === needle);
+        const partial = exact || opts.find((o) => o.label.toLowerCase().includes(needle));
+        if (partial) {
+          return await locator.selectOption(partial.value, { timeout });
+        }
+        const preview = opts
+          .map((o) => o.label)
+          .filter(Boolean)
+          .slice(0, 10)
+          .join(", ");
+        throw new Error(`option "${primary}" not found in <select>${preview ? ` (available: ${preview})` : ""}`);
+      }
+    }
+  }
+
+  // 2. Custom ARIA / React combobox or listbox button
+  await humanClick(page, locator, { timeout });
+  await sleep(250);
+
+  const findVisibleOption = async (needleRaw) => {
+    const needle = needleRaw.toLowerCase();
+    const optionSel = '[role="option"], [role="menuitem"], [role="listbox"] li, [data-radix-collection-item], [class*="option"]';
+    const candidates = page.locator(optionSel);
+    const count = Math.min(await candidates.count().catch(() => 0), 80);
+    const visibleLabels = [];
+    let partialMatch = null;
+    for (let i = 0; i < count; i++) {
+      const item = candidates.nth(i);
+      const vis = await item.isVisible().catch(() => false);
+      if (!vis) continue;
+      const txt = ((await item.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim();
+      if (!txt) continue;
+      if (visibleLabels.length < 12) visibleLabels.push(txt.slice(0, 60));
+      const low = txt.toLowerCase();
+      if (low === needle) return { locator: item, matchedText: txt, visibleLabels };
+      if (!partialMatch && low.includes(needle)) partialMatch = { locator: item, matchedText: txt };
+    }
+    return { locator: partialMatch?.locator || null, matchedText: partialMatch?.matchedText || null, visibleLabels };
+  };
+
+  let found = await findVisibleOption(primary);
+
+  // If no option visible yet and combobox is searchable/typeable, type to filter and search again.
+  if (!found.locator && (meta.isInput || meta.role === "combobox")) {
+    await page.keyboard.press("ControlOrMeta+A").catch(() => {});
+    await page.keyboard.type(primary, { delay: 25 }).catch(() => {});
+    await sleep(350);
+    found = await findVisibleOption(primary);
+  }
+
+  if (found.locator) {
+    await humanClick(page, found.locator, { timeout });
+    return [found.matchedText || primary];
+  }
+
+  await page.keyboard.press("Escape").catch(() => {});
+  const hintList = found.visibleLabels.length ? ` (visible options: ${found.visibleLabels.join(", ")})` : "";
+  throw new Error(`could not find dropdown option "${primary}"${hintList}`);
+}
