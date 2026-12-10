@@ -402,7 +402,8 @@ export class GroupRuntimeManager {
         agent.id,
         paths,
         undefined,
-        this.store.getAgentGroupIds(agent.id)
+        this.store.getAgentGroupIds(agent.id),
+        this.store.getUserProfile().timezone
       );
       const dockerArgs = [
         "exec",

@@ -2204,7 +2204,16 @@ test("extension_ui_request pushes APNs notification when phone is offline and re
 test("detectHostTimezone resolves env, /etc/localtime zoneinfo symlink, and /etc/timezone cleanly", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-tz-test-"));
   try {
-    // 1. Explicit env overrides win (and strip leading colon)
+    // 0. App profile timezone (Settings -> About You -> Timezone) takes priority over env/host
+    assert.equal(
+      detectHostTimezone({ preferred: "America/New_York", env: { TZ: "UTC" }, localtimePath: "/nonexistent", timezoneFilePath: "/nonexistent" }),
+      "America/New_York"
+    );
+    // 13:30 UTC on Dec 10, 2026 = 08:30 EST in America/New_York (Thursday)
+    assert.equal(matchesCron("30 8 * * 4", new Date("2026-12-10T13:30:00Z"), "America/New_York"), true);
+    assert.equal(matchesCron("30 13 * * 4", new Date("2026-12-10T13:30:00Z"), "America/New_York"), false);
+
+    // 1. Explicit env overrides win when profile timezone is blank (and strip leading colon)
     assert.equal(
       detectHostTimezone({ env: { BNK_TIMEZONE: "America/New_York" }, localtimePath: "/nonexistent", timezoneFilePath: "/nonexistent" }),
       "America/New_York"

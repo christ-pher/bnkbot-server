@@ -343,7 +343,8 @@ class AgentProcess {
         agent.id,
         paths,
         undefined,
-        this.store.getAgentGroupIds(agent.id)
+        this.store.getAgentGroupIds(agent.id),
+        this.store.getUserProfile().timezone
       );
       const dockerArgs = [
         "exec",
@@ -1104,7 +1105,8 @@ class AgentProcess {
           agent.id,
           paths,
           undefined,
-          this.store.getAgentGroupIds(agent.id)
+          this.store.getAgentGroupIds(agent.id),
+          this.store.getUserProfile().timezone
         );
         const args = ["exec", "-i", "-w", "/workspace"];
         for (const k of Object.keys(envVars)) {
@@ -1177,7 +1179,8 @@ class AgentProcess {
           agent.id,
           paths,
           undefined,
-          this.store.getAgentGroupIds(agent.id)
+          this.store.getAgentGroupIds(agent.id),
+          this.store.getUserProfile().timezone
         );
         const args = ["exec", "-i", "-w", "/workspace"];
         // Pass bare `-e KEY` and supply values via child process env so secrets never appear in host ps/argv.
@@ -1471,11 +1474,12 @@ export class PiRuntimeManager {
     });
     // Ensure container exists (and auto-upgrades if lacking --init), then restart it cleanly.
     const existed = restartContainer(agent.id);
+    const tz = this.store.getUserProfile().timezone;
     if (!existed) {
-      ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id));
+      ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id), tz);
     } else {
-      // Also run ensureContainerRunning in case the restarted container was legacy (no --init / group change)
-      ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id));
+      // Also run ensureContainerRunning in case the restarted container was legacy (no --init / group / tz change)
+      ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id), tz);
     }
   }
 
@@ -1494,7 +1498,13 @@ export class PiRuntimeManager {
       agentId: agent.id,
       authToken: this.getAgentToken(agent.id),
     });
-    ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id));
+    ensureContainerRunning(
+      agent.id,
+      paths,
+      undefined,
+      this.store.getAgentGroupIds(agent.id),
+      this.store.getUserProfile().timezone
+    );
   }
 
   async stopAll(): Promise<void> {

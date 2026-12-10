@@ -63,14 +63,60 @@ export function parseCron(expr: string): ParsedCron {
   };
 }
 
-export function matchesCron(expr: string, date: Date): boolean {
-  const c = parseCron(expr);
-  if (!c.minute.has(date.getMinutes())) return false;
-  if (!c.hour.has(date.getHours())) return false;
-  if (!c.month.has(date.getMonth() + 1)) return false;
+const WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
 
-  const domMatch = c.dayOfMonth.has(date.getDate());
-  const dowMatch = c.dayOfWeek.has(date.getDay());
+function datePartsInZone(date: Date, timeZone?: string): {
+  minute: number;
+  hour: number;
+  day: number;
+  month: number;
+  dow: number;
+} {
+  if (!timeZone) {
+    return {
+      minute: date.getMinutes(),
+      hour: date.getHours(),
+      day: date.getDate(),
+      month: date.getMonth() + 1,
+      dow: date.getDay(),
+    };
+  }
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    weekday: "short",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+  }).formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return {
+    minute: Number.parseInt(get("minute"), 10),
+    hour: Number.parseInt(get("hour"), 10) % 24,
+    day: Number.parseInt(get("day"), 10),
+    month: Number.parseInt(get("month"), 10),
+    dow: WEEKDAY_MAP[get("weekday")] ?? date.getDay(),
+  };
+}
+
+export function matchesCron(expr: string, date: Date, timeZone?: string): boolean {
+  const c = parseCron(expr);
+  const p = datePartsInZone(date, timeZone);
+  if (!c.minute.has(p.minute)) return false;
+  if (!c.hour.has(p.hour)) return false;
+  if (!c.month.has(p.month)) return false;
+
+  const domMatch = c.dayOfMonth.has(p.day);
+  const dowMatch = c.dayOfWeek.has(p.dow);
   if (c.domWild && c.dowWild) return true;
   if (c.domWild) return dowMatch;
   if (c.dowWild) return domMatch;

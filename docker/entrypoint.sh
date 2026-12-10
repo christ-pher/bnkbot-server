@@ -8,8 +8,13 @@ if [ -s "$PERSIST_CRONTAB" ]; then
   /usr/bin/crontab.real "$PERSIST_CRONTAB" || true
 fi
 
-# Propagate container TZ into /etc/environment so Debian cron jobs inherit the VM timezone.
+# Configure container /etc/localtime, /etc/timezone, and /etc/environment from TZ so
+# shell commands, Pi, Chrome, and Debian cron all run in the configured timezone.
 if [ -n "${TZ:-}" ]; then
+  if [ -f "/usr/share/zoneinfo/$TZ" ]; then
+    ln -snf "/usr/share/zoneinfo/$TZ" /etc/localtime 2>/dev/null || true
+    printf '%s\n' "$TZ" > /etc/timezone 2>/dev/null || true
+  fi
   if [ -f /etc/environment ]; then
     grep -v '^TZ=' /etc/environment > /tmp/bnk-env.tmp 2>/dev/null || true
     printf 'TZ=%s\n' "$TZ" >> /tmp/bnk-env.tmp

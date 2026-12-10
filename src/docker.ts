@@ -92,10 +92,14 @@ function isValidTimeZone(tz: string): boolean {
  * so changes via `timedatectl` take effect even when Bun/systemd starts without TZ set.
  */
 export function detectHostTimezone(opts?: {
+  preferred?: string;
   env?: NodeJS.ProcessEnv;
   localtimePath?: string;
   timezoneFilePath?: string;
 }): string {
+  const preferred = opts?.preferred?.trim().replace(/^:/, "");
+  if (preferred && isValidTimeZone(preferred)) return preferred;
+
   const env = opts?.env ?? process.env;
   for (const raw of [env.BNK_TIMEZONE, env.TZ]) {
     const candidate = raw?.trim().replace(/^:/, "");
@@ -202,17 +206,18 @@ export function ensureContainerRunning(
   agentId: string,
   paths: AgentPaths,
   image = DEFAULT_DOCKER_IMAGE,
-  groupIds: string[] = []
+  groupIds: string[] = [],
+  preferredTimezone?: string
 ): string {
   const name = getContainerName(agentId);
   const state = getContainerState(agentId);
   const sortedGroups = [...new Set(groupIds)].sort();
   const desiredLabel = sortedGroups.join(",");
-  const hostTz = detectHostTimezone();
+  const effectiveTz = detectHostTimezone({ preferred: preferredTimezone });
   const browserTz =
     process.env.BNK_BROWSER_TIMEZONE && isValidTimeZone(process.env.BNK_BROWSER_TIMEZONE.trim())
       ? process.env.BNK_BROWSER_TIMEZONE.trim()
-      : hostTz;
+      : effectiveTz;
 
   if (state !== "missing") {
     const existingLabel = getContainerGroupLabel(name);
@@ -220,10 +225,10 @@ export function ensureContainerRunning(
     const hasInit = getContainerHasInit(name);
     if (
       (existingLabel !== null && existingLabel !== desiredLabel) ||
-      (existingTz !== null && existingTz !== hostTz) ||
+      (existingTz !== null && existingTz !== effectiveTz) ||
       hasInit === false
     ) {
-      // Group memberships changed, VM timezone changed, or legacy container lacks --init:
+      // Group memberships changed, timezone changed, or legacy container lacks --init:
       // recreate cleanly. Private /workspace, /pi-agent, /pi-sessions, and crontab persist.
       removeContainer(agentId);
     } else if (state === "running") {
@@ -241,13 +246,6 @@ export function ensureContainerRunning(
   for (const gid of sortedGroups) {
     const vol = ensureGroupVolume(gid);
     volumeArgs.push("-v", `${vol}:/groups/${gid}`);
-  }
-  const tzMountArgs: string[] = [];
-  if (fs.existsSync("/etc/localtime")) {
-    tzMountArgs.push("-v", "/etc/localtime:/etc/localtime:ro");
-  }
-  if (fs.existsSync("/etc/timezone")) {
-    tzMountArgs.push("-v", "/etc/timezone:/etc/timezone:ro");
   }
 
   execFileSync(
@@ -280,12 +278,11 @@ export function ensureContainerRunning(
       "no-new-privileges:true",
       "--add-host",
       "host.docker.internal:host-gateway",
-      // Match the host VM's timezone across shell, Node/Pi, cron, and Chrome.
+      // Match app profile / host VM timezone across shell, Node/Pi, cron, and Chrome.
       "-e",
-      `TZ=${hostTz}`,
+      `TZ=${effectiveTz}`,
       "-e",
       `BNK_BROWSER_TIMEZONE=${browserTz}`,
-      ...tzMountArgs,
       "-v",
       `${paths.workspace}:/workspace`,
       "-v",
@@ -300,7 +297,7 @@ export function ensureContainerRunning(
       "--label",
       `bnk.groups=${desiredLabel}`,
       "--label",
-      `bnk.tz=${hostTz}`,
+      `bnk.tz=${effectiveTz}`,
       image,
     ],
     {

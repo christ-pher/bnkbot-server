@@ -20,7 +20,7 @@ import {
   upsertMemory,
 } from "./brain.ts";
 import { matchesCron } from "./cron.ts";
-import { getContainerState, getDockerStatus, getGroupVolumeName, removeGroupVolume } from "./docker.ts";
+import { detectHostTimezone, getContainerState, getDockerStatus, getGroupVolumeName, removeGroupVolume } from "./docker.ts";
 import { GroupRuntimeManager } from "./group-runtime.ts";
 import { PiRuntimeManager, resolvePiBinary } from "./pi-runtime.ts";
 import { Store } from "./store.ts";
@@ -2867,11 +2867,12 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     if (key === lastTickMinute) return [];
     lastTickMinute = key;
 
+    const effectiveTz = detectHostTimezone({ preferred: store.getUserProfile().timezone });
     const triggered: Promise<void>[] = [];
     for (const cron of store.listCrons()) {
       if (!cron.enabled) continue;
       try {
-        if (matchesCron(cron.schedule, now)) {
+        if (matchesCron(cron.schedule, now, effectiveTz)) {
           triggered.push(executeCronJob(cron.id));
         }
       } catch {
