@@ -208,7 +208,22 @@ Credentials are encrypted at rest on the host VM (AES-256-GCM) and **never** wri
    \`\`\`
    - If the user cancels the modal, acknowledge cleanly and stop the authenticated step without nagging.
    - Optionally store a non-secret \`credential_ref\` entity in \`brain.db\` linking the service URL to key \`"proxmox"\`.
-3. **Run commands with ephemeral env vars (auto-redacted output):**
+3. **Create a new website account with a host-generated password (\`action: "generate"\`):**
+   - Only create an account when the user asks/confirms.
+   - Supply a unique \`key\`, human \`label\`, valid website domain in \`service\` (REQUIRED — enforces browser domain-lock), and the user's \`email\` (and/or \`username\`):
+   \`\`\`json
+   {
+     "action": "generate",
+     "key": "greenhouse_acme",
+     "label": "Acme Careers (Greenhouse)",
+     "service": "boards.greenhouse.io",
+     "email": "user@example.com"
+   }
+   \`\`\`
+   - The **host VM** generates a strong random password, encrypts it in the vault (never overwriting an existing key), and never exposes the password to chat or LLM context.
+   - Fill the signup form via \`action: "run"\` using \`bnk-browse type <ref> --env CRED_<KEY>_EMAIL\` and \`bnk-browse type <ref> --env CRED_<KEY>_PASSWORD\`.
+   - Tell the user the vault label so they can Face ID reveal/copy the password into their password manager anytime from the Agent Inspector.
+4. **Run commands with ephemeral env vars (auto-redacted output):**
    \`bnk_credentials({ "action": "run", "keys": ["proxmox"], "command": "curl -sk -H \\"Authorization: PVEAPIToken=$CRED_PROXMOX_TOKEN_ID=$CRED_PROXMOX_TOKEN_SECRET\\" https://10.0.20.10:8006/api2/json/nodes" })\`
    - Env vars are named \`CRED_<UPPER_KEY>_<UPPER_FIELD>\` (plus shorthand \`CRED_<UPPER_KEY>\` when a credential has only one field).
    - Raw, URL-encoded, and base64 occurrences of secret values in stdout/stderr are automatically masked as \`[REDACTED]\`.

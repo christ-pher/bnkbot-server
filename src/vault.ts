@@ -73,6 +73,32 @@ export function extractAllowedDomains(service?: string): string[] {
   return [...out];
 }
 
+export function generateStrongPassword(length = 24, includeSymbols = true): string {
+  const len = Math.max(16, Math.min(40, Math.floor(length || 24)));
+  const lower = "abcdefghijklmnopqrstuvwxyz";
+  const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const digits = "0123456789";
+  const symbols = "!@#%^&*-_=+";
+  const pools = includeSymbols ? [lower, upper, digits, symbols] : [lower, upper, digits];
+  const all = pools.join("");
+
+  const chars: string[] = [];
+  for (const pool of pools) {
+    chars.push(pool[crypto.randomInt(pool.length)]);
+  }
+  while (chars.length < len) {
+    chars.push(all[crypto.randomInt(all.length)]);
+  }
+  // Unbiased Fisher-Yates shuffle using CSPRNG
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join("");
+}
+
 export class CredentialVault {
   readonly dataDir: string;
   private readonly masterKey: Buffer;
@@ -209,6 +235,124 @@ export class CredentialVault {
     if (next.length === list.length) return false;
     this.saveAll(agentId, next);
     return true;
+  }
+
+  getCredential(
+    agentId: string,
+    rawKey: string
+  ): (StoredCredential & { allowedDomains: string[] }) | null {
+    const key = normalizeCredKey(rawKey);
+    const found = this.loadAll(agentId).find((c) => c.key === key);
+    if (!found) return null;
+    return {
+      ...found,
+      fields: { ...found.fields },
+      allowedDomains: extractAllowedDomains(found.service),
+    };
+  }
+
+  /**
+   * Host-side credential generation for agent account signups:
+   * - Generates a CSPRNG password strictly on the host VM (never returned to the LLM).
+   * - Requires a valid domain (`service`) so browser auto-typing is always domain-locked.
+   * - Requires `email` and/or `username`.
+   * - Refuses to overwrite an existing key (throws with statusCode 409).
+   */
+  generateCredential(
+    agentId: string,
+    input: {
+      key: string;
+      label: string;
+      service: string;
+      email?: string;
+      username?: string;
+      length?: number;
+      includeSymbols?: boolean;
+      extraFields?: Record<string, string>;
+    }
+  ): CredentialMeta & { allowedDomains: string[]; envVars: string[] } {
+    const MAX_CREDENTIALS_PER_AGENT = 100;
+    const key = normalizeCredKey(input.key);
+    const label = String(input.label || "").trim().slice(0, 80);
+    if (label.length < 2) {
+      throw new Error("label is required (e.g. 'Greenhouse Job Account')");
+    }
+
+    const service = String(input.service || "").trim().slice(0, 200);
+    const allowedDomains = extractAllowedDomains(service);
+    if (allowedDomains.length === 0) {
+      throw new Error(
+        "service must include a valid website domain (e.g. 'greenhouse.io' or 'https://jobs.lever.co') so the password is domain-locked"
+      );
+    }
+
+    const email = typeof input.email === "string" ? input.email.trim().slice(0, 160) : "";
+    const username = typeof input.username === "string" ? input.username.trim().slice(0, 160) : "";
+    if (!email && !username) {
+      throw new Error("email or username is required");
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new Error("email must be a valid email address");
+    }
+
+    const list = this.loadAll(agentId);
+    if (list.some((c) => c.key === key)) {
+      const err = new Error(
+        `Credential "${key}" already exists. Agents cannot overwrite existing vault entries — pick a new key or ask the user to update it.`
+      );
+      (err as Error & { statusCode?: number }).statusCode = 409;
+      throw err;
+    }
+    if (list.length >= MAX_CREDENTIALS_PER_AGENT) {
+      throw new Error(`Vault limit reached (${MAX_CREDENTIALS_PER_AGENT} credentials per agent)`);
+    }
+
+    const fields: Record<string, string> = {};
+    if (email) fields.email = email;
+    if (username && username !== email) fields.username = username;
+
+    if (input.extraFields && typeof input.extraFields === "object") {
+      let added = 0;
+      for (const [rawK, rawV] of Object.entries(input.extraFields)) {
+        if (added >= 5) break;
+        const fk = rawK.trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_").slice(0, 32);
+        if (!fk || fk === "password" || fk === "email" || fk === "username") continue;
+        if (typeof rawV === "string" && rawV.trim()) {
+          fields[fk] = rawV.trim().slice(0, 200);
+          added++;
+        }
+      }
+    }
+
+    fields.password = generateStrongPassword(
+      input.length ?? 24,
+      input.includeSymbols !== false
+    );
+
+    const now = new Date().toISOString();
+    const next: StoredCredential = {
+      key,
+      label,
+      service,
+      fields,
+      createdAt: now,
+      updatedAt: now,
+    };
+    list.push(next);
+    this.saveAll(agentId, list);
+
+    const upperKey = key.toUpperCase();
+    const envVars = Object.keys(fields).map((f) => `CRED_${upperKey}_${f.toUpperCase()}`);
+    return {
+      key: next.key,
+      label: next.label,
+      service: next.service,
+      fields: Object.keys(next.fields),
+      allowedDomains,
+      envVars,
+      createdAt: next.createdAt,
+      updatedAt: next.updatedAt,
+    };
   }
 
   /**

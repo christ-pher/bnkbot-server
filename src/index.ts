@@ -593,6 +593,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       if (rest === "credentials" && method === "GET") return true;
       if (
         (rest === "credentials/request" ||
+          rest === "credentials/generate" ||
           rest === "credentials/run" ||
           rest === "brain/query" ||
           rest === "brain/write" ||
@@ -1519,6 +1520,37 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       }
 
       // --- Agent Encrypted Credential Vault endpoints (zero secrets in chat) ---
+      const credRevealMatch = pathname.match(
+        /^\/api\/agents\/([^/]+)\/credentials\/([^/]+)\/reveal$/
+      );
+      if (credRevealMatch && method === "GET") {
+        // Strictly admin-only (blocked for scoped agent tokens by isAllowedForAgent)
+        const agentId = decodeURIComponent(credRevealMatch[1]);
+        const key = decodeURIComponent(credRevealMatch[2]);
+        if (!store.getAgent(agentId)) {
+          sendJson(res, 404, { error: "Agent not found" });
+          return;
+        }
+        let revealed;
+        try {
+          revealed = vault.getCredential(agentId, key);
+        } catch {
+          revealed = null;
+        }
+        if (!revealed) {
+          sendJson(res, 404, { error: "Credential not found" });
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store, no-cache, must-revalidate",
+          pragma: "no-cache",
+          "access-control-allow-origin": "*",
+        });
+        res.end(JSON.stringify({ credential: revealed }));
+        return;
+      }
+
       const credSubMatch = pathname.match(
         /^\/api\/agents\/([^/]+)\/credentials(?:\/([^/]+))?$/
       );
@@ -1555,6 +1587,30 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             fields,
           });
           sendJson(res, 201, { credential: meta });
+          return;
+        }
+
+        if (subOp === "generate" && method === "POST") {
+          const body = await readJsonBody(req);
+          try {
+            const generated = vault.generateCredential(agentId, {
+              key: typeof body.key === "string" ? body.key : "",
+              label: typeof body.label === "string" ? body.label : "",
+              service: typeof body.service === "string" ? body.service : "",
+              email: typeof body.email === "string" ? body.email : undefined,
+              username: typeof body.username === "string" ? body.username : undefined,
+              length: typeof body.length === "number" ? body.length : undefined,
+              includeSymbols: typeof body.includeSymbols === "boolean" ? body.includeSymbols : undefined,
+              extraFields:
+                body.extraFields && typeof body.extraFields === "object" && !Array.isArray(body.extraFields)
+                  ? (body.extraFields as Record<string, string>)
+                  : undefined,
+            });
+            sendJson(res, 201, { credential: generated });
+          } catch (err) {
+            const code = (err as Error & { statusCode?: number }).statusCode || 400;
+            sendJson(res, code, { error: err instanceof Error ? err.message : String(err) });
+          }
           return;
         }
 

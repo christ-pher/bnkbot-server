@@ -544,12 +544,22 @@ export default function (pi: ExtensionAPI) {
     name: "bnk_credentials",
     label: "Secure Credential Vault",
     description:
-      "Securely list, request (via a private iOS modal — NEVER stored in chat), or run commands using stored credentials injected only as ephemeral env vars with automatic output redaction.",
+      "Securely list, request (via a private iOS modal — NEVER stored in chat), generate (host-generated random password for creating a new site account — requires domain + email/username, never overwrites existing keys, password never exposed to chat), or run commands using stored credentials injected only as ephemeral env vars with automatic output redaction.",
     parameters: Type.Object({
-      action: Type.Union([Type.Literal("list"), Type.Literal("request"), Type.Literal("run")]),
-      key: Type.Optional(Type.String({ description: "For request: lowercase slug, e.g. github, proxmox_api" })),
-      label: Type.Optional(Type.String({ description: "For request: human label shown in secure iOS prompt" })),
-      service: Type.Optional(Type.String({ description: "For request: optional service/domain e.g. github.com" })),
+      action: Type.Union([
+        Type.Literal("list"),
+        Type.Literal("request"),
+        Type.Literal("generate"),
+        Type.Literal("run"),
+      ]),
+      key: Type.Optional(Type.String({ description: "For request/generate: unique lowercase slug, e.g. greenhouse_jobs, acme_portal" })),
+      label: Type.Optional(Type.String({ description: "For request/generate: human label shown in vault (required for generate)" })),
+      service: Type.Optional(Type.String({ description: "For request/generate: website domain/URL e.g. greenhouse.io (REQUIRED for generate — enforces browser domain-locking)" })),
+      email: Type.Optional(Type.String({ description: "For generate: account email address (email or username required)" })),
+      username: Type.Optional(Type.String({ description: "For generate: optional account username (email or username required)" })),
+      length: Type.Optional(Type.Number({ description: "For generate: password length 16-40 (default 24)" })),
+      includeSymbols: Type.Optional(Type.Boolean({ description: "For generate: include symbols !@#%^&*-_=+ (default true)" })),
+      extraFields: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "For generate: optional non-secret metadata fields (e.g. phone, recovery_email)" })),
       reason: Type.Optional(Type.String({ description: "For request: why the agent needs this credential" })),
       fields: Type.Optional(
         Type.Array(
@@ -594,6 +604,42 @@ export default function (pi: ExtensionAPI) {
             {
               type: "text",
               text: \`Credential '\${data.credential.key}' saved securely in host vault (fields: \${data.credential.fields.join(", ")}). Use bnk_credentials(action="run", keys=["\${data.credential.key}"], command=...) to use it without exposing secrets.\`,
+            },
+          ],
+          details: data,
+        };
+      }
+      if (params.action === "generate") {
+        if (!params.key || !params.label || !params.service || (!params.email && !params.username)) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "action='generate' requires key, label, service (website domain), and email or username.",
+              },
+            ],
+            details: {},
+          };
+        }
+        const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/credentials/generate\`, {
+          method: "POST",
+          body: JSON.stringify({
+            key: params.key,
+            label: params.label,
+            service: params.service,
+            email: params.email,
+            username: params.username,
+            length: params.length,
+            includeSymbols: params.includeSymbols,
+            extraFields: params.extraFields,
+          }),
+        });
+        const c = data.credential;
+        return {
+          content: [
+            {
+              type: "text",
+              text: \`Host generated a strong password and saved credential '\${c.key}' ("\${c.label}") in your encrypted vault (domain-locked to: \${(c.allowedDomains || []).join(", ")}). Env vars available via action="run": \${(c.envVars || []).join(", ")}. The user can reveal/copy it anytime via Face ID in the Agent Inspector.\`,
             },
           ],
           details: data,

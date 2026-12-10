@@ -1645,3 +1645,162 @@ test("bnk_browser Pi extension executes open, forms, batch, select, and vision l
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("host-side credential generate requires domain+email, blocks overwrites/reveal for agents, redacts secrets, and allows admin reveal", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-cred-gen-test-"));
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "admin-gen-token",
+    defaultRuntime: "host",
+  });
+  const srvAddr = await app.start();
+  const base = `http://127.0.0.1:${srvAddr.port}`;
+  const adminHeaders = {
+    authorization: "Bearer admin-gen-token",
+    "content-type": "application/json",
+  };
+
+  try {
+    const resA = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "Karl", runtime: "host" }),
+    });
+    const { agent: agentA } = (await resA.json()) as { agent: { id: string } };
+    const resB = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "OtherBot", runtime: "host" }),
+    });
+    const { agent: agentB } = (await resB.json()) as { agent: { id: string } };
+
+    const envA = fs.readFileSync(path.join(app.store.getAgentPaths(agentA.id).agentDir, "env.sh"), "utf8");
+    const tokenA = envA.match(/BNK_SERVER_TOKEN='([^']+)'/)![1];
+    const headersA = {
+      authorization: `Bearer ${tokenA}`,
+      "content-type": "application/json",
+    };
+
+    // 1. Validation failures -> 400 (missing domain, invalid domain, missing email/username, bad email, missing label)
+    const badPayloads = [
+      { key: "bad1", label: "Test", service: "", email: "chris@example.com" },
+      { key: "bad2", label: "Test", service: "not a domain", email: "chris@example.com" },
+      { key: "bad3", label: "Test", service: "greenhouse.io" },
+      { key: "bad4", label: "Test", service: "greenhouse.io", email: "not-an-email" },
+      { key: "bad5", label: "", service: "greenhouse.io", email: "chris@example.com" },
+    ];
+    for (const payload of badPayloads) {
+      const r = await fetch(`${base}/api/agents/${agentA.id}/credentials/generate`, {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify(payload),
+      });
+      assert.equal(r.status, 400, `Expected 400 for ${JSON.stringify(payload)}, got ${r.status}`);
+    }
+
+    // 2. Valid generate -> 201, returns metadata + allowedDomains + envVars, NEVER returns password
+    const genRes = await fetch(`${base}/api/agents/${agentA.id}/credentials/generate`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        key: "acme_jobs",
+        label: "Acme Careers",
+        service: "https://boards.greenhouse.io/acme",
+        email: "chris@example.com",
+        extraFields: { phone: "555-0100", password: "ATTACKER_OVERRIDE_IGNORED" },
+      }),
+    });
+    assert.equal(genRes.status, 201);
+    const genText = await genRes.text();
+    const genJson = JSON.parse(genText) as {
+      credential: {
+        key: string;
+        label: string;
+        allowedDomains: string[];
+        envVars: string[];
+        fields: string[];
+      };
+    };
+    assert.equal(genJson.credential.key, "acme_jobs");
+    assert.deepEqual(genJson.credential.allowedDomains, ["boards.greenhouse.io"]);
+    assert.ok(genJson.credential.envVars.includes("CRED_ACME_JOBS_EMAIL"));
+    assert.ok(genJson.credential.envVars.includes("CRED_ACME_JOBS_PASSWORD"));
+
+    // 3. Overwrite attempt with same key -> 409 Conflict
+    const dupRes = await fetch(`${base}/api/agents/${agentA.id}/credentials/generate`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        key: "acme_jobs",
+        label: "Clobber Attempt",
+        service: "evil.com",
+        email: "attacker@evil.com",
+      }),
+    });
+    assert.equal(dupRes.status, 409);
+
+    // 4. Scoped agent is BLOCKED (403) from revealing own vault OR generating into Agent B's vault
+    assert.equal(
+      (await fetch(`${base}/api/agents/${agentA.id}/credentials/acme_jobs/reveal`, { headers: headersA })).status,
+      403
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/api/agents/${agentB.id}/credentials/generate`, {
+          method: "POST",
+          headers: headersA,
+          body: JSON.stringify({
+            key: "hijack",
+            label: "Hijack",
+            service: "example.com",
+            email: "a@b.com",
+          }),
+        })
+      ).status,
+      403
+    );
+
+    // 5. Admin reveals credential -> 200, Cache-Control: no-store, strong CSPRNG password (and not leaked in genText)
+    const revRes = await fetch(`${base}/api/agents/${agentA.id}/credentials/acme_jobs/reveal`, {
+      headers: adminHeaders,
+    });
+    assert.equal(revRes.status, 200);
+    assert.ok((revRes.headers.get("cache-control") || "").includes("no-store"));
+    const revJson = (await revRes.json()) as {
+      credential: {
+        key: string;
+        allowedDomains: string[];
+        fields: { email: string; password: string; phone?: string };
+      };
+    };
+    const pw = revJson.credential.fields.password;
+    assert.equal(revJson.credential.fields.email, "chris@example.com");
+    assert.equal(revJson.credential.fields.phone, "555-0100");
+    assert.notEqual(pw, "ATTACKER_OVERRIDE_IGNORED");
+    assert.equal(pw.length, 24);
+    assert.ok(/[a-z]/.test(pw) && /[A-Z]/.test(pw) && /[0-9]/.test(pw) && /[!@#%^&*\-_=+]/.test(pw));
+    assert.equal(genText.includes(pw), false);
+
+    // 6. Agent A runs with generated credential -> gets domain-lock env var & values are redacted from stdout
+    const runRes = await fetch(`${base}/api/agents/${agentA.id}/credentials/run`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        keys: ["acme_jobs"],
+        command: `node -e 'console.log("DOM=" + process.env.CRED_ACME_JOBS_ALLOWED_DOMAINS, "EMAIL_MATCH=" + (process.env.CRED_ACME_JOBS_EMAIL === "chris@example.com"), "PW=" + process.env.CRED_ACME_JOBS_PASSWORD)'`,
+      }),
+    });
+    assert.equal(runRes.status, 200);
+    const runJson = (await runRes.json()) as { exitCode: number; stdout: string };
+    assert.equal(runJson.exitCode, 0);
+    assert.ok(runJson.stdout.includes("DOM=boards.greenhouse.io"));
+    assert.ok(runJson.stdout.includes("EMAIL_MATCH=true"));
+    assert.equal(runJson.stdout.includes(pw), false);
+    assert.ok(runJson.stdout.includes("[REDACTED]"));
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
