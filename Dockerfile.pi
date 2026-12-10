@@ -60,5 +60,8 @@ RUN chmod +x /usr/local/bin/bnk-entrypoint.sh /usr/local/bin/bnk-crontab-wrapper
 RUN mkdir -p /workspace /pi-agent/extensions /pi-agent/skills /pi-sessions
 WORKDIR /workspace
 
+ARG BNK_DOCKER_HASH=""
+LABEL bnk.docker_hash="${BNK_DOCKER_HASH}"
+
 ENTRYPOINT ["/usr/local/bin/bnk-entrypoint.sh"]
 CMD ["sleep", "infinity"]

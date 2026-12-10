@@ -89,11 +89,19 @@ main() {
     fi
   fi
 
-  # 2. Rebuild Docker image automatically if Dockerfile.pi or docker/ changed (or --rebuild-image)
+  # 2. Rebuild Docker image automatically if Dockerfile.pi or docker/ changed,
+  #    or if the built image's bnk.docker_hash label is stale/missing (or --rebuild-image).
+  local DESIRED_DOCKER_HASH BUILT_DOCKER_HASH=""
+  DESIRED_DOCKER_HASH="$(git rev-parse HEAD:Dockerfile.pi HEAD:docker 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  if command -v docker >/dev/null 2>&1; then
+    BUILT_DOCKER_HASH="$(docker image inspect -f '{{index .Config.Labels "bnk.docker_hash"}}' bnk-pi-agent:latest 2>/dev/null || true)"
+  fi
   local IMAGE_REBUILT=0
-  if [[ "$FORCE_IMAGE" -eq 1 ]] || echo "$CHANGED_FILES" | grep -qE '^(Dockerfile\.pi|docker/)'; then
+  if [[ "$FORCE_IMAGE" -eq 1 ]] \
+    || echo "$CHANGED_FILES" | grep -qE '^(Dockerfile\.pi|docker/)' \
+    || { [[ -n "$DESIRED_DOCKER_HASH" ]] && [[ "$BUILT_DOCKER_HASH" != "$DESIRED_DOCKER_HASH" ]]; }; then
     echo "==> Rebuilding Docker image bnk-pi-agent:latest..."
-    docker build -t bnk-pi-agent:latest -f Dockerfile.pi .
+    docker build --build-arg "BNK_DOCKER_HASH=${DESIRED_DOCKER_HASH}" -t bnk-pi-agent:latest -f Dockerfile.pi .
     IMAGE_REBUILT=1
   fi
 
