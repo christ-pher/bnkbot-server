@@ -117,7 +117,14 @@ description: Drive the live stealth Chrome browser directly via the first-class 
 
 # Live Stealth Browser (\`bnk_browser\` tool)
 
-Use the first-class **\`bnk_browser\`** tool directly — it talks to the persistent stealth Google Chrome (Patchright on Xvfb) with **zero shell escaping** and keeps the live page open across turns. Cookies persist in \`/workspace/.browser-profile\`.
+Use the first-class **\`bnk_browser\`** tool directly — it talks to the persistent headed stealth Google Chrome (Patchright on Xvfb, optional authenticated proxy) with **zero shell escaping** and keeps the live page open across turns. Cookies persist in \`/workspace/.browser-profile\`.
+
+## Stealth Persona & Health Check
+- Run \`bnk-browse doctor https://example.com\` before bot-sensitive work. It audits \`navigator.webdriver\`, UA/client hints, WebGL1/2, plugins, locale/language, timezone, screen/window, canvas, fonts, and the launch persona. Normal headed mode should report \`warnings: []\`.
+- \`bnk-browse status\` shows engine, headless state, locale/languages, timezone, screen, and proxy.
+- Keep locale/timezone aligned with the proxy/IP region when \`BNK_BROWSER_PROXY\` is set; the browser sends a matching \`Accept-Language\`.
+- Human pacing is on by default for mouse movement, typing, scrolling, navigation dwell, and batch form steps. Set \`BNK_BROWSER_HUMAN_PACE=0\` only for speed-sensitive cron jobs.
+- A headless fallback (no Xvfb) is more detectable. Prefer headed Chrome plus a residential/quality proxy for bot-sensitive sites.
 
 ## Golden Rule: Stay Live — Don't Write Throwaway Scripts
 - **For interactive forms, job applications, checkouts, and exploratory flows:** ALWAYS stay live in \`bnk_browser\` using \`open\` → \`forms\` → \`batch\` → \`look\`. If a conditional field appears or a dropdown fails mid-form, you see the fresh state immediately and adapt right where you are—never close Chrome and rewrite a script from scratch.
@@ -154,7 +161,7 @@ Use the first-class **\`bnk_browser\`** tool directly — it talks to the persis
    \`bnk_browser({ "action": "read", "url": "https://...", "readMode": "markdown" })\` (also supports \`"text"\` and \`"map"\`).
 
 ## All \`bnk_browser\` Actions
-- **Inspect:** \`open\`, \`look\`, \`forms\`, \`snapshot\` (\`interactive: false\` for full tree), \`read\`, \`tabs\`, \`status\`
+- **Inspect:** \`open\`, \`look\`, \`forms\`, \`snapshot\` (\`interactive: false\` for full tree), \`read\`, \`tabs\`, \`status\`, \`challenge\` (detect and autonomously attempt Cloudflare/DataDome/reCAPTCHA/hCaptcha challenges)
 - **Act live:** \`batch\`, \`click\` (\`target\` or \`at: "x,y"\`), \`drag\` (\`target\`/\`at\` → \`to\`, \`toAt: "x,y"\`, or relative \`dx\`/\`dy\`; optional \`holdMs\`, \`dragSteps\`, \`right\`), \`type\` (\`fast: true\` for long essays), \`select\`, \`check\`, \`uncheck\`, \`hover\`, \`press\`, \`scroll\` (\`down|up|top|bottom|<ref>\`), \`wait\` (\`text\`/\`gone\`/\`target\`/\`url\`/\`ms\`), \`upload\`, \`back\`, \`forward\`, \`reload\`
 - **Tabs & dialogs:** \`tab_new\`, \`tab_switch\`, \`tab_close\`, \`dialogs\` (\`value: "accept"|"dismiss"\`), \`eval\`, \`stop\`
 - **Parallel / cron isolation:** Pass \`session: "my-job"\` to keep separate tabs without moving the main \`default\` tab.
@@ -176,7 +183,7 @@ NEVER pass passwords or API tokens into \`bnk_browser\`, and NEVER try to inject
 3. Continue right on the logged-in page with \`bnk_browser\`!
 
 ## Handling Warnings & Repeatable Cron Scripts
-- \`warning: possible bot challenge / access block\`: tell the user what you hit.
+- \`warning: possible bot challenge / access block\`: first call \`bnk_browser({ "action": "challenge" })\`. It waits for Cloudflare JS clearance, clicks Turnstile/reCAPTCHA/hCaptcha checkboxes, handles press-and-hold/DataDome sliders, and returns a screenshot when an image grid remains. For image grids use \`look\` and \`click --at x,y\`; do not use external captcha-solving APIs or farms.
 - \`warning: login form detected\`: you are logged out.
 - For **repeatable background cron scripts** only, \`bnk-browse run /workspace/scripts/flow.mjs\` still works using \`launchStealthContext()\` from \`/usr/local/lib/bnk-browser/stealth.mjs\`.
 `,

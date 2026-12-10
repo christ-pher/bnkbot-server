@@ -265,6 +265,7 @@ async function navigate(page, url, flags = {}) {
   const res = await page.goto(url, { waitUntil: "domcontentloaded", timeout });
   st.status = res?.status() ?? st.status;
   await lib.settle(page, { timeout: 5000 });
+  await lib.humanPause(120, 380);
   const notes = [];
   if (flags["wait-for"]) {
     const ok = await page
@@ -316,6 +317,7 @@ async function stateWithSnapshot(page, sessionName, flags, okLine) {
 async function afterAction(page, sessionName, flags, okLine) {
   // Give a click/keypress a moment to start a navigation before deciding the page is settled.
   await page.waitForTimeout(300).catch(() => {});
+  await lib.humanPause(100, 300);
   await lib.settle(page, { timeout: 5000 });
   // An action may have opened a popup that is now the active tab.
   const s = getSession(sessionName);
@@ -344,6 +346,7 @@ Interactive (stateful — refs like e12 come from the latest snapshot):
   upload <ref> <file> [file...]
   screenshot [path] [--annotate] [--full-page] [--for <ref>]
   dialogs accept|dismiss     how to answer alert/confirm/prompt (default dismiss)
+  challenge [--timeout ms]   detect and attempt autonomous Cloudflare/DataDome/reCAPTCHA/hCaptcha challenge handling
   Add --no-snapshot to any action to skip the page snapshot in the reply.
 
 Reading (current page, or pass a URL to read it in a throwaway tab):
@@ -543,6 +546,8 @@ async function handle(req) {
             throw new Error(`unsupported batch step action "${act}"`);
           }
 
+          // Human cadence between form steps without making batch calls painfully slow.
+          await lib.humanPause(180, 620);
           // Stop cleanly if this step navigated or opened a new tab so remaining steps don't hit stale refs.
           await p.waitForTimeout(120).catch(() => {});
           if (i < steps.length - 1 && (p.url() !== startUrl || s.pages.length !== startTabCount)) {
@@ -866,18 +871,51 @@ async function handle(req) {
       return { text, data: { result } };
     }
 
+    case "challenge": {
+      const p = await page();
+      const shot = path.join(SCREENSHOT_DIR, `challenge-${Date.now()}.png`);
+      const res = await lib.solveChallenge(p, {
+        timeout: num(flags.timeout, 30_000),
+        screenshotPath: shot,
+      });
+      const okLine = res.solved
+        ? (res.type ? `ok: challenge solved (${res.type})` : "ok: no challenge detected")
+        : `challenge: still present (${res.type || "unknown"})`;
+      const state = await stateWithSnapshot(p, sessionName, flags, okLine);
+      const extra = [
+        `attempts: ${res.attempts.join(" · ") || "none"}`,
+        res.screenshotPath ? `screenshot: ${res.screenshotPath}` : "",
+        !res.solved
+          ? "hint: use `look` / `screenshot --annotate` to inspect image-grid captcha cells, then click --at x,y (no third-party solver used)"
+          : "",
+      ].filter(Boolean);
+      return {
+        text: `${state.text}\n${extra.join("\n")}`,
+        data: { ...state.data, challenge: res },
+      };
+    }
+
     case "doctor": {
       const url = pos[0] || "https://example.com";
       return withTempPage(url, flags, async (p) => {
         const seen = await p.evaluate(DOCTOR_PROBE, undefined, undefined, false);
+        const launch = context?.bnkStealth ?? null;
         const warnings = [];
         if (seen.webdriver) warnings.push("navigator.webdriver is true");
         if (/Headless/i.test(seen.userAgent) || (seen.uaBrands || []).some((b) => /Headless/i.test(b))) warnings.push("UA / client hints mention Headless");
-        if (/swiftshader|llvmpipe/i.test(seen.webglRenderer || "")) warnings.push("WebGL exposes a software renderer");
+        if (/swiftshader|llvmpipe|softpipe|software/i.test(seen.webglRenderer || "")) warnings.push("WebGL exposes a software renderer");
         if (!seen.webglRenderer) warnings.push("WebGL unavailable");
         if (seen.plugins === 0) warnings.push("navigator.plugins is empty");
         if (!/\[native code\]/.test(seen.getParameterToString || "[native code]")) warnings.push("getParameter override is visible");
-        const data = { launch: context?.bnkStealth ?? null, seen, warnings };
+        if (!seen.windowChrome) warnings.push("window.chrome missing");
+        if (seen.pdfViewerEnabled === false) warnings.push("navigator.pdfViewerEnabled is false");
+        if (!Array.isArray(seen.languages) || seen.languages.length === 0) warnings.push("navigator.languages is empty");
+        if (seen.hardwareConcurrency > 32) warnings.push("hardwareConcurrency is unusually high (>32)");
+        if (seen.deviceMemory != null && seen.deviceMemory > 32) warnings.push("deviceMemory is unusually high (>32 GB)");
+        if (launch?.locale && seen.language !== launch.locale) warnings.push(`locale mismatch: browser reports ${seen.language}, persona is ${launch.locale}`);
+        if (launch?.timezoneId && String(seen.timezone).replace(/^Etc\//, "") !== String(launch.timezoneId).replace(/^Etc\//, "")) warnings.push(`timezone mismatch: browser reports ${seen.timezone}, persona is ${launch.timezoneId}`);
+        if (launch?.screen && seen.screen !== `${launch.screen.width}x${launch.screen.height}`) warnings.push(`screen mismatch: browser reports ${seen.screen}, persona is ${launch.screen.width}x${launch.screen.height}`);
+        const data = { launch, seen, warnings };
         return { text: JSON.stringify(data, null, 2), data };
       });
     }
@@ -889,28 +927,106 @@ async function handle(req) {
 
 const DOCTOR_PROBE = `(async () => {
   const gl = document.createElement("canvas").getContext("webgl");
+  const gl2 = document.createElement("canvas").getContext("webgl2");
   const dbg = gl && gl.getExtension("WEBGL_debug_renderer_info");
+  const dbg2 = gl2 && gl2.getExtension("WEBGL_debug_renderer_info");
   const hints = navigator.userAgentData
-    ? await navigator.userAgentData.getHighEntropyValues(["fullVersionList", "platform"])
+    ? await navigator.userAgentData.getHighEntropyValues([
+        "fullVersionList", "platform", "platformVersion", "architecture",
+        "bitness", "model", "uaFullVersion", "wow64"
+      ]).catch(() => null)
     : null;
   const notif = await navigator.permissions.query({ name: "notifications" }).then((r) => r.state).catch(() => "error");
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 300;
+  canvas.height = 80;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.textBaseline = "top";
+    ctx.fillStyle = "#f2f2f2";
+    ctx.fillRect(0, 0, 300, 80);
+    ctx.fillStyle = "#123456";
+    ctx.font = "16px sans-serif";
+    ctx.fillText("BNK fingerprint probe 0123456789", 8, 12);
+    ctx.strokeStyle = "#654321";
+    ctx.beginPath();
+    ctx.arc(240, 40, 18, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  const canvasHash = canvas.toDataURL().slice(-80);
+
+  const fontProbe = {};
+  const fonts = [
+    "Arial", "Helvetica", "Times New Roman", "Georgia", "Verdana",
+    "Courier New", "Tahoma", "Trebuchet MS", "Comic Sans MS", "Impact",
+    "Arial Black", "Palatino Linotype", "Lucida Console", "Segoe UI",
+    "Roboto", "Noto Sans", "DejaVu Sans", "Liberation Sans", "Cantarell",
+    "Ubuntu", "Open Sans", "FreeSans", "Croscore", "Wingdings"
+  ];
+  const fctx = document.createElement("canvas").getContext("2d");
+  if (fctx) {
+    for (const f of fonts) {
+      fctx.font = '48px "' + f + '", monospace';
+      fontProbe[f] = Math.round(fctx.measureText("mmmmmmmmmmlli").width * 100) / 100;
+    }
+  }
+
+  const media = {};
+  for (const q of [
+    "(prefers-color-scheme: dark)",
+    "(prefers-reduced-motion: reduce)",
+    "(prefers-contrast: high)",
+    "(hover: hover)",
+    "(pointer: fine)"
+  ]) media[q] = window.matchMedia(q).matches;
+
   return {
     userAgent: navigator.userAgent,
     uaBrands: hints && hints.fullVersionList ? hints.fullVersionList.map((b) => b.brand + " " + b.version) : null,
     uaPlatform: hints ? hints.platform : null,
+    uaPlatformVersion: hints ? hints.platformVersion : null,
+    uaArchitecture: hints ? hints.architecture : null,
+    uaBitness: hints ? hints.bitness : null,
+    uaModel: hints ? hints.model : null,
+    uaFullVersion: hints ? hints.uaFullVersion : null,
     webdriver: navigator.webdriver,
+    language: navigator.language,
     languages: navigator.languages,
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    timezoneOffset: new Date().getTimezoneOffset(),
     plugins: navigator.plugins.length,
+    pluginNames: Array.from(navigator.plugins).map((p) => p.name),
+    mimeTypes: navigator.mimeTypes.length,
+    pdfViewerEnabled: navigator.pdfViewerEnabled,
     hardwareConcurrency: navigator.hardwareConcurrency,
     deviceMemory: navigator.deviceMemory ?? null,
+    maxTouchPoints: navigator.maxTouchPoints,
+    cookieEnabled: navigator.cookieEnabled,
     windowChrome: typeof window.chrome === "object" && !!window.chrome,
+    chromeKeys: window.chrome ? Object.keys(window.chrome) : null,
     notificationPermission: (typeof Notification !== "undefined" ? Notification.permission : "n/a") + " / query=" + notif,
     webglVendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null,
     webglRenderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null,
+    webgl2Vendor: dbg2 ? gl2.getParameter(dbg2.UNMASKED_VENDOR_WEBGL) : null,
+    webgl2Renderer: dbg2 ? gl2.getParameter(dbg2.UNMASKED_RENDERER_WEBGL) : null,
     getParameterToString: gl ? Function.prototype.toString.call(gl.getParameter) : null,
+    canvasHash,
+    fontProbe,
     screen: screen.width + "x" + screen.height,
+    screenAvail: screen.availWidth + "x" + screen.availHeight,
+    colorDepth: screen.colorDepth,
+    pixelDepth: screen.pixelDepth,
+    devicePixelRatio,
     window: "outer " + outerWidth + "x" + outerHeight + " / inner " + innerWidth + "x" + innerHeight,
+    visibility: document.visibilityState,
+    media,
+    connection: navigator.connection ? {
+      effectiveType: navigator.connection.effectiveType,
+      rtt: navigator.connection.rtt,
+      downlink: navigator.connection.downlink,
+      saveData: navigator.connection.saveData
+    } : null
   };
 })()`;
 

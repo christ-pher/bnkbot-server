@@ -24,21 +24,30 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update \
 # patchright = Playwright with CDP automation leaks removed (third-party fork, pinned).
 # Only Google Chrome is installed: stealth.mjs always uses it, so Playwright's bundled
 # Chromium + headless shell (~680 MB) would be dead weight.
-RUN npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent patchright@1.64.3 \
+RUN npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent patchright@1.64.3 patchright-core@1.64.3 playwright-core@1.64.0 \
   && npx patchright install --with-deps chrome \
   && rm -rf /var/lib/apt/lists/*
 
 # Virtual display for headed Chrome + a realistic desktop font set (a bare container
-# with only one or two fonts is an easy fingerprint). CJK coverage already comes from
-# the fonts Chrome's --with-deps install pulls in (wqy).
+# with only one or two fonts is an easy fingerprint). This mirrors a normal Linux
+# desktop more closely: metric-compatible Arial/Times/Courier, DejaVu, Noto, Roboto,
+# Open Sans, Cantarell, URW Nimbus, Croscore, FreeFont, and CJK/emoji coverage.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     xvfb \
     xauth \
     fonts-liberation \
     fonts-dejavu-core \
+    fonts-dejavu-extra \
     fonts-noto-core \
     fonts-noto-color-emoji \
+    fonts-noto-cjk \
+    fonts-croscore \
+    fonts-freefont-ttf \
+    fonts-urw-base35 \
+    fonts-roboto \
+    fonts-open-sans \
+    fonts-cantarell \
   && rm -rf /var/lib/apt/lists/*
 
 RUN apt-get update \

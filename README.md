@@ -6,7 +6,7 @@ Self-hosted autonomous agent daemon for Linux / Proxmox VMs, built on **Bun** (a
 - **Docker-per-agent isolation:** Every agent runs in its own container (`bnk-pi-agent:latest`) with persistent `/workspace`, `/pi-agent`, and `/pi-sessions` volumes and CPU/RAM/PID limits.
 - **SQLite + FTS5 "Brain" (`/pi-agent/brain.db`):** Fast BM25 full-text + read-only SQL memory (`memories`, `lessons`, `episodes`, `entities`) with automatic turn indexing and pre-compaction checkpoints.
 - **Hermes-style closed learning loop:** Structured lessons in `brain.db` + patch-not-rewrite procedural skill manager (`bnk_manage_skill`) + 7 pre-baked default skills.
-- **Stealth Chromium browser (`bnk-browse`):** Playwright + Chromium baked into every agent container with persistent profile/cookies at `/workspace/.browser-profile`.
+- **Headed stealth Chrome (`bnk-browse`):** Patchright + real Google Chrome running on Xvfb, with a coherent locale/timezone/screen persona, optional authenticated proxy, soft WebGL/device normalization, human-paced mouse/typing/scroll behavior, persistent profile/cookies at `/workspace/.browser-profile`, a fingerprint audit (`bnk-browse doctor`), and local no-third-party challenge helpers (`bnk-browse challenge`) for Cloudflare/DataDome/reCAPTCHA/hCaptcha-style gates. See `docker/STEALTH.md`.
 - **Host-only encrypted Credential Vault:** Per-agent AES-256-GCM vault (`data/agents/<id>/vault.enc`) with host-only `.vault.key` (never mounted into Docker), private iOS modal collection, ephemeral `CRED_*` env injection, and automatic secret redaction.
 - **Built-in Pi extensions + package installer:** Ships with `bnk-ask-user`, `bnk-safety-gate`, `bnk-secret-guard`, and `bnk-context-guard` (toggleable per agent) plus `POST /api/agents/:id/packages` (`pi install npm:...` / `git:...`).
 - **Rebuild-proof Cron & Long-Running Tasks:** Pre-installed Linux `cron` + `procps` with automatic crontab persistence across container restarts/rebuilds, plus serialized host-daemon scheduled prompts (`bnk_manage_cron`).
@@ -24,7 +24,7 @@ wget -qO- https://raw.githubusercontent.com/christ-pher/bnkbot-server/main/insta
 
 The installer:
 1. Installs missing OS prerequisites (`curl`, `git`, Node.js 24, Docker Engine) and clones into `~/bnkbot-server`.
-2. Builds `bnk-pi-agent:latest` (Pi + Playwright stealth Chromium + `cron` + `procps` + `sqlite3`).
+2. Builds `bnk-pi-agent:latest` (Pi + Patchright headed stealth Chrome on Xvfb + a realistic desktop font set + `cron` + `procps` + `sqlite3`).
 3. Prompts for port, API bearer token, and inference endpoint (auto-imports `~/.pi/agent/models.json` if present).
 4. Installs and enables `bnk-agentd.service` (systemd) and the global `bnkbot-update` command.
 5. Opens UFW on `docker0` and `tailscale0` if UFW is active.

@@ -496,7 +496,7 @@ export default function (pi: ExtensionAPI) {
     name: "bnk_browser",
     label: "Stealth Browser",
     description:
-      "Drive the live persistent stealth Chrome browser directly without writing throwaway scripts or shell escaping. One real browser stays open across calls with live element refs (e1, e14, f1e2) and persistent cookies. Best workflow for forms/applications/multi-step flows: (1) open URL (with includeForms:true) or forms to see every field's ref, label, required flag, current value, and options; (2) use batch to fill multiple fields/dropdowns/uploads in ONE turn—it pauses cleanly with fresh refs if any field fails or navigates so you adapt live without restarting; (3) use look whenever a layout is visual or ambiguous to see an annotated screenshot with clickable refs directly. Note: NEVER pass vault passwords here—for logins/signups, use bnk_credentials(action='browser_fill', key=..., steps=[{target, field}]).",
+      "Drive the live persistent stealth Chrome browser directly without writing throwaway scripts or shell escaping. One real browser stays open across calls with live element refs (e1, e14, f1e2) and persistent cookies. Best workflow for forms/applications/multi-step flows: (1) open URL (with includeForms:true) or forms to see every field's ref, label, required flag, current value, and options; (2) use batch to fill multiple fields/dropdowns/uploads in ONE turn—it pauses cleanly with fresh refs if any field fails or navigates so you adapt live without restarting; (3) use look whenever a layout is visual or ambiguous to see an annotated screenshot with clickable refs directly; (4) use challenge to detect and autonomously attempt Cloudflare/DataDome/reCAPTCHA/hCaptcha challenges, using the screenshot/look + click --at path for image grids. Note: NEVER pass vault passwords here—for logins/signups, use bnk_credentials(action='browser_fill', key=..., steps=[{target, field}]).",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("open"),
@@ -525,6 +525,7 @@ export default function (pi: ExtensionAPI) {
         Type.Literal("tab_close"),
         Type.Literal("dialogs"),
         Type.Literal("eval"),
+        Type.Literal("challenge"),
         Type.Literal("status"),
         Type.Literal("stop"),
       ]),
@@ -780,6 +781,11 @@ export default function (pi: ExtensionAPI) {
             argv.push("eval");
             if (params.url) argv.push(params.url);
             argv.push(params.text);
+            break;
+          case "challenge":
+            argv.push("challenge");
+            if (params.timeout) argv.push("--timeout", String(params.timeout));
+            pushCommonFlags(argv, true);
             break;
           case "status":
             argv.push("status");

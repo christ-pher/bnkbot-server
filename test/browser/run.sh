@@ -122,6 +122,12 @@ echo '<title>Local report</title><p>local ok</p>' > /workspace/report.html
 out=$(bnk-browse open file:///workspace/report.html 2>&1);           expect "file:// inside workspace allowed" "local ok" "$out"
 out=$(bnk-browse open "javascript:alert(1)" 2>&1);                   expect "other schemes blocked" "unsupported URL scheme" "$out"
 
+out=$(bnk-browse open "$BASE/challenge.html" --no-snapshot 2>&1)
+expect "challenge fixture detected" "possible bot challenge / access block (cloudflare)" "$out"
+out=$(bnk-browse challenge --timeout 6000 2>&1)
+expect "challenge helper solves cloudflare fixture" "ok: challenge solved (cloudflare)" "$out"
+expect "challenge helper page cleared" '"Cleared"' "$out"
+
 out=$(bnk-browse doctor 2>&1);                                       expect "doctor clean" '"warnings": []' "$out"
 bnk-browse stop >/dev/null
 perms=$(stat -c %a /tmp/bnk-browse-daemon.log 2>/dev/null); [ "$perms" = "600" ] && ok "daemon log is 0600" || bad "daemon log is 0600" "$perms"

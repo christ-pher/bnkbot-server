@@ -8,6 +8,13 @@ import path from "node:path";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rand = (a, b) => a + Math.random() * (b - a);
 
+// Human pacing can be disabled with BNK_BROWSER_HUMAN_PACE=0 for speed-sensitive jobs.
+const HUMAN_PACE = process.env.BNK_BROWSER_HUMAN_PACE !== "0";
+export async function humanPause(min = 100, max = 350) {
+  if (!HUMAN_PACE) return;
+  await sleep(rand(min, max));
+}
+
 // ---------------------------------------------------------------- targets
 
 const REF_RE = /^(?:f\d+)?e\d+$/;
@@ -60,7 +67,7 @@ export async function humanClick(page, locator, { button = "left", clickCount = 
   const ox = box.width * rand(0.3, 0.7);
   const oy = box.height * rand(0.3, 0.7);
   await humanMoveTo(page, box.x + ox, box.y + oy);
-  await sleep(rand(40, 160));
+  await humanPause(60, 220);
   // locator.click still performs Playwright's actionability checks (visible, enabled, not covered).
   await locator.click({ position: { x: ox, y: oy }, button, clickCount, delay: rand(40, 110), timeout });
 }
@@ -68,7 +75,7 @@ export async function humanClick(page, locator, { button = "left", clickCount = 
 /** Click at viewport coordinates (CSS pixels, as shown on an annotated screenshot). */
 export async function clickAt(page, x, y, { button = "left", clickCount = 1 } = {}) {
   await humanMoveTo(page, x, y);
-  await sleep(rand(40, 160));
+  await humanPause(60, 220);
   await page.mouse.click(x, y, { button, clickCount, delay: rand(40, 110) });
 }
 
@@ -186,10 +193,11 @@ export async function humanType(page, locator, text, { clear = true, fast = fals
     await page.keyboard.press("ControlOrMeta+A");
     await page.keyboard.press("Backspace");
   }
-  const perChar = text.length > 120 ? [8, 25] : [35, 140];
+  const perChar = text.length > 120 ? [22, 55] : [35, 140];
   for (const ch of text) {
     await page.keyboard.type(ch);
-    await sleep(rand(perChar[0], perChar[1]));
+    await humanPause(perChar[0], perChar[1]);
+    if (ch === " ") await humanPause(70, 210); // word-boundary hesitation
   }
 }
 
@@ -207,7 +215,7 @@ export async function humanScroll(page, how = "down", px) {
     const step = Math.min(remaining, Math.round(rand(80, 140)));
     await page.mouse.wheel(0, dir * step);
     remaining -= step;
-    await sleep(rand(15, 45));
+    await humanPause(28, 75);
   }
   await sleep(250);
 }
@@ -272,27 +280,314 @@ export function parseSnapshotRefs(snapshot) {
   return out;
 }
 
-// ---------------------------------------------------------------- page problems
+// ---------------------------------------------------------------- bot challenges
 
 const CHALLENGE_TEXT_RE =
-  /just a moment|attention required|verify (that )?you are (a )?human|are you a robot|checking (if the site connection is secure|your browser)|unusual traffic|press (&|and) hold|pardon our interruption|request (was )?blocked|access (is )?denied|captcha/i;
-const CHALLENGE_FRAME_RE =
-  /challenges\.cloudflare\.com|hcaptcha\.com|google\.com\/recaptcha|recaptcha\.net|captcha-delivery\.com|arkoselabs|funcaptcha|perimeterx|px-captcha/i;
+  /just a moment|attention required|verify (that )?you are (a )?human|are you a robot|checking (if the site connection is secure|your browser)|unusual traffic|press (&|and) hold|pardon our interruption|request (was )?blocked|access (is )?denied|captcha|ddos protection|please (confirm|wait)/i;
+
+const PROVIDER_PATTERNS = {
+  cloudflare: /challenges\.cloudflare\.com|cdn-cgi\/challenge-platform|just a moment|verify (that )?you are (a )?human|press (&|and) hold|cf_clearance/i,
+  recaptcha: /google\.com\/recaptcha|recaptcha\.net|g-recaptcha|recaptcha-anchor/i,
+  hcaptcha: /hcaptcha\.com|h-captcha/i,
+  datadome: /captcha-delivery\.com|datadome|dd_cookie|geo\.captcha/i,
+  perimeterx: /perimeterx|px-captcha|_px/i,
+  arkose: /arkoselabs|funcaptcha/i,
+  akamai: /akamai|_abck|bm-verify/i,
+};
+
+const PROVIDER_FRAME_RE = {
+  cloudflare: /challenges\.cloudflare\.com|cdn-cgi\/challenge-platform/i,
+  recaptcha: /google\.com\/recaptcha|recaptcha\.net/i,
+  hcaptcha: /hcaptcha\.com/i,
+  datadome: /captcha-delivery\.com|datadome/i,
+  perimeterx: /perimeterx|px-captcha/i,
+  arkose: /arkoselabs|funcaptcha/i,
+  akamai: /akamai/i,
+};
+
+// The challenge widget usually lives in a cross-origin iframe. Find that frame.
+function challengeFrame(page, provider) {
+  const re = PROVIDER_FRAME_RE[provider];
+  if (!re) return null;
+  return page.frames().find((f) => f.url() && re.test(f.url())) || null;
+}
+
+async function challengeTokenPresent(page, provider) {
+  if (provider === "recaptcha") {
+    return page
+      .evaluate(() => {
+        const el = document.querySelector('textarea[name="g-recaptcha-response"], #g-recaptcha-response');
+        return Boolean(el && el.value);
+      })
+      .catch(() => false);
+  }
+  if (provider === "hcaptcha") {
+    return page
+      .evaluate(() => {
+        const el = document.querySelector('textarea[name="h-captcha-response"], [name="h-captcha-response"]');
+        return Boolean(el && el.value);
+      })
+      .catch(() => false);
+  }
+
+  const cookies = await page.context().cookies().catch(() => []);
+  const names = new Set(cookies.map((c) => c.name.toLowerCase()));
+  if (provider === "cloudflare") return names.has("cf_clearance");
+  if (provider === "datadome") return names.has("datadome");
+  if (provider === "perimeterx") return names.has("_px2") || names.has("_px3");
+  if (provider === "akamai") return names.has("_abck");
+  return false;
+}
+
+/** Detect a bot challenge from title/text/iframes, not from a bare clearance cookie. */
+export async function detectChallenge(page) {
+  const title = await page.title().catch(() => "");
+  const text = await page.evaluate(() => (document.body?.innerText || "").slice(0, 4000)).catch(() => "");
+  const frameUrls = page.frames().map((f) => f.url()).filter(Boolean);
+  const hay = `${title}\n${text}\n${frameUrls.join("\n")}`;
+  const challengeText = CHALLENGE_TEXT_RE.test(`${title}\n${text}`);
+  const detected = [];
+
+  for (const [name, re] of Object.entries(PROVIDER_PATTERNS)) {
+    if (re.test(hay)) detected.push(name);
+  }
+
+  // A clearance cookie/token means the provider is no longer actively challenging.
+  const active = [];
+  for (const name of detected) {
+    const token = await challengeTokenPresent(page, name);
+    if ((name === "recaptcha" || name === "hcaptcha") && token) continue;
+    if (token && !challengeText) continue;
+    active.push(name);
+  }
+
+  const hasChallenge = active.length > 0 || (detected.length === 0 && challengeText);
+  return {
+    hasChallenge,
+    providers: active,
+    type: active[0] || (hasChallenge ? "generic" : null),
+    title,
+    text: text.slice(0, 900),
+    frameUrls,
+  };
+}
 
 /** Heuristic warnings: bot challenge / block page, login wall, HTTP errors. */
 export async function detectIssues(page, status) {
   const warnings = [];
   if (status && status >= 400) warnings.push(`HTTP ${status} — the page may be an error or block page, not real content`);
-  const title = await page.title().catch(() => "");
-  const text = await page.evaluate(() => (document.body?.innerText || "").slice(0, 2500)).catch(() => "");
-  const challengeFrame = page.frames().some((f) => CHALLENGE_FRAME_RE.test(f.url()));
-  const shortPage = text.length < 1500;
-  if (challengeFrame || (CHALLENGE_TEXT_RE.test(title) || (shortPage && CHALLENGE_TEXT_RE.test(text)))) {
-    warnings.push("possible bot challenge / access block on this page");
+  const challenge = await detectChallenge(page).catch(() => null);
+  if (challenge?.hasChallenge) {
+    warnings.push(`possible bot challenge / access block (${challenge.type}) on this page`);
   }
   const hasPassword = await page.locator("input[type=password]").count().catch(() => 0);
   if (hasPassword) warnings.push("login form detected (password field present)");
   return warnings;
+}
+
+// A point inside the challenge widget (left-side checkbox for Turnstile/reCAPTCHA).
+async function challengeWidgetPoint(page, provider) {
+  const frame = challengeFrame(page, provider);
+  if (frame) {
+    const bodyBox = await frame.locator("body").boundingBox({ timeout: 1500 }).catch(() => null);
+    if (bodyBox && bodyBox.width > 0 && bodyBox.height > 0) {
+      return {
+        x: bodyBox.x + Math.min(32, bodyBox.width / 2),
+        y: bodyBox.y + bodyBox.height / 2,
+        frame,
+      };
+    }
+  }
+
+  const main = page
+    .locator('button, [role="button"], .cf-turnstile, #challenge-stage')
+    .filter({ hasText: /press|hold|verify|checkbox|confirm|slide|slider|drag/i })
+    .first();
+  if ((await main.count().catch(() => 0)) > 0) {
+    const box = await main.boundingBox({ timeout: 1500 }).catch(() => null);
+    if (box && box.width > 0 && box.height > 0) {
+      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    }
+  }
+  return null;
+}
+
+async function clickChallengeWidget(page, provider) {
+  const frame = challengeFrame(page, provider);
+  if (frame) {
+    const widget = frame
+      .locator('[role="checkbox"], input[type="checkbox"], #recaptcha-anchor, #checkbox, label, button')
+      .first();
+    if ((await widget.count().catch(() => 0)) > 0) {
+      try {
+        await humanClick(page, widget, { timeout: 5_000 });
+        return "widget-control";
+      } catch {
+        // fall through to coordinate click
+      }
+    }
+    const point = await challengeWidgetPoint(page, provider);
+    if (point) {
+      await clickAt(page, point.x, point.y);
+      return "widget-coordinate";
+    }
+  }
+
+  const main = page
+    .locator('#recaptcha-anchor, #checkbox, [role="checkbox"], .cf-turnstile, .g-recaptcha')
+    .first();
+  if ((await main.count().catch(() => 0)) > 0) {
+    try {
+      await humanClick(page, main, { timeout: 5_000 });
+      return "main-control";
+    } catch {
+      // no-op
+    }
+  }
+
+  const mainButton = page
+    .locator('button, [role="button"]')
+    .filter({ hasText: /verify|press|hold|confirm|checkbox|human|slide|slider|drag/i })
+    .first();
+  if ((await mainButton.count().catch(() => 0)) > 0) {
+    try {
+      await humanClick(page, mainButton, { timeout: 5_000 });
+      return "main-button";
+    } catch {
+      // no-op
+    }
+  }
+  return "not-found";
+}
+
+async function pressAndHoldChallenge(page, provider, holdMs = 3_500) {
+  const point = await challengeWidgetPoint(page, provider);
+  if (!point) return false;
+
+  await humanMoveTo(page, point.x, point.y);
+  await humanPause(80, 220);
+  await page.mouse.down();
+  const start = Date.now();
+  try {
+    while (Date.now() - start < holdMs) {
+      await page.mouse.move(point.x + rand(-1.5, 1.5), point.y + rand(-1.5, 1.5));
+      await humanPause(30, 90);
+    }
+  } finally {
+    await page.mouse.up().catch(() => {});
+  }
+  return true;
+}
+
+async function waitForChallengeClearance(page, { timeout = 30_000, provider } = {}) {
+  const deadline = Date.now() + timeout;
+  let state = await detectChallenge(page);
+
+  while (Date.now() < deadline) {
+    const title = await page.title().catch(() => "");
+    const text = await page.evaluate(() => (document.body?.innerText || "").slice(0, 1200)).catch(() => "");
+    const token = await challengeTokenPresent(page, provider);
+    const pageText = `${title}\n${text}`;
+
+    if (provider === "recaptcha" || provider === "hcaptcha") {
+      if (token) return { solved: true, state };
+    } else if (provider === "cloudflare") {
+      if (token && !/just a moment|verify (that )?you are (a )?human|press (&|and) hold|checking/i.test(pageText)) {
+        return { solved: true, state };
+      }
+    } else if (provider === "datadome" || provider === "perimeterx" || provider === "akamai") {
+      if (token && !/captcha|verify|blocked|access denied|please (confirm|wait)|robot/i.test(pageText)) {
+        return { solved: true, state };
+      }
+    } else {
+      const fresh = await detectChallenge(page);
+      if (!fresh.hasChallenge) return { solved: true, state: fresh };
+    }
+
+    await humanPause(700, 1300);
+    state = await detectChallenge(page);
+  }
+
+  return { solved: false, state };
+}
+
+/**
+ * Try the standard autonomous challenge paths with a real browser:
+ * Cloudflare interstitial/Turnstile/press-and-hold, DataDome JS/captcha,
+ * reCAPTCHA v2 checkbox, hCaptcha checkbox, PerimeterX/Akamai JS challenges.
+ * Image-grid captchas are left for the agent's vision (`look` + `click --at`).
+ * No third-party solving service is used.
+ */
+export async function solveChallenge(page, { timeout = 30_000, screenshotPath = null } = {}) {
+  const before = await detectChallenge(page);
+  if (!before.hasChallenge) {
+    return { solved: true, type: null, before, after: before, attempts: [], screenshotPath: null };
+  }
+
+  const providers = before.providers.length ? before.providers : [before.type || "generic"];
+  const attempts = [];
+  await humanPause(250, 650);
+
+  for (const provider of providers) {
+    const text = `${before.title}\n${before.text}`;
+    let action = "wait";
+
+    if (provider === "cloudflare" && /press (&|and) hold/i.test(text)) {
+      action = (await pressAndHoldChallenge(page, provider, 3_800)) ? "press-and-hold" : "wait";
+    } else if (["cloudflare", "recaptcha", "hcaptcha", "datadome", "perimeterx", "arkose", "akamai"].includes(provider)) {
+      action = await clickChallengeWidget(page, provider);
+
+      if (provider === "datadome" && /slide|slider|drag/i.test(text)) {
+        const point = await challengeWidgetPoint(page, provider);
+        if (point) {
+          await humanDrag(page, {
+            fromAt: `${point.x},${point.y}`,
+            dx: rand(90, 160),
+            dy: 0,
+            steps: 24,
+          });
+          action += "+slide";
+        }
+      }
+    }
+
+    attempts.push(`${provider}: ${action}`);
+    const wait = await waitForChallengeClearance(page, { timeout, provider });
+    if (wait.solved) {
+      return {
+        solved: true,
+        type: provider,
+        before,
+        after: await detectChallenge(page),
+        attempts,
+        screenshotPath: null,
+      };
+    }
+
+    // Image-grid reCAPTCHA/hCaptcha needs agent vision; stop and return a screenshot.
+    if (provider === "recaptcha" || provider === "hcaptcha") break;
+  }
+
+  const after = await detectChallenge(page);
+  let saved = null;
+  if (screenshotPath && after.hasChallenge) {
+    try {
+      fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
+      await page.screenshot({ path: screenshotPath, fullPage: false });
+      saved = screenshotPath;
+    } catch {
+      // screenshot is best-effort
+    }
+  }
+
+  return {
+    solved: false,
+    type: after.type || before.type,
+    before,
+    after,
+    attempts,
+    screenshotPath: saved,
+  };
 }
 
 /** Values currently in password fields (all frames) — redacted from every output. */
