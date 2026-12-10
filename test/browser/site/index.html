@@ -22,9 +22,31 @@
   <div id="late"></div>
   <iframe srcdoc="<button onclick=&quot;this.textContent='Paid!'&quot;>Pay now</button>" style="height:60px"></iframe>
   <shadow-buy></shadow-buy>
+  <div id="drag-area" style="display:flex;gap:40px;margin:12px 0">
+    <div id="drag-item" draggable="true" role="button" tabindex="0" style="width:80px;height:40px;border:1px solid #333">Drag Card</div>
+    <div id="drop-zone" role="region" aria-label="Drop Target" style="width:120px;height:40px;border:1px dashed #333">Drop Here</div>
+    <div id="drag-handle" role="slider" aria-label="Slider Handle" tabindex="0" style="width:40px;height:40px;border:1px solid #333">Slide</div>
+  </div>
+  <span id="drag-res"></span>
+  <span id="slide-res"></span>
   <ul id="items"></ul>
 </main>
 <script>
+  const di = document.getElementById('drag-item');
+  const dz = document.getElementById('drop-zone');
+  di.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', 'card-1'));
+  dz.addEventListener('dragover', (e) => e.preventDefault());
+  dz.addEventListener('drop', (e) => { e.preventDefault(); document.getElementById('drag-res').textContent = 'dropped ' + e.dataTransfer.getData('text/plain'); });
+  const sh = document.getElementById('drag-handle');
+  let sx = null;
+  sh.addEventListener('mousedown', (e) => { sx = e.clientX; });
+  window.addEventListener('mouseup', (e) => {
+    if (sx !== null) {
+      const dx = Math.round(e.clientX - sx);
+      sx = null;
+      document.getElementById('slide-res').textContent = 'slid ' + dx;
+    }
+  });
   customElements.define('shadow-buy', class extends HTMLElement {
     constructor() { super(); const r = this.attachShadow({ mode: 'open' });
       r.innerHTML = '<button>Shadow Buy</button><span id="s"></span>';

@@ -1637,6 +1637,113 @@ test("bnk_browser Pi extension executes open, forms, batch, select, and vision l
     assert.ok(imgBlock && imgBlock.mimeType === "image/png" && imgBlock.data === tinyPng.toString("base64"));
     const tmpShotUsed = String(lookRes.details.saved || "");
     assert.ok(tmpShotUsed && !fs.existsSync(tmpShotUsed), "temp look screenshot should be cleaned up");
+
+    // 3. drag actions (element-to-element, relative offset, coords + steps/hold/right, and inside batch)
+    await tool.execute("call-3", { action: "drag", target: "e12", to: "e20" });
+    const dragElemReq = receivedReqs[receivedReqs.length - 1];
+    assert.deepEqual(dragElemReq.argv.slice(0, 4), ["drag", "e12", "--to", "e20"]);
+
+    await tool.execute("call-4", { action: "drag", target: "e8", dx: 120, dy: -15 });
+    const dragOffsetReq = receivedReqs[receivedReqs.length - 1];
+    assert.deepEqual(dragOffsetReq.argv.slice(0, 4), ["drag", "e8", "--by", "120,-15"]);
+
+    await tool.execute("call-5", {
+      action: "drag",
+      at: "100,200",
+      toAt: "420,260",
+      dragSteps: 15,
+      holdMs: 250,
+      right: true,
+    });
+    const dragCoordsReq = receivedReqs[receivedReqs.length - 1];
+    assert.deepEqual(dragCoordsReq.argv.slice(0, 10), [
+      "drag",
+      "--at",
+      "100,200",
+      "--to-at",
+      "420,260",
+      "--steps",
+      "15",
+      "--hold",
+      "250",
+      "--right",
+    ]);
+
+    const batchDragRes = await tool.execute("call-6", {
+      action: "batch",
+      steps: [{ action: "drag", target: "e12", dx: 80, dy: 0 }],
+    });
+    assert.equal(batchDragRes.details.stepsCount, 1);
+
+    // 4. humanDrag unit verification: down -> stepped moves -> final exact coord -> up (and release on error)
+    const browserLibPath = path.resolve(import.meta.dirname, "../docker/browser-lib.mjs");
+    const browserLib = (await import(browserLibPath)) as {
+      humanDrag: (page: unknown, opts: Record<string, unknown>) => Promise<{ from: { x: number; y: number }; to: { x: number; y: number } }>;
+    };
+    const events: string[] = [];
+    const mockPage = {
+      mouse: {
+        move: async (x: number, y: number) => {
+          events.push(`move:${Math.round(x)},${Math.round(y)}`);
+        },
+        down: async ({ button }: { button?: string } = {}) => {
+          events.push(`down:${button || "left"}`);
+        },
+        up: async ({ button }: { button?: string } = {}) => {
+          events.push(`up:${button || "left"}`);
+        },
+      },
+      locator: (sel: string) => ({
+        first: () => ({
+          scrollIntoViewIfNeeded: async () => {},
+          boundingBox: async () =>
+            sel.includes("src")
+              ? { x: 100, y: 100, width: 40, height: 20 }
+              : { x: 300, y: 200, width: 40, height: 20 },
+        }),
+        scrollIntoViewIfNeeded: async () => {},
+        boundingBox: async () =>
+          sel === "aria-ref=e1"
+            ? { x: 100, y: 100, width: 40, height: 20 }
+            : { x: 300, y: 200, width: 40, height: 20 },
+      }),
+    };
+    const dragged = await browserLib.humanDrag(mockPage, {
+      fromTarget: "e1",
+      toTarget: "e2",
+      steps: 4,
+      holdMs: 1,
+    });
+    assert.deepEqual(dragged, { from: { x: 120, y: 110 }, to: { x: 320, y: 210 } });
+    const downIdx = events.indexOf("down:left");
+    const upIdx = events.indexOf("up:left");
+    assert.ok(downIdx > 0 && upIdx > downIdx + 3, "should move to start, press down, step to target, then release");
+    assert.equal(events[upIdx - 1], "move:320,210");
+
+    // Verify mouse.up() still executes in finally if move throws mid-drag
+    let isDown = false;
+    let releasedOnErr = false;
+    await assert.rejects(
+      browserLib.humanDrag(
+        {
+          mouse: {
+            move: async () => {
+              if (isDown) throw new Error("boom");
+            },
+            down: async () => {
+              isDown = true;
+            },
+            up: async () => {
+              releasedOnErr = true;
+            },
+          },
+        },
+        { fromAt: "10,10", dx: 50, dy: 0, steps: 5 }
+      ),
+      /boom/
+    );
+    assert.equal(isDown, true);
+    assert.equal(releasedOnErr, true, "mouse button must always be released even if drag throws");
   } finally {
     if (prevSock === undefined) delete process.env.BNK_BROWSE_SOCK;
     else process.env.BNK_BROWSE_SOCK = prevSock;

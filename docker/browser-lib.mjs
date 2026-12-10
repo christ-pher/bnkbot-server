@@ -72,6 +72,85 @@ export async function clickAt(page, x, y, { button = "left", clickCount = 1 } = 
   await page.mouse.click(x, y, { button, clickCount, delay: rand(40, 110) });
 }
 
+function parseCoords(raw, label) {
+  const parts = String(raw ?? "").split(",").map((s) => Number(s.trim()));
+  if (parts.length !== 2 || !Number.isFinite(parts[0]) || !Number.isFinite(parts[1])) {
+    throw new Error(`${label} requires 'x,y' coordinates`);
+  }
+  return { x: parts[0], y: parts[1] };
+}
+
+async function resolvePoint(page, { target, at, timeout, label }) {
+  if (at !== undefined && at !== null && at !== "") {
+    return parseCoords(at, label);
+  }
+  if (!target) {
+    throw new Error(`${label} requires a target ref/selector or 'x,y' coordinates`);
+  }
+  const loc = resolveTarget(page, target);
+  await loc.scrollIntoViewIfNeeded({ timeout });
+  const box = await loc.boundingBox({ timeout }).catch(() => null);
+  if (!box || box.width < 1 || box.height < 1) {
+    throw new Error(`could not determine visible bounding box for ${target}`);
+  }
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+
+/**
+ * Click-and-drag from a source ref/selector or coordinates to a destination ref/selector,
+ * destination coordinates, or relative pixel offset (dx, dy).
+ * Works for HTML5 drag-and-drop, sliders, sortable lists, canvases, maps, and split panes.
+ */
+export async function humanDrag(
+  page,
+  { fromTarget, fromAt, toTarget, toAt, dx, dy, steps, holdMs = 0, button = "left", timeout } = {}
+) {
+  const start = await resolvePoint(page, { target: fromTarget, at: fromAt, timeout, label: "drag source" });
+  let end;
+  if ((toTarget !== undefined && toTarget !== "") || (toAt !== undefined && toAt !== "")) {
+    end = await resolvePoint(page, { target: toTarget, at: toAt, timeout, label: "drag destination" });
+  } else if (dx !== undefined || dy !== undefined) {
+    const offX = dx === undefined ? 0 : Number(dx);
+    const offY = dy === undefined ? 0 : Number(dy);
+    if (!Number.isFinite(offX) || !Number.isFinite(offY)) {
+      throw new Error("drag offset requires finite numeric dx/dy values");
+    }
+    end = { x: start.x + offX, y: start.y + offY };
+  } else {
+    throw new Error("drag requires a destination (to ref/selector, toAt 'x,y', or dx/dy offset)");
+  }
+
+  const dist = Math.hypot(end.x - start.x, end.y - start.y);
+  const moveSteps =
+    Number.isFinite(Number(steps)) && Number(steps) > 0
+      ? Math.max(1, Math.min(100, Math.round(Number(steps))))
+      : Math.max(12, Math.min(40, Math.round(dist / 18)));
+  const clampedHold = Math.max(0, Math.min(5000, Number(holdMs) || 0));
+
+  await humanMoveTo(page, start.x, start.y);
+  await sleep(rand(30, 80));
+  await page.mouse.down({ button });
+  try {
+    await sleep(clampedHold > 0 ? clampedHold : rand(40, 100));
+    for (let i = 1; i <= moveSteps; i++) {
+      const t = i / moveSteps;
+      const e = t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+      const px = i === moveSteps ? end.x : start.x + (end.x - start.x) * e;
+      const py = i === moveSteps ? end.y : start.y + (end.y - start.y) * e;
+      await page.mouse.move(px, py);
+      await sleep(rand(6, 18));
+    }
+    await sleep(rand(40, 100));
+  } finally {
+    await page.mouse.up({ button }).catch(() => {});
+  }
+  mousePos.set(page, { x: end.x, y: end.y });
+  return {
+    from: { x: Math.round(start.x), y: Math.round(start.y) },
+    to: { x: Math.round(end.x), y: Math.round(end.y) },
+  };
+}
+
 /** Focus a field and type with human cadence. `fast` uses fill() instead. */
 export async function humanType(page, locator, text, { clear = true, fast = false, timeout } = {}) {
   if (fast) {

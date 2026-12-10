@@ -333,6 +333,7 @@ Interactive (stateful — refs like e12 come from the latest snapshot):
   forms                      inspect every form field (refs, labels, required, current values, options, errors)
   batch '<json-steps>' [--forms] [--interactive]   execute multiple live actions in one turn (stops on error or navigation)
   click <ref|selector> [--double] [--right]     |  click --at <x>,<y>   (coords from screenshot --annotate)
+  drag <fromRef> <toRef> | drag <ref> --by <dx>,<dy> | drag --at <x1>,<y1> --to-at <x2>,<y2> [--steps N] [--hold ms] [--right]
   type <ref|selector> "<text>" [--submit] [--append] [--fast]   |  type <ref> --env CRED_SITE_PASSWORD
   press <key> [ref]          (Enter, Tab, Escape, ArrowDown, ControlOrMeta+A, ...)
   select <ref> <value> [value...]   |  check <ref>  |  uncheck <ref>  |  hover <ref>
@@ -453,6 +454,24 @@ async function handle(req) {
               await lib.humanClick(p, lib.resolveTarget(p, step.target), opts);
               log.push(`✓ ${i + 1}. click ${step.target}`);
             }
+          } else if (act === "drag") {
+            const dragRes = await lib.humanDrag(p, {
+              fromTarget: step.from ?? step.target,
+              fromAt: step.fromAt ?? step.at,
+              toTarget: step.to,
+              toAt: step.toAt,
+              dx: step.dx,
+              dy: step.dy,
+              steps: step.dragSteps ?? step.steps,
+              holdMs: step.holdMs,
+              button: step.right ? "right" : "left",
+              timeout: stepTimeout,
+            });
+            const srcLabel = step.from ?? step.target ?? `@${step.fromAt ?? step.at}`;
+            const dstLabel = step.to ?? (step.toAt ? `@${step.toAt}` : `by(${step.dx ?? 0},${step.dy ?? 0})`);
+            log.push(
+              `✓ ${i + 1}. drag ${srcLabel} (${dragRes.from.x},${dragRes.from.y}) -> ${dstLabel} (${dragRes.to.x},${dragRes.to.y})`
+            );
           } else if (act === "type" || act === "fill") {
             if (step.text === undefined || step.text === null) throw new Error(`${act} requires text`);
             const val = String(step.text);
@@ -566,6 +585,44 @@ async function handle(req) {
       }
       await lib.humanClick(p, lib.resolveTarget(p, pos[0]), opts);
       return afterAction(p, sessionName, flags, `ok: clicked ${pos[0]}`);
+    }
+
+    case "drag": {
+      const p = await page();
+      const fromAt = flags["from-at"] ?? flags.at;
+      const fromTarget = fromAt ? undefined : pos[0];
+      const toAt = flags["to-at"];
+      const toTarget = flags.to ?? (fromAt ? pos[0] : pos[1]);
+      let dx = flags.dx !== undefined ? Number(flags.dx) : undefined;
+      let dy = flags.dy !== undefined ? Number(flags.dy) : undefined;
+      if (flags.by !== undefined) {
+        const parts = String(flags.by).split(",").map((s) => Number(s.trim()));
+        if (parts.length !== 2 || !Number.isFinite(parts[0]) || !Number.isFinite(parts[1])) {
+          throw new Error("usage: drag <ref> --by <dx>,<dy>");
+        }
+        dx = parts[0];
+        dy = parts[1];
+      }
+      const res = await lib.humanDrag(p, {
+        fromTarget,
+        fromAt,
+        toTarget,
+        toAt,
+        dx,
+        dy,
+        steps: flags.steps !== undefined ? Number(flags.steps) : undefined,
+        holdMs: flags.hold !== undefined ? Number(flags.hold) : undefined,
+        button: flags.right ? "right" : "left",
+        timeout,
+      });
+      const srcLabel = fromTarget || `@${fromAt}`;
+      const dstLabel = toTarget || (toAt ? `@${toAt}` : `by(${dx ?? 0},${dy ?? 0})`);
+      return afterAction(
+        p,
+        sessionName,
+        flags,
+        `ok: dragged ${srcLabel} (${res.from.x},${res.from.y}) -> ${dstLabel} (${res.to.x},${res.to.y})`
+      );
     }
 
     case "type":

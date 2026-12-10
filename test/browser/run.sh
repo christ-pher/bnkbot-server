@@ -46,6 +46,11 @@ out=$(bnk-browse click "$(ref 'button "Sign in"')" 2>&1);            expect "cli
 out=$(bnk-browse click "$(ref 'button "Pay now"')" 2>&1);            expect "click inside iframe" 'button "Paid!"' "$out"
 out=$(bnk-browse click "$(ref 'button "Shadow Buy"')" 2>&1);         expect "click inside shadow DOM" "bought" "$out"
 
+out=$(bnk-browse drag "$(ref 'button "Drag Card"')" "$(ref 'region "Drop Target"')" 2>&1)
+expect "drag element to element" "dropped card-1" "$out"
+out=$(bnk-browse drag "$(ref 'slider "Slider Handle"')" --by 120,0 2>&1)
+expect "drag by relative offset" "slid 120" "$out"
+
 out=$(bnk-browse wait --text "Late button" 2>&1);                    expect "wait --text for late content" 'button "Late button"' "$out"
 
 out=$(bnk-browse dialogs accept 2>&1 && bnk-browse click "$(ref 'button "Delete item"')" 2>&1)

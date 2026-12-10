@@ -155,7 +155,7 @@ Use the first-class **\`bnk_browser\`** tool directly — it talks to the persis
 
 ## All \`bnk_browser\` Actions
 - **Inspect:** \`open\`, \`look\`, \`forms\`, \`snapshot\` (\`interactive: false\` for full tree), \`read\`, \`tabs\`, \`status\`
-- **Act live:** \`batch\`, \`click\` (\`target\` or \`at: "x,y"\`), \`type\` (\`fast: true\` for long essays), \`select\`, \`check\`, \`uncheck\`, \`hover\`, \`press\`, \`scroll\` (\`down|up|top|bottom|<ref>\`), \`wait\` (\`text\`/\`gone\`/\`target\`/\`url\`/\`ms\`), \`upload\`, \`back\`, \`forward\`, \`reload\`
+- **Act live:** \`batch\`, \`click\` (\`target\` or \`at: "x,y"\`), \`drag\` (\`target\`/\`at\` → \`to\`, \`toAt: "x,y"\`, or relative \`dx\`/\`dy\`; optional \`holdMs\`, \`dragSteps\`, \`right\`), \`type\` (\`fast: true\` for long essays), \`select\`, \`check\`, \`uncheck\`, \`hover\`, \`press\`, \`scroll\` (\`down|up|top|bottom|<ref>\`), \`wait\` (\`text\`/\`gone\`/\`target\`/\`url\`/\`ms\`), \`upload\`, \`back\`, \`forward\`, \`reload\`
 - **Tabs & dialogs:** \`tab_new\`, \`tab_switch\`, \`tab_close\`, \`dialogs\` (\`value: "accept"|"dismiss"\`), \`eval\`, \`stop\`
 - **Parallel / cron isolation:** Pass \`session: "my-job"\` to keep separate tabs without moving the main \`default\` tab.
 

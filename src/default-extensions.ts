@@ -454,6 +454,7 @@ function assertOk(reply: DaemonReply): DaemonReply {
 const BatchStepSchema = Type.Object({
   action: Type.Union([
     Type.Literal("click"),
+    Type.Literal("drag"),
     Type.Literal("type"),
     Type.Literal("fill"),
     Type.Literal("select"),
@@ -466,10 +467,16 @@ const BatchStepSchema = Type.Object({
     Type.Literal("wait"),
   ]),
   target: Type.Optional(Type.String({ description: "Element ref (e.g. 'e12', 'f1e3'), selector, or scroll direction ('down'|'up'|'top'|'bottom')" })),
+  to: Type.Optional(Type.String({ description: "Destination element ref or selector for drag" })),
   text: Type.Optional(Type.String({ description: "Text to type/fill or wait for" })),
   value: Type.Optional(Type.String({ description: "Option value/label for select" })),
   key: Type.Optional(Type.String({ description: "Key name for press (e.g. 'Enter', 'Tab', 'Escape')" })),
-  at: Type.Optional(Type.String({ description: "Viewport coordinates 'x,y' for click" })),
+  at: Type.Optional(Type.String({ description: "Viewport coordinates 'x,y' for click or drag start" })),
+  toAt: Type.Optional(Type.String({ description: "Destination viewport coordinates 'x,y' for drag" })),
+  dx: Type.Optional(Type.Number({ description: "Horizontal drag offset in pixels (positive = right, negative = left)" })),
+  dy: Type.Optional(Type.Number({ description: "Vertical drag offset in pixels (positive = down, negative = up)" })),
+  dragSteps: Type.Optional(Type.Number({ description: "Intermediate mouse move steps for drag (1-100)" })),
+  holdMs: Type.Optional(Type.Number({ description: "Milliseconds to hold mouse button down before moving in drag" })),
   files: Type.Optional(Type.Array(Type.String(), { description: "File paths for upload" })),
   path: Type.Optional(Type.String({ description: "Single file path for upload" })),
   append: Type.Optional(Type.Boolean()),
@@ -499,6 +506,7 @@ export default function (pi: ExtensionAPI) {
         Type.Literal("read"),
         Type.Literal("batch"),
         Type.Literal("click"),
+        Type.Literal("drag"),
         Type.Literal("type"),
         Type.Literal("select"),
         Type.Literal("check"),
@@ -522,10 +530,16 @@ export default function (pi: ExtensionAPI) {
       ]),
       url: Type.Optional(Type.String({ description: "URL for open, read, tab_new, or wait" })),
       target: Type.Optional(Type.String({ description: "Element ref ('e12', 'f1e3'), selector, or scroll direction ('down'|'up'|'top'|'bottom')" })),
+      to: Type.Optional(Type.String({ description: "Destination element ref ('e20', 'f1e4') or selector for action='drag'" })),
       text: Type.Optional(Type.String({ description: "Text to type, wait for, or JS code for eval" })),
       value: Type.Optional(Type.String({ description: "Option value/label for select (works on native <select> AND React/ARIA comboboxes), or 'accept'|'dismiss' for dialogs" })),
       key: Type.Optional(Type.String({ description: "Key for press (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown')" })),
-      at: Type.Optional(Type.String({ description: "Viewport coordinates 'x,y' for click (from look screenshot)" })),
+      at: Type.Optional(Type.String({ description: "Viewport coordinates 'x,y' for click or drag start (from look screenshot)" })),
+      toAt: Type.Optional(Type.String({ description: "Destination viewport coordinates 'x,y' for action='drag'" })),
+      dx: Type.Optional(Type.Number({ description: "Horizontal drag offset in pixels for action='drag' (positive = right, negative = left)" })),
+      dy: Type.Optional(Type.Number({ description: "Vertical drag offset in pixels for action='drag' (positive = down, negative = up)" })),
+      dragSteps: Type.Optional(Type.Number({ description: "Intermediate mouse move steps for action='drag' (1-100)" })),
+      holdMs: Type.Optional(Type.Number({ description: "Milliseconds to hold mouse down before moving for action='drag'" })),
       files: Type.Optional(Type.Array(Type.String(), { description: "File path(s) inside /workspace for upload" })),
       file: Type.Optional(Type.String({ description: "Single file path inside /workspace for upload" })),
       steps: Type.Optional(Type.Array(BatchStepSchema, { description: "2-20 live actions to run sequentially for action='batch'" })),
@@ -659,6 +673,23 @@ export default function (pi: ExtensionAPI) {
             else if (params.target) argv.push(params.target);
             else throw new Error("action='click' requires target or at");
             if (params.double) argv.push("--double");
+            if (params.right) argv.push("--right");
+            pushCommonFlags(argv, true);
+            break;
+          case "drag":
+            argv.push("drag");
+            if (params.at) argv.push("--at", params.at);
+            else if (params.target) argv.push(params.target);
+            else throw new Error("action='drag' requires target or at");
+            if (params.toAt) argv.push("--to-at", params.toAt);
+            else if (params.to) argv.push("--to", params.to);
+            else if (params.dx !== undefined || params.dy !== undefined) {
+              argv.push("--by", \`\${params.dx ?? 0},\${params.dy ?? 0}\`);
+            } else {
+              throw new Error("action='drag' requires to, toAt, or dx/dy");
+            }
+            if (params.dragSteps !== undefined) argv.push("--steps", String(params.dragSteps));
+            if (params.holdMs !== undefined) argv.push("--hold", String(params.holdMs));
             if (params.right) argv.push("--right");
             pushCommonFlags(argv, true);
             break;
