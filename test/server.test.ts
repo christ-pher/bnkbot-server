@@ -1226,3 +1226,178 @@ test("web search config, SearXNG JSON execution, 403 hint, and scoped agent acce
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("bnk_send_file delivers workspace files securely and blocks traversal, symlinks, cookies, XSS, and cross-agent access", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-files-test-"));
+  const outsideSecret = path.join(tmpDir, "host-secret.txt");
+  fs.writeFileSync(outsideSecret, "TOP_SECRET_HOST_DATA", "utf8");
+
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "admin-files-token",
+    defaultRuntime: "host",
+  });
+  const srvAddr = await app.start();
+  const base = `http://127.0.0.1:${srvAddr.port}`;
+  const adminHeaders = {
+    authorization: "Bearer admin-files-token",
+    "content-type": "application/json",
+  };
+
+  try {
+    const resA = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "Analyst", runtime: "host" }),
+    });
+    const { agent: agentA } = (await resA.json()) as { agent: { id: string } };
+    const resB = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "Other", runtime: "host" }),
+    });
+    const { agent: agentB } = (await resB.json()) as { agent: { id: string } };
+
+    const pathsA = app.store.getAgentPaths(agentA.id);
+    const pathsB = app.store.getAgentPaths(agentB.id);
+    const envA = fs.readFileSync(path.join(pathsA.agentDir, "env.sh"), "utf8");
+    const tokenA = envA.match(/BNK_SERVER_TOKEN='([^']+)'/)![1];
+    const headersA = {
+      authorization: `Bearer ${tokenA}`,
+      "content-type": "application/json",
+    };
+
+    // bnk_send_file is registered in the bridge extension
+    const bridgeCode = fs.readFileSync(path.join(pathsA.extensionsDir, "bnk-bridge.ts"), "utf8");
+    assert.ok(bridgeCode.includes('name: "bnk_send_file"'));
+
+    // Prepare workspace files: CSV, PNG, SVG (XSS vector), browser-profile cookie file, and symlink escape
+    fs.writeFileSync(path.join(pathsA.workspace, "report.csv"), "item,price\nGPU,499\n", "utf8");
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64"
+    );
+    fs.writeFileSync(path.join(pathsA.workspace, "chart.png"), tinyPng);
+    fs.writeFileSync(
+      path.join(pathsA.workspace, "evil.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+      "utf8"
+    );
+    fs.mkdirSync(path.join(pathsA.workspace, ".browser-profile", "Default"), { recursive: true });
+    fs.writeFileSync(
+      path.join(pathsA.workspace, ".browser-profile", "Default", "Cookies"),
+      "SESSION_COOKIE_DATA",
+      "utf8"
+    );
+    fs.symlinkSync(outsideSecret, path.join(pathsA.workspace, "escape-link.txt"));
+    fs.symlinkSync(
+      path.join(pathsA.workspace, ".browser-profile", "Default", "Cookies"),
+      path.join(pathsA.workspace, "cookie-link.db")
+    );
+    fs.writeFileSync(path.join(pathsB.workspace, "b-only.txt"), "AGENT_B_PRIVATE", "utf8");
+
+    // 1. Scoped Agent A sends a CSV file -> 201, message created, immutable outbox snapshot
+    const sendCsv = await fetch(`${base}/api/agents/${agentA.id}/files/send`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({
+        path: "/workspace/report.csv",
+        caption: "Here is your report",
+        filename: 'deals"2026\r\nX-Injected: bad.csv',
+      }),
+    });
+    assert.equal(sendCsv.status, 201);
+    const csvData = (await sendCsv.json()) as {
+      ok: boolean;
+      file: { name: string; url: string; size: number; mimeType: string };
+    };
+    assert.equal(csvData.ok, true);
+    assert.equal(csvData.file.name.includes("\r"), false);
+    assert.equal(csvData.file.name.includes("\n"), false);
+    assert.equal(csvData.file.name.includes('"'), false);
+
+    // Tampering with workspace file after sending does NOT alter the outbox snapshot
+    fs.writeFileSync(path.join(pathsA.workspace, "report.csv"), "TAMPERED", "utf8");
+
+    // Admin downloads the CSV -> original contents, safe headers
+    const dlCsv = await fetch(`${base}${csvData.file.url}`, { headers: adminHeaders });
+    assert.equal(dlCsv.status, 200);
+    assert.equal(await dlCsv.text(), "item,price\nGPU,499\n");
+    assert.equal(dlCsv.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(dlCsv.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+    assert.ok((dlCsv.headers.get("content-disposition") || "").startsWith("attachment;"));
+
+    // Scoped agent token is BLOCKED (403) from downloading outbox files
+    assert.equal((await fetch(`${base}${csvData.file.url}`, { headers: headersA })).status, 403);
+
+    // 2. Raster PNG is attached as inline image and served inline
+    const sendPng = await fetch(`${base}/api/agents/${agentA.id}/files/send`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({ path: "chart.png" }),
+    });
+    assert.equal(sendPng.status, 201);
+    const pngData = (await sendPng.json()) as { file: { url: string; isSafeRasterImage: boolean } };
+    assert.equal(pngData.file.isSafeRasterImage, true);
+    const dlPng = await fetch(`${base}${pngData.file.url}`, { headers: adminHeaders });
+    assert.equal(dlPng.status, 200);
+    assert.ok((dlPng.headers.get("content-disposition") || "").startsWith("inline;"));
+
+    // 3. SVG is NEVER treated as an inline raster image; forced attachment + sandbox CSP
+    const sendSvg = await fetch(`${base}/api/agents/${agentA.id}/files/send`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({ path: "/workspace/evil.svg" }),
+    });
+    assert.equal(sendSvg.status, 201);
+    const svgData = (await sendSvg.json()) as { file: { url: string; isSafeRasterImage: boolean } };
+    assert.equal(svgData.file.isSafeRasterImage, false);
+    const dlSvg = await fetch(`${base}${svgData.file.url}`, { headers: adminHeaders });
+    assert.equal(dlSvg.status, 200);
+    assert.ok((dlSvg.headers.get("content-disposition") || "").startsWith("attachment;"));
+    assert.equal(dlSvg.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+
+    // 4. Security blocks: traversal, absolute path outside workspace, symlink escape, browser-profile (direct + symlink), cross-agent send
+    const blockedCases = [
+      { path: "/workspace/../../host-secret.txt" },
+      { path: outsideSecret },
+      { path: "/etc/passwd" },
+      { path: "/workspace/escape-link.txt" },
+      { path: "/workspace/.browser-profile/Default/Cookies" },
+      { path: "/workspace/cookie-link.db" },
+      { path: "/workspace" },
+    ];
+    for (const payload of blockedCases) {
+      const r = await fetch(`${base}/api/agents/${agentA.id}/files/send`, {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify(payload),
+      });
+      assert.ok(r.status === 400 || r.status === 403, `Expected 400/403 for ${payload.path}, got ${r.status}`);
+    }
+
+    // Cross-agent send blocked (403)
+    const crossSend = await fetch(`${base}/api/agents/${agentB.id}/files/send`, {
+      method: "POST",
+      headers: headersA,
+      body: JSON.stringify({ path: "/workspace/b-only.txt" }),
+    });
+    assert.equal(crossSend.status, 403);
+
+    // Outbox download traversal blocked (404)
+    const dlTrav = await fetch(`${base}/api/agents/${agentA.id}/files/..%2Fmessages.json`, {
+      headers: adminHeaders,
+    });
+    assert.equal(dlTrav.status, 404);
+
+    // Chat history persisted both file & image attachments cleanly
+    const msgs = app.store.getMessages(agentA.id);
+    assert.ok(msgs.some((m) => m.files?.some((f) => f.url === csvData.file.url)));
+    assert.ok(msgs.some((m) => m.images?.some((img) => img.url === pngData.file.url)));
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

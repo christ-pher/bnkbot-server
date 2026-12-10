@@ -65,6 +65,7 @@ export interface FileAttachment {
   size?: number;
   data?: string;
   path?: string;
+  url?: string;
 }
 
 export interface ChatMessage {

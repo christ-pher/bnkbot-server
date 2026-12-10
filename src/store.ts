@@ -46,6 +46,7 @@ export interface AgentPaths {
   agentsMd: string;
   messagesFile: string;
   uploadsDir: string;
+  outboxDir: string;
   brainDb: string;
 }
 
@@ -91,6 +92,71 @@ function slugId(prefix: string, name: string): string {
     .slice(0, 24);
   const rand = crypto.randomBytes(3).toString("hex");
   return `${base || prefix}-${rand}`;
+}
+
+function mimeTypeForExtension(ext: string): string {
+  switch (ext.toLowerCase()) {
+    case ".png":
+      return "image/png";
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".webp":
+      return "image/webp";
+    case ".gif":
+      return "image/gif";
+    case ".svg":
+      return "image/svg+xml";
+    case ".pdf":
+      return "application/pdf";
+    case ".csv":
+      return "text/csv; charset=utf-8";
+    case ".txt":
+    case ".log":
+      return "text/plain; charset=utf-8";
+    case ".md":
+    case ".markdown":
+      return "text/markdown; charset=utf-8";
+    case ".json":
+      return "application/json; charset=utf-8";
+    case ".xml":
+      return "application/xml; charset=utf-8";
+    case ".yaml":
+    case ".yml":
+      return "text/yaml; charset=utf-8";
+    case ".html":
+    case ".htm":
+      return "text/html; charset=utf-8";
+    case ".zip":
+      return "application/zip";
+    case ".gz":
+      return "application/gzip";
+    case ".tar":
+      return "application/x-tar";
+    case ".xlsx":
+      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    case ".docx":
+      return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    case ".pptx":
+      return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    case ".mp3":
+      return "audio/mpeg";
+    case ".wav":
+      return "audio/wav";
+    case ".mp4":
+      return "video/mp4";
+    case ".mov":
+      return "video/quicktime";
+    case ".js":
+    case ".mjs":
+    case ".ts":
+    case ".py":
+    case ".sh":
+    case ".sql":
+      return "text/plain; charset=utf-8";
+    default:
+      return "application/octet-stream";
+  }
 }
 
 function renderBnkBridgeExtension(): string {
@@ -661,6 +727,55 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
+    name: "bnk_send_file",
+    label: "Send File to User",
+    description:
+      "Send a file or image from /workspace directly to the user in chat so they can preview or download it on their phone (PDF, CSV, TXT, ZIP, PNG/JPG screenshots, scripts, etc., up to 50 MB). Always write the file inside /workspace first.",
+    parameters: Type.Object({
+      path: Type.String({
+        description: "Path to the file inside /workspace (e.g. '/workspace/report.csv' or 'screenshots/page.png')",
+      }),
+      caption: Type.Optional(
+        Type.String({ description: "Optional short caption shown alongside the attachment in chat" })
+      ),
+      filename: Type.Optional(
+        Type.String({ description: "Optional friendly download filename (defaults to the file's basename)" })
+      ),
+      groupId: Type.Optional(
+        Type.String({ description: "Optional group chat ID if sending this file into a group chat you belong to" })
+      ),
+    }),
+    async execute(_id, params) {
+      const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/files/send\`, {
+        method: "POST",
+        body: JSON.stringify({
+          path: params.path,
+          ...(params.caption ? { caption: params.caption } : {}),
+          ...(params.filename ? { filename: params.filename } : {}),
+          ...(params.groupId ? { groupId: params.groupId } : {}),
+        }),
+      });
+      const sizeStr =
+        typeof data.file?.size === "number"
+          ? data.file.size < 1024
+            ? \`\${data.file.size} B\`
+            : data.file.size < 1024 * 1024
+            ? \`\${(data.file.size / 1024).toFixed(1)} KB\`
+            : \`\${(data.file.size / (1024 * 1024)).toFixed(1)} MB\`
+          : "";
+      return {
+        content: [
+          {
+            type: "text",
+            text: \`Sent "\${data.file?.name || params.path}" (\${data.file?.mimeType || "file"}\${sizeStr ? \`, \${sizeStr}\` : ""}) to the user in chat.\`,
+          },
+        ],
+        details: data,
+      };
+    },
+  });
+
+  pi.registerTool({
     name: "bnk_reload_self",
     label: "Reload Extensions & Skills",
     description:
@@ -722,6 +837,7 @@ Do not wait to be told which tool or skill to use. Before guessing, improvising,
 - **Environment & shell:** ${envLine} You can run commands, edit files, write scripts, and install packages to get work done.
 - **SQLite FTS5 Brain (\`${brainPath}\`):** Use \`bnk_brain_query\` (BM25 \`fts\` or read-only \`sql\`) **before** asking the user to repeat prior context or guessing server/project details. Store durable facts, entities, and lessons with \`bnk_brain_write\` (keep \`AGENTS.md\` pinned memory minimal).
 - **Web Search (\`bnk_web_search\`) & Stealth Browser (\`bnk-browse\`):** Use \`bnk_web_search\` first for fast web lookups and finding URLs (zero browser overhead); then use \`bnk-browse markdown <url>\` to read full pages or \`bnk-browse open\` for JS-heavy sites, forms, logins, and screenshots (see \`bnk-web-search\` and \`bnk-browser\` skills).
+- **Sending Files & Screenshots (\`bnk_send_file\`):** Whenever you generate a report, CSV, PDF, script, archive, or screenshot in \`/workspace\` that the user should view or download on their phone, call \`bnk_send_file\` to deliver it right in chat.
 - **Encrypted Credential Vault (\`bnk_credentials\`):** **Never** ask for passwords, tokens, or API keys in chat. Check \`list\`, request via the private iOS modal (\`request\`), and execute with auto-redacted ephemeral env vars (\`run\`).
 - **Continuous Learning & Self-Extension:** After non-trivial fixes or user corrections, record a concise lesson in \`brain.db\`, promote repeatable workflows into skills via \`bnk_manage_skill\`, or add permanent TypeScript tools in \`${extPath}\` + \`bnk_reload_self\`.
 - **Scheduling & Notifications:** Use container \`cron\` + \`/pi-agent/bnk-wake\` for zero-LLM event-driven watchers, \`bnk_manage_cron\` for fixed-schedule LLM runs (see \`bnk-automations\` skill). Your final reply automatically pushes to the user's phone at the end of every turn — only call \`bnk_notify\` for urgent mid-run updates during long jobs (never at turn end, to avoid double notifications).
@@ -1125,6 +1241,7 @@ export class Store {
       agentsMd: path.join(workspace, "AGENTS.md"),
       messagesFile: path.join(root, "messages.json"),
       uploadsDir: path.join(root, "uploads"),
+      outboxDir: path.join(root, "outbox"),
       brainDb: path.join(agentDir, "brain.db"),
     };
   }
@@ -1382,6 +1499,162 @@ export class Store {
     return fs.existsSync(full) ? full : null;
   }
 
+  stageOutboxFile(
+    agentId: string,
+    rawPath: string,
+    opts?: { filename?: string }
+  ): {
+    storedName: string;
+    name: string;
+    mimeType: string;
+    size: number;
+    isSafeRasterImage: boolean;
+    url: string;
+  } {
+    const MAX_OUTBOX_BYTES = 50 * 1024 * 1024; // 50 MB hard cap
+    const MAX_INLINE_IMAGE_BYTES = 15 * 1024 * 1024;
+    const MAX_OUTBOX_FILES = 100;
+
+    const inputPath = String(rawPath || "").trim();
+    if (!inputPath || inputPath.includes("\0")) {
+      throw new Error("Invalid file path");
+    }
+
+    const paths = this.getAgentPaths(agentId);
+    fs.mkdirSync(paths.workspace, { recursive: true });
+    const realWorkspace = fs.realpathSync(paths.workspace);
+
+    let candidate: string;
+    if (inputPath === "/workspace" || inputPath === "/workspace/") {
+      throw new Error("Path must point to a file inside /workspace, not a directory");
+    } else if (inputPath.startsWith("/workspace/")) {
+      candidate = path.resolve(realWorkspace, inputPath.slice("/workspace/".length));
+    } else if (path.isAbsolute(inputPath)) {
+      candidate = path.resolve(inputPath);
+    } else {
+      candidate = path.resolve(realWorkspace, inputPath);
+    }
+
+    if (candidate !== realWorkspace && !candidate.startsWith(realWorkspace + path.sep)) {
+      throw new Error("File path must be inside /workspace");
+    }
+
+    if (!fs.existsSync(candidate)) {
+      throw new Error(`File not found: ${inputPath}`);
+    }
+
+    // Resolve symlinks and re-verify strict confinement inside workspace
+    const realTarget = fs.realpathSync(candidate);
+    if (!realTarget.startsWith(realWorkspace + path.sep)) {
+      throw new Error("Access denied: file resolves outside /workspace");
+    }
+
+    const relParts = path.relative(realWorkspace, realTarget).split(path.sep);
+    if (relParts[0] === ".browser-profile") {
+      throw new Error("Access denied: browser profile files cannot be sent");
+    }
+
+    const stat = fs.statSync(realTarget);
+    if (!stat.isFile()) {
+      throw new Error("Path must point to a regular file");
+    }
+    if (stat.size > MAX_OUTBOX_BYTES) {
+      throw new Error(
+        `File is too large (${(stat.size / (1024 * 1024)).toFixed(1)} MB; max 50 MB)`
+      );
+    }
+
+    // Sanitize display filename (basename only, strip control chars/quotes/slashes/leading dots)
+    const rawDisplay = (opts?.filename || path.basename(realTarget)).trim();
+    const displayName =
+      path
+        .basename(rawDisplay.replace(/\\/g, "/"))
+        .replace(/[\x00-\x1f\x7f"<>|:*?\\/]/g, "_")
+        .replace(/^\.+/, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 120) || "file";
+
+    const rawExt = path.extname(displayName).toLowerCase();
+    const safeExt = /^\.[a-z0-9]{1,10}$/.test(rawExt) ? rawExt : "";
+    const mimeType = mimeTypeForExtension(safeExt);
+    const isSafeRasterImage =
+      (mimeType === "image/png" ||
+        mimeType === "image/jpeg" ||
+        mimeType === "image/webp" ||
+        mimeType === "image/gif") &&
+      stat.size <= MAX_INLINE_IMAGE_BYTES;
+
+    // Immutable atomic snapshot in host-owned outbox/ outside /workspace
+    fs.mkdirSync(paths.outboxDir, { recursive: true, mode: 0o700 });
+    const storedName = `${Date.now()}-${crypto.randomBytes(8).toString("hex")}${safeExt}`;
+    const tmpDest = path.join(paths.outboxDir, `.tmp-${crypto.randomUUID()}`);
+    const finalDest = path.join(paths.outboxDir, storedName);
+    fs.copyFileSync(realTarget, tmpDest);
+    try {
+      fs.chmodSync(tmpDest, 0o600);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
+    fs.renameSync(tmpDest, finalDest);
+
+    // Bound outbox file count to prevent unbounded disk growth
+    try {
+      const entries = fs
+        .readdirSync(paths.outboxDir)
+        .filter((f) => !f.startsWith("."))
+        .sort();
+      if (entries.length > MAX_OUTBOX_FILES) {
+        for (const old of entries.slice(0, entries.length - MAX_OUTBOX_FILES)) {
+          fs.rmSync(path.join(paths.outboxDir, old), { force: true });
+        }
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+
+    const url = `/api/agents/${encodeURIComponent(agentId)}/files/${encodeURIComponent(storedName)}?name=${encodeURIComponent(displayName)}`;
+    return {
+      storedName,
+      name: displayName,
+      mimeType,
+      size: stat.size,
+      isSafeRasterImage,
+      url,
+    };
+  }
+
+  getOutboxFile(
+    agentId: string,
+    storedName: string
+  ): { fullPath: string; size: number; mimeType: string; isSafeRasterImage: boolean } | null {
+    if (
+      !storedName ||
+      storedName.startsWith(".") ||
+      !/^[a-zA-Z0-9._-]+$/.test(storedName) ||
+      path.basename(storedName) !== storedName
+    ) {
+      return null;
+    }
+    const outboxDir = this.getAgentPaths(agentId).outboxDir;
+    if (!fs.existsSync(outboxDir)) return null;
+    const candidate = path.join(outboxDir, storedName);
+    if (!fs.existsSync(candidate)) return null;
+    const realOutbox = fs.realpathSync(outboxDir);
+    const realFile = fs.realpathSync(candidate);
+    if (!realFile.startsWith(realOutbox + path.sep)) return null;
+    const stat = fs.statSync(realFile);
+    if (!stat.isFile()) return null;
+    const ext = path.extname(storedName).toLowerCase();
+    const mimeType = mimeTypeForExtension(ext);
+    const isSafeRasterImage =
+      mimeType === "image/png" ||
+      mimeType === "image/jpeg" ||
+      mimeType === "image/webp" ||
+      mimeType === "image/gif";
+    return { fullPath: realFile, size: stat.size, mimeType, isSafeRasterImage };
+  }
+
   saveWorkspaceFiles(agentId: string, files: FileAttachment[]): FileAttachment[] {
     const agent = this.getAgent(agentId);
     const paths = this.getAgentPaths(agentId);
@@ -1436,7 +1709,16 @@ export class Store {
     const trimmed = messages.length > 400 ? messages.slice(-400) : messages;
     writeJsonAtomic(paths.messagesFile, trimmed);
     if (storedMsg.role !== "system") {
-      const preview = (storedMsg.text || (storedMsg.toolCalls?.length ? `Used ${storedMsg.toolCalls[0].name}` : ""))
+      const preview = (
+        storedMsg.text ||
+        (storedMsg.files?.length
+          ? `Sent ${storedMsg.files[0].name}`
+          : storedMsg.images?.length
+          ? "Sent an image"
+          : storedMsg.toolCalls?.length
+          ? `Used ${storedMsg.toolCalls[0].name}`
+          : "")
+      )
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 110);

@@ -447,7 +447,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           rest === "brain/write" ||
           rest === "notify" ||
           rest === "wake" ||
-          rest === "reload") &&
+          rest === "reload" ||
+          rest === "files/send") &&
         method === "POST"
       ) {
         return true;
@@ -1080,6 +1081,140 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           "access-control-allow-origin": "*",
         });
         res.end(buf);
+        return;
+      }
+
+      const outboxGetMatch = pathname.match(/^\/api\/agents\/([^/]+)\/files\/([^/]+)$/);
+      if (outboxGetMatch && method === "GET") {
+        const agentId = decodeURIComponent(outboxGetMatch[1]);
+        const fileName = decodeURIComponent(outboxGetMatch[2]);
+        if (!store.getAgent(agentId)) {
+          sendJson(res, 404, { error: "Agent not found" });
+          return;
+        }
+        const info = store.getOutboxFile(agentId, fileName);
+        if (!info) {
+          sendJson(res, 404, { error: "File not found" });
+          return;
+        }
+        const rawDownloadName = (url.searchParams.get("name") || fileName).trim();
+        const safeDownloadName =
+          path
+            .basename(rawDownloadName.replace(/\\/g, "/"))
+            .replace(/[\x00-\x1f\x7f"<>|:*?\\/]/g, "_")
+            .replace(/^\.+/, "")
+            .slice(0, 120) || fileName;
+        const asciiFallback = safeDownloadName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
+        const forceDownload = url.searchParams.get("download") === "1";
+        const disposition =
+          info.isSafeRasterImage && !forceDownload ? "inline" : "attachment";
+        res.writeHead(200, {
+          "content-type": info.mimeType,
+          "content-length": String(info.size),
+          "content-disposition": `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(safeDownloadName)}`,
+          "x-content-type-options": "nosniff",
+          "content-security-policy": "default-src 'none'; sandbox",
+          "cache-control": "private, max-age=31536000, immutable",
+        });
+        const stream = fs.createReadStream(info.fullPath);
+        stream.on("error", () => {
+          if (!res.headersSent) {
+            sendJson(res, 500, { error: "Failed to read file" });
+          } else {
+            res.destroy();
+          }
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      const outboxSendMatch = pathname.match(/^\/api\/agents\/([^/]+)\/files\/send$/);
+      if (outboxSendMatch && method === "POST") {
+        const agentId = decodeURIComponent(outboxSendMatch[1]);
+        const agent = store.getAgent(agentId);
+        if (!agent) {
+          sendJson(res, 404, { error: "Agent not found" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const rawPath = typeof body.path === "string" ? body.path.trim() : "";
+        if (!rawPath) {
+          sendJson(res, 400, { error: "path is required" });
+          return;
+        }
+        const caption = typeof body.caption === "string" ? body.caption.trim().slice(0, 2000) : "";
+        const filename = typeof body.filename === "string" ? body.filename.trim() : undefined;
+        const groupId = typeof body.groupId === "string" ? body.groupId.trim() : "";
+
+        if (groupId) {
+          const grp = store.getGroup(groupId);
+          if (!grp) {
+            sendJson(res, 404, { error: "Group not found" });
+            return;
+          }
+          if (!grp.memberIds.includes(agentId)) {
+            sendJson(res, 403, { error: "Agent is not a member of that group" });
+            return;
+          }
+        }
+
+        let staged: ReturnType<typeof store.stageOutboxFile>;
+        try {
+          staged = store.stageOutboxFile(agentId, rawPath, { filename });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = msg.startsWith("File not found") ? 404 : msg.startsWith("Access denied") ? 403 : 400;
+          sendJson(res, status, { error: msg });
+          return;
+        }
+
+        const images = staged.isSafeRasterImage
+          ? [{ type: "image" as const, mimeType: staged.mimeType, url: staged.url }]
+          : undefined;
+        const files = staged.isSafeRasterImage
+          ? undefined
+          : [
+              {
+                name: staged.name,
+                mimeType: staged.mimeType,
+                size: staged.size,
+                url: staged.url,
+              },
+            ];
+
+        if (groupId) {
+          const groupMsg = {
+            id: crypto.randomUUID(),
+            role: "assistant" as const,
+            agentId: agent.id,
+            agentName: agent.name,
+            agentColor: agent.color,
+            text: caption,
+            images,
+            files,
+            timestamp: Date.now(),
+          };
+          store.appendGroupMessage(groupId, groupMsg);
+          broadcast({ type: "group_message_created", groupId, message: groupMsg });
+          const updatedGroup = store.getGroup(groupId);
+          if (updatedGroup) broadcast({ type: "group_updated", group: updatedGroup });
+          sendJson(res, 201, { ok: true, file: staged, messageId: groupMsg.id, groupId });
+          return;
+        }
+
+        const msg = store.appendMessage(agentId, {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          text: caption,
+          images,
+          files,
+          timestamp: Date.now(),
+          source: "chat",
+        });
+        broadcast({ type: "message_created", agentId, message: msg });
+        const updatedAgent = store.getAgent(agentId);
+        if (updatedAgent) broadcast({ type: "agent_updated", agent: updatedAgent });
+        sendJson(res, 201, { ok: true, file: staged, messageId: msg.id });
         return;
       }
 
