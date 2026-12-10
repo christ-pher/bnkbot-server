@@ -124,23 +124,47 @@ export async function humanDrag(
   const moveSteps =
     Number.isFinite(Number(steps)) && Number(steps) > 0
       ? Math.max(1, Math.min(100, Math.round(Number(steps))))
-      : Math.max(12, Math.min(40, Math.round(dist / 18)));
+      : Math.max(14, Math.min(48, Math.round(dist / 14)));
   const clampedHold = Math.max(0, Math.min(5000, Number(holdMs) || 0));
 
+  // Build a gentle cubic Bezier arc perpendicular to the drag vector (capped so narrow
+  // sliders/tracks stay on target) and pace motion with a minimum-jerk profile.
+  const nx = dist > 1 ? -(end.y - start.y) / dist : 0;
+  const ny = dist > 1 ? (end.x - start.x) / dist : 0;
+  const maxBow = Math.min(dist * 0.06, 14);
+  const sign = Math.random() < 0.5 ? -1 : 1;
+  const bow1 = sign * rand(0.35, 1.0) * maxBow;
+  const bow2 = sign * rand(0.2, 0.85) * maxBow;
+  const c1x = start.x + (end.x - start.x) * rand(0.25, 0.38) + nx * bow1;
+  const c1y = start.y + (end.y - start.y) * rand(0.25, 0.38) + ny * bow1;
+  const c2x = start.x + (end.x - start.x) * rand(0.62, 0.78) + nx * bow2;
+  const c2y = start.y + (end.y - start.y) * rand(0.62, 0.78) + ny * bow2;
+  const jitterAmp = moveSteps >= 4 ? Math.min(1.4, dist * 0.01) : 0;
+
   await humanMoveTo(page, start.x, start.y);
-  await sleep(rand(30, 80));
+  await sleep(rand(35, 90));
   await page.mouse.down({ button });
   try {
-    await sleep(clampedHold > 0 ? clampedHold : rand(40, 100));
+    await sleep(clampedHold > 0 ? clampedHold : rand(50, 120));
     for (let i = 1; i <= moveSteps; i++) {
+      let px = end.x;
+      let py = end.y;
       const t = i / moveSteps;
-      const e = t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
-      const px = i === moveSteps ? end.x : start.x + (end.x - start.x) * e;
-      const py = i === moveSteps ? end.y : start.y + (end.y - start.y) * e;
+      if (i < moveSteps && moveSteps >= 3) {
+        // Minimum-jerk easing (zero velocity & acceleration at both endpoints)
+        const u = 10 * t ** 3 - 15 * t ** 4 + 6 * t ** 5;
+        const m = 1 - u;
+        const env = Math.sin(Math.PI * t);
+        const j = jitterAmp > 0 ? rand(-jitterAmp, jitterAmp) * env : 0;
+        px = m ** 3 * start.x + 3 * m ** 2 * u * c1x + 3 * m * u ** 2 * c2x + u ** 3 * end.x + nx * j;
+        py = m ** 3 * start.y + 3 * m ** 2 * u * c1y + 3 * m * u ** 2 * c2y + u ** 3 * end.y + ny * j;
+      }
       await page.mouse.move(px, py);
-      await sleep(rand(6, 18));
+      // Faster through mid-drag, slower takeoff and settle at the target
+      const pace = 1.35 - 0.65 * Math.sin(Math.PI * t);
+      await sleep(rand(6, 15) * pace);
     }
-    await sleep(rand(40, 100));
+    await sleep(rand(50, 130));
   } finally {
     await page.mouse.up({ button }).catch(() => {});
   }

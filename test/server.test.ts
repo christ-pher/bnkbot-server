@@ -1711,14 +1711,26 @@ test("bnk_browser Pi extension executes open, forms, batch, select, and vision l
     const dragged = await browserLib.humanDrag(mockPage, {
       fromTarget: "e1",
       toTarget: "e2",
-      steps: 4,
+      steps: 12,
       holdMs: 1,
     });
     assert.deepEqual(dragged, { from: { x: 120, y: 110 }, to: { x: 320, y: 210 } });
     const downIdx = events.indexOf("down:left");
     const upIdx = events.indexOf("up:left");
-    assert.ok(downIdx > 0 && upIdx > downIdx + 3, "should move to start, press down, step to target, then release");
+    assert.ok(downIdx > 0 && upIdx > downIdx + 11, "should move to start, press down, step to target, then release");
     assert.equal(events[upIdx - 1], "move:320,210");
+    // Verify intermediate points bow gently off the straight chord rather than moving on a ruler line
+    const dragMoves = events.slice(downIdx + 1, upIdx - 1).map((ev) => {
+      const [x, y] = ev.replace("move:", "").split(",").map(Number);
+      return { x, y };
+    });
+    const maxPerpDist = Math.max(
+      ...dragMoves.map(({ x, y }) => {
+        // Distance from point to line (120,110)-(320,210)
+        return Math.abs((210 - 110) * x - (320 - 120) * y + 320 * 110 - 210 * 120) / Math.hypot(200, 100);
+      })
+    );
+    assert.ok(maxPerpDist > 0.5 && maxPerpDist <= 20, `expected gentle Bezier arc, got maxPerpDist=${maxPerpDist}`);
 
     // Verify mouse.up() still executes in finally if move throws mid-drag
     let isDown = false;
