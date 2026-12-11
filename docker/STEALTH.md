@@ -136,7 +136,7 @@ bnk-browse run script.mjs  # standalone script; daemon is stopped first
 ## Limits
 
 - The stealth layer cannot change the **network reputation** of the host IP. A datacenter IP is still a datacenter IP; use a residential/quality proxy for high-value sites.
-- It does not solve CAPTCHAs. The browser skill still says to stop and tell the user on Cloudflare/hCaptcha/reCAPTCHA gates.
+- It does not use third-party CAPTCHA solvers. `bnk-browse challenge` autonomously handles clearance cookies, checkbox widgets, press-and-hold, and DataDome sliders; image-grid captchas are handed to the agent's vision (`look` / `screenshot --annotate` + `click --at x,y`).
 - Chrome version, TLS stack, HTTP/2 behavior, and IP-geolocation remain real signals. Keep Chrome updated for high-value targets.
 - Persistent profiles are realistic but can become stale. Reset before persona changes or after experiments.
 - `doctor` is a sanity check, not a guarantee against every anti-bot vendor.

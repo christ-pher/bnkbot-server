@@ -305,11 +305,36 @@ const PROVIDER_FRAME_RE = {
   akamai: /akamai/i,
 };
 
-// The challenge widget usually lives in a cross-origin iframe. Find that frame.
-function challengeFrame(page, provider) {
+// The challenge widget usually lives in a cross-origin iframe. Find that frame,
+// but never return the main frame: on demo pages the top-level URL itself matches
+// e.g. /google\.com\/recaptcha/ or /hcaptcha\.com/, so `page.frames()[0]` would
+// otherwise win and all clicks would land on the host page instead of the widget.
+function providerFrames(page, provider) {
   const re = PROVIDER_FRAME_RE[provider];
-  if (!re) return null;
-  return page.frames().find((f) => f.url() && re.test(f.url())) || null;
+  if (!re) return [];
+  return page
+    .frames()
+    .filter((f) => f !== page.mainFrame() && f.url() && re.test(f.url()) && !/about:blank/.test(f.url()));
+}
+
+function challengeFrame(page, provider) {
+  const candidates = providerFrames(page, provider);
+  // Prefer the visible anchor/checkbox frame over hidden helpers (reCAPTCHA bframe, challenge frame).
+  return candidates.find((f) => !/bframe/.test(f.url())) || candidates[0] || null;
+}
+
+/** A visible inline Cloudflare Turnstile widget (no recognizable provider frame URL). */
+async function inlineTurnstile(page) {
+  return page
+    .evaluate(() => {
+      const el = document.querySelector(".cf-turnstile");
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width < 40 || r.height < 20) return null;
+      const token = document.querySelector('input[name="cf-turnstile-response"]');
+      return { visible: true, solved: Boolean(token && token.value) };
+    })
+    .catch(() => null);
 }
 
 async function challengeTokenPresent(page, provider) {
@@ -332,7 +357,12 @@ async function challengeTokenPresent(page, provider) {
 
   const cookies = await page.context().cookies().catch(() => []);
   const names = new Set(cookies.map((c) => c.name.toLowerCase()));
-  if (provider === "cloudflare") return names.has("cf_clearance");
+  if (provider === "cloudflare") {
+    // A stale cf_clearance cookie does not mean an inline Turnstile widget is solved.
+    const widget = await inlineTurnstile(page);
+    if (widget?.visible) return widget.solved;
+    return names.has("cf_clearance");
+  }
   if (provider === "datadome") return names.has("datadome");
   if (provider === "perimeterx") return names.has("_px2") || names.has("_px3");
   if (provider === "akamai") return names.has("_abck");
@@ -350,6 +380,10 @@ export async function detectChallenge(page) {
 
   for (const [name, re] of Object.entries(PROVIDER_PATTERNS)) {
     if (re.test(hay)) detected.push(name);
+  }
+  // Inline Turnstile widgets often render with no provider-matching iframe URL.
+  if (!detected.includes("cloudflare") && (await inlineTurnstile(page))?.visible) {
+    detected.push("cloudflare");
   }
 
   // A clearance cookie/token means the provider is no longer actively challenging.
@@ -412,7 +446,32 @@ async function challengeWidgetPoint(page, provider) {
   return null;
 }
 
+/** Visible bounding box of the real checkbox inside any provider widget frame. */
+async function anchorBox(page, provider) {
+  if (!PROVIDER_FRAME_RE[provider]) return null;
+  const sel =
+    provider === "recaptcha"
+      ? '#recaptcha-anchor, .recaptcha-checkbox-border, [role="checkbox"]'
+      : provider === "hcaptcha"
+        ? '#checkbox, [role="checkbox"], .hcaptcha-checkbox, input[type="checkbox"]'
+        : '[role="checkbox"], input[type="checkbox"], .cb-c';
+
+  for (const frame of providerFrames(page, provider)) {
+    const loc = frame.locator(sel).first();
+    if ((await loc.count().catch(() => 0)) === 0) continue;
+    const box = await loc.boundingBox({ timeout: 3_000 }).catch(() => null);
+    if (box && box.width >= 8 && box.height >= 8) return box;
+  }
+  return null;
+}
+
 async function clickChallengeWidget(page, provider) {
+  const anchor = await anchorBox(page, provider);
+  if (anchor) {
+    await clickAt(page, anchor.x + anchor.width / 2, anchor.y + anchor.height / 2);
+    return "anchor-element";
+  }
+
   const frame = challengeFrame(page, provider);
   if (frame) {
     const widget = frame
