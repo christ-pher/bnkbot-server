@@ -274,9 +274,9 @@ export default function (pi: ExtensionAPI) {
   {
     id: "bnk-context-guard",
     fileName: "bnk-context-guard.ts",
-    label: "Context & Compaction Guard",
+    label: "Context & State Guard",
     description:
-      "Caps runaway huge bash/read outputs to protect context and saves compaction summaries into brain.db.",
+      "Caps runaway huge bash/read outputs, saves compaction summaries into brain.db, and auto-injects active working_state so multi-step tasks survive resets and compaction.",
     content: `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const MAX_TOOL_OUTPUT_CHARS = 24_000;
@@ -310,7 +310,28 @@ export default function (pi: ExtensionAPI) {
     return { content: nextContent };
   });
 
-  // 2. Archive compaction summaries into SQLite brain.db so long-term context is never lost
+  // 2. Auto-inject compact active working_state from brain.db on every run (0 chars when idle)
+  pi.on("before_agent_start", async (event) => {
+    if (!agentId) return undefined;
+    try {
+      const res = await fetch(\`\${serverUrl}/api/agents/\${encodeURIComponent(agentId)}/brain/state\`, {
+        method: "GET",
+        headers: authToken ? { authorization: \`Bearer \${authToken}\` } : undefined,
+        signal: AbortSignal.timeout(1500),
+      });
+      if (!res.ok) return undefined;
+      const data = (await res.json()) as { summary?: string };
+      const summary = typeof data.summary === "string" ? data.summary.trim() : "";
+      if (!summary) return undefined;
+      return {
+        systemPrompt: \`\${event.systemPrompt}\\n\\n\${summary}\`,
+      };
+    } catch {
+      return undefined;
+    }
+  });
+
+  // 3. Archive compaction summaries into SQLite brain.db so long-term context is never lost
   pi.on("session_compact", async (event) => {
     if (!agentId) return;
     const summary = String(event.compactionEntry?.summary || "").trim();

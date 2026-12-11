@@ -11,13 +11,17 @@ import { WebSocketServer, type WebSocket } from "ws";
 import {
   BRAIN_SCHEMA_SUMMARY,
   deleteBrainRow,
+  deleteWorkingStateByKey,
   getBrainStats,
+  listWorkingState,
   recordEpisode,
   recordLesson,
+  renderActiveWorkingState,
   runReadOnlyBrainSql,
   searchBrainFts,
   upsertEntity,
   upsertMemory,
+  upsertWorkingState,
 } from "./brain.ts";
 import { matchesCron } from "./cron.ts";
 import { detectHostTimezone, getContainerState, getDockerStatus, getGroupVolumeName, removeGroupVolume } from "./docker.ts";
@@ -606,7 +610,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       const targetId = decodeURIComponent(decodedAgentMatch[1]);
       const rest = decodedAgentMatch[2];
       if (targetId !== scopedAgentId) return false;
-      if (rest === "credentials" && method === "GET") return true;
+      if ((rest === "credentials" || rest === "brain/state") && method === "GET") return true;
       if (
         (rest === "credentials/request" ||
           rest === "credentials/generate" ||
@@ -1416,7 +1420,21 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       }
 
       // --- Agent SQLite Brain endpoints ---
-      const brainMatch = pathname.match(/^\/api\/agents\/([^/]+)\/brain\/(stats|query|write)$/);
+      const brainStateKeyMatch = pathname.match(/^\/api\/agents\/([^/]+)\/brain\/state\/([^/]+)$/);
+      if (brainStateKeyMatch && method === "DELETE") {
+        const agentId = decodeURIComponent(brainStateKeyMatch[1]);
+        const key = decodeURIComponent(brainStateKeyMatch[2]);
+        if (!store.getAgent(agentId)) {
+          sendJson(res, 404, { error: "Agent not found" });
+          return;
+        }
+        const brainDb = store.getAgentPaths(agentId).brainDb;
+        const deleted = deleteWorkingStateByKey(brainDb, key);
+        sendJson(res, 200, { deleted, key });
+        return;
+      }
+
+      const brainMatch = pathname.match(/^\/api\/agents\/([^/]+)\/brain\/(stats|query|write|state)$/);
       if (brainMatch) {
         const agentId = decodeURIComponent(brainMatch[1]);
         const op = brainMatch[2];
@@ -1426,6 +1444,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
         const brainDb = store.getAgentPaths(agentId).brainDb;
 
+        if (op === "state" && method === "GET") {
+          const includeDone = url.searchParams.get("all") === "1";
+          const states = listWorkingState(brainDb, { includeDone, limit: includeDone ? 25 : 10 });
+          const summary = renderActiveWorkingState(brainDb);
+          sendJson(res, 200, { states, summary, count: states.length });
+          return;
+        }
         if (op === "stats" && method === "GET") {
           sendJson(res, 200, { stats: getBrainStats(brainDb), schema: BRAIN_SCHEMA_SUMMARY });
           return;
@@ -1439,6 +1464,14 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           }
           if (mode === "stats") {
             sendJson(res, 200, { stats: getBrainStats(brainDb) });
+            return;
+          }
+          if (mode === "state") {
+            const includeDone =
+              body.query === "all" || body.includeDone === true || body.table === "all";
+            const limit = typeof body.limit === "number" ? body.limit : includeDone ? 20 : 10;
+            const states = listWorkingState(brainDb, { includeDone, limit });
+            sendJson(res, 200, { states, count: states.length });
             return;
           }
           if (mode === "sql") {
@@ -1524,8 +1557,33 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             sendJson(res, 200, out);
             return;
           }
+          if (action === "state") {
+            const key = typeof body.key === "string" ? body.key : "";
+            const title = typeof body.title === "string" ? body.title : undefined;
+            if (!key.trim() && !title?.trim()) {
+              sendJson(res, 400, { error: "key or title is required" });
+              return;
+            }
+            const out = upsertWorkingState(brainDb, {
+              key,
+              title,
+              status: typeof body.status === "string" ? body.status : undefined,
+              goal: typeof body.goal === "string" ? body.goal : undefined,
+              progress: typeof body.progress === "string" ? body.progress : undefined,
+              nextStep: typeof body.nextStep === "string" ? body.nextStep : undefined,
+              blockers: typeof body.blockers === "string" ? body.blockers : undefined,
+              artifacts: Array.isArray(body.artifacts) ? body.artifacts.map(String) : undefined,
+            });
+            sendJson(res, 200, out);
+            return;
+          }
           if (action === "delete") {
             const table = typeof body.table === "string" ? body.table : "";
+            if (table === "working_state" && typeof body.key === "string" && body.key.trim()) {
+              const deleted = deleteWorkingStateByKey(brainDb, body.key);
+              sendJson(res, 200, { deleted });
+              return;
+            }
             const rowId = typeof body.rowId === "number" ? body.rowId : -1;
             const deleted = deleteBrainRow(brainDb, table, rowId);
             sendJson(res, 200, { deleted });
@@ -2633,6 +2691,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             sendJson(res, 200, { stats: getBrainStats(brainPath) });
             return;
           }
+          if (mode === "state") {
+            const includeDone = body.query === "all" || body.includeDone === true;
+            const limit = typeof body.limit === "number" ? body.limit : includeDone ? 20 : 10;
+            const states = listWorkingState(brainPath, { includeDone, limit });
+            sendJson(res, 200, { states, count: states.length });
+            return;
+          }
           if (mode === "sql") {
             const sql = typeof body.query === "string" ? body.query : "";
             const limit = typeof body.limit === "number" ? body.limit : 50;
@@ -2683,6 +2748,20 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
               notes: typeof body.notes === "string" ? body.notes : String(body.content || ""),
             });
             sendJson(res, 200, { ok: true, id });
+            return;
+          }
+          if (action === "state") {
+            const out = upsertWorkingState(brainPath, {
+              key: typeof body.key === "string" ? body.key : "",
+              title: typeof body.title === "string" ? body.title : undefined,
+              status: typeof body.status === "string" ? body.status : undefined,
+              goal: typeof body.goal === "string" ? body.goal : undefined,
+              progress: typeof body.progress === "string" ? body.progress : undefined,
+              nextStep: typeof body.nextStep === "string" ? body.nextStep : undefined,
+              blockers: typeof body.blockers === "string" ? body.blockers : undefined,
+              artifacts: Array.isArray(body.artifacts) ? body.artifacts.map(String) : undefined,
+            });
+            sendJson(res, 200, { ok: true, ...out });
             return;
           }
           if (action === "delete") {

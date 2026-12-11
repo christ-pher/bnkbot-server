@@ -8,14 +8,18 @@ import WebSocket from "ws";
 import {
   closeBrain,
   deleteBrainRow,
+  deleteWorkingStateByKey,
   getBrainStats,
+  listWorkingState,
   openBrain,
   recordEpisode,
   recordLesson,
+  renderActiveWorkingState,
   runReadOnlyBrainSql,
   searchBrainFts,
   upsertEntity,
   upsertMemory,
+  upsertWorkingState,
 } from "../src/brain.ts";
 import { computeNextRun, matchesCron } from "../src/cron.ts";
 import { detectHostTimezone, getContainerState, getDockerStatus } from "../src/docker.ts";
@@ -428,8 +432,8 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
       assert.equal(promptRes.status, 202);
 
       // Trigger the host cron tick WHILE the chat prompt above is still streaming!
-      // promptAndWait must wait until the chat settles and then capture the cron's OWN output.
-      const cronPromises = app.runCronTick(new Date("2026-12-07T08:00:00"));
+      // Profile timezone is America/Chicago (UTC-6 in Dec), so 08:00 local = 14:00Z.
+      const cronPromises = app.runCronTick(new Date("2026-12-07T14:00:00Z"));
       assert.equal(cronPromises.length, 1);
 
       await settled;
@@ -452,7 +456,7 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
       };
       const ranCron = cronsAfter.crons.find((c) => c.id === cron.id);
       assert.ok(ranCron && ranCron.history.length >= 1, "Expected cron history entry after tick");
-      assert.equal(ranCron.history[0].status, "ok");
+      assert.equal(ranCron.history[0].status, "ok", JSON.stringify(ranCron.history[0]));
       assert.ok(
         ranCron.history[0].output.includes("CRON_OK"),
         `Expected cron output to contain CRON_OK, got: ${ranCron.history[0].output}`
@@ -2257,6 +2261,186 @@ test("detectHostTimezone resolves env, /etc/localtime zoneinfo symlink, and /etc
       "America/Toronto"
     );
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("brain working_state upserts in place, respects token cap, enforces agent scoping, and auto-injects via context-guard", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-state-test-"));
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "state-admin-tok",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+  });
+  const addr = await app.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+  const adminHeaders = { authorization: "Bearer state-admin-tok", "content-type": "application/json" };
+
+  try {
+    const a1Res = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "WorkerOne", runtime: "host" }),
+    });
+    const { agent: a1 } = (await a1Res.json()) as { agent: { id: string } };
+    const a2Res = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "WorkerTwo", runtime: "host" }),
+    });
+    const { agent: a2 } = (await a2Res.json()) as { agent: { id: string } };
+
+    const paths1 = app.store.getAgentPaths(a1.id);
+    // 0 active items -> 0-char summary
+    assert.equal(renderActiveWorkingState(paths1.brainDb), "");
+
+    // Write via API and verify in-place partial merge
+    const w1 = await fetch(`${base}/api/agents/${a1.id}/brain/write`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        action: "state",
+        key: "job-hunt",
+        title: "DevOps applications",
+        status: "active",
+        goal: "Apply to 10 roles",
+        progress: "Submitted 3/10",
+        nextStep: "Apply to Linear",
+        artifacts: ["/workspace/job_ledger.json"],
+      }),
+    });
+    assert.equal(w1.status, 200);
+    const w1Json = (await w1.json()) as { id: number; key: string; updated: boolean };
+    assert.equal(w1Json.key, "job-hunt");
+    assert.equal(w1Json.updated, false);
+
+    // Partial update preserves goal & artifacts while updating progress/blockers
+    const w2 = await fetch(`${base}/api/agents/${a1.id}/brain/write`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        action: "state",
+        key: "job-hunt",
+        status: "blocked",
+        progress: "Submitted 4/10",
+        blockers: "Waiting on user relocation preference",
+      }),
+    });
+    assert.equal(w2.status, 200);
+    const w2Json = (await w2.json()) as { id: number; updated: boolean };
+    assert.equal(w2Json.id, w1Json.id);
+    assert.equal(w2Json.updated, true);
+
+    const listed = listWorkingState(paths1.brainDb);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].goal, "Apply to 10 roles");
+    assert.equal(listed[0].progress, "Submitted 4/10");
+    assert.equal(listed[0].status, "blocked");
+    assert.deepEqual(listed[0].artifacts, ["/workspace/job_ledger.json"]);
+
+    // Workspace API surfaces workingState + activeStates count
+    const wsRes = await fetch(`${base}/api/agents/${a1.id}/workspace`, { headers: adminHeaders });
+    assert.equal(wsRes.status, 200);
+    const wsJson = (await wsRes.json()) as {
+      brainStats: { activeStates: number };
+      workingState: Array<{ key: string; status: string }>;
+    };
+    assert.equal(wsJson.brainStats.activeStates, 1);
+    assert.equal(wsJson.workingState.length, 1);
+    assert.equal(wsJson.workingState[0].key, "job-hunt");
+
+    // Extract a1's scoped agent token from generated wake helper env & verify scoping
+    app.runtime.syncWakeHelpers();
+    const envSh = fs.readFileSync(path.join(paths1.agentDir, "env.sh"), "utf8");
+    const tokMatch = envSh.match(/BNK_SERVER_TOKEN='([^']+)'/);
+    assert.ok(tokMatch?.[1], "expected scoped agent token in env.sh");
+    const a1Tok = tokMatch[1];
+
+    const ownStateRes = await fetch(`${base}/api/agents/${a1.id}/brain/state`, {
+      headers: { authorization: `Bearer ${a1Tok}` },
+    });
+    assert.equal(ownStateRes.status, 200);
+    const ownStateJson = (await ownStateRes.json()) as { summary: string; count: number };
+    assert.equal(ownStateJson.count, 1);
+    assert.ok(ownStateJson.summary.includes("DevOps applications"));
+    assert.ok(ownStateJson.summary.includes("Submitted 4/10"));
+
+    // Cross-agent state read must be blocked with 403
+    const crossRes = await fetch(`${base}/api/agents/${a2.id}/brain/state`, {
+      headers: { authorization: `Bearer ${a1Tok}` },
+    });
+    assert.equal(crossRes.status, 403);
+
+    // Load generated bnk-context-guard.ts extension and verify before_agent_start injects active state
+    const guardPath = path.join(paths1.extensionsDir, "bnk-context-guard.ts");
+    const guardCode = fs
+      .readFileSync(guardPath, "utf8")
+      .replace(/import type \{ ExtensionAPI \} from "@earendil-works\/pi-coding-agent";/, "type ExtensionAPI = { on: (ev: string, fn: (e: unknown) => unknown) => void };");
+    const testGuardPath = path.join(tmpDir, "test-context-guard.ts");
+    fs.writeFileSync(testGuardPath, guardCode, "utf8");
+
+    const prevUrl = process.env.BNK_INTERNAL_URL;
+    const prevAgent = process.env.BNK_AGENT_ID;
+    const prevTok = process.env.BNK_SERVER_TOKEN;
+    process.env.BNK_INTERNAL_URL = base;
+    process.env.BNK_AGENT_ID = a1.id;
+    process.env.BNK_SERVER_TOKEN = a1Tok;
+    try {
+      const mod = (await import(`${testGuardPath}?t=${Date.now()}`)) as {
+        default: (pi: { on: (ev: string, fn: (e: Record<string, unknown>) => Promise<unknown>) => void }) => void;
+      };
+      const handlers = new Map<string, (e: Record<string, unknown>) => Promise<unknown>>();
+      mod.default({
+        on(ev, fn) {
+          handlers.set(ev, fn);
+        },
+      });
+      const beforeStart = handlers.get("before_agent_start");
+      assert.ok(beforeStart, "bnk-context-guard must register before_agent_start");
+      const injected = (await beforeStart({ systemPrompt: "BASE_PROMPT" })) as { systemPrompt?: string } | undefined;
+      assert.ok(injected?.systemPrompt?.startsWith("BASE_PROMPT\n\n## Active Working State"));
+      assert.ok(injected?.systemPrompt?.includes("[job-hunt]"));
+
+      // Mark state done -> before_agent_start injects nothing (0 tokens) and query mode='state' excludes done unless 'all'
+      upsertWorkingState(paths1.brainDb, { key: "job-hunt", status: "done" });
+      const idleRes = await beforeStart({ systemPrompt: "BASE_PROMPT" });
+      assert.equal(idleRes, undefined);
+
+      const activeQ = await fetch(`${base}/api/agents/${a1.id}/brain/query`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ mode: "state" }),
+      });
+      assert.equal(((await activeQ.json()) as { count: number }).count, 0);
+
+      const allQ = await fetch(`${base}/api/agents/${a1.id}/brain/query`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ mode: "state", query: "all" }),
+      });
+      assert.equal(((await allQ.json()) as { count: number }).count, 1);
+
+      // Delete by key via DELETE endpoint & helper
+      const delRes = await fetch(`${base}/api/agents/${a1.id}/brain/state/job-hunt`, {
+        method: "DELETE",
+        headers: adminHeaders,
+      });
+      assert.equal(delRes.status, 200);
+      assert.equal(((await delRes.json()) as { deleted: boolean }).deleted, true);
+      assert.equal(deleteWorkingStateByKey(paths1.brainDb, "job-hunt"), false);
+    } finally {
+      if (prevUrl === undefined) delete process.env.BNK_INTERNAL_URL;
+      else process.env.BNK_INTERNAL_URL = prevUrl;
+      if (prevAgent === undefined) delete process.env.BNK_AGENT_ID;
+      else process.env.BNK_AGENT_ID = prevAgent;
+      if (prevTok === undefined) delete process.env.BNK_SERVER_TOKEN;
+      else process.env.BNK_SERVER_TOKEN = prevTok;
+    }
+  } finally {
+    await app.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

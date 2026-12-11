@@ -946,12 +946,25 @@ class AgentProcess {
     if (opts.images && opts.images.length > 0) {
       payload.images = opts.images;
     }
-    if (this.isStreaming) {
+    const wasStreaming = this.isStreaming;
+    if (wasStreaming) {
       payload.streamingBehavior = opts.streamingBehavior || "steer";
+    } else {
+      // Mark streaming before dispatching so concurrent cron/wake/task runs wait cleanly
+      // even while async before_agent_start hooks run inside Pi.
+      this.isStreaming = true;
     }
 
-    const data = (await this.sendCommand(payload)) as { disposition?: string } | undefined;
-    return { disposition: data?.disposition ?? "started" };
+    try {
+      const data = (await this.sendCommand(payload)) as { disposition?: string } | undefined;
+      return { disposition: data?.disposition ?? "started" };
+    } catch (err) {
+      if (!wasStreaming) {
+        this.isStreaming = false;
+        this.flushIdleWaiters();
+      }
+      throw err;
+    }
   }
 
   async promptAndWait(opts: {

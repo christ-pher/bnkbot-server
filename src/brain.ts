@@ -7,7 +7,23 @@ export interface BrainStats {
   lessons: number;
   episodes: number;
   entities: number;
+  activeStates: number;
   dbSizeBytes: number;
+}
+
+export type WorkingStateStatus = "active" | "paused" | "blocked" | "done";
+
+export interface WorkingStateRow {
+  id: number;
+  key: string;
+  title: string;
+  status: WorkingStateStatus;
+  goal: string;
+  progress: string;
+  nextStep: string;
+  blockers: string;
+  artifacts: string[];
+  updatedAt: string;
 }
 
 export interface BrainSearchHit {
@@ -68,6 +84,19 @@ CREATE TABLE IF NOT EXISTS entities (
   UNIQUE(kind, name)
 );
 
+CREATE TABLE IF NOT EXISTS working_state (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  key TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  goal TEXT NOT NULL DEFAULT '',
+  progress TEXT NOT NULL DEFAULT '',
+  next_step TEXT NOT NULL DEFAULT '',
+  blockers TEXT NOT NULL DEFAULT '',
+  artifacts_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS brain_fts USING fts5(
   source_table UNINDEXED,
   row_id UNINDEXED,
@@ -83,7 +112,8 @@ export const BRAIN_SCHEMA_SUMMARY = `Tables in SQLite brain.db (/pi-agent/brain.
 - lessons(id, domain, trigger_pattern, mistake_or_context, takeaway, skill_ref, applied_count, created_at, updated_at)
 - episodes(id, title, user_prompt, summary, outcome [done|error|partial], tags, tools_used, created_at)
 - entities(id, kind [server|repo|service|url|person|credential_ref], name, attributes_json, notes, updated_at)
-- brain_fts(source_table, row_id, title, body, tags) -- FTS5 BM25 full-text index across all 4 tables`;
+- working_state(id, key [unique slug], title, status [active|paused|blocked|done], goal, progress, next_step, blockers, artifacts_json, updated_at)
+- brain_fts(source_table, row_id, title, body, tags) -- FTS5 BM25 full-text index across all 5 tables`;
 
 const dbCache = new Map<string, DatabaseSync>();
 
@@ -385,8 +415,229 @@ export function upsertEntity(
   return { id, updated: false };
 }
 
+const VALID_STATE_STATUSES = new Set<WorkingStateStatus>(["active", "paused", "blocked", "done"]);
+
+function normalizeStateKey(raw: string, fallbackTitle: string): string {
+  const base = (raw || fallbackTitle || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  if (!base) throw new Error("working_state requires a non-empty key or title");
+  return base;
+}
+
+function normalizeStateStatus(raw?: string): WorkingStateStatus {
+  const s = (raw || "active").trim().toLowerCase() as WorkingStateStatus;
+  if (!VALID_STATE_STATUSES.has(s)) {
+    throw new Error(`Invalid working_state status "${raw}" (expected active | paused | blocked | done)`);
+  }
+  return s;
+}
+
+function parseArtifactsJson(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw || "[]");
+    return Array.isArray(parsed) ? parsed.map(String).filter(Boolean).slice(0, 12) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function upsertWorkingState(
+  dbPath: string,
+  input: {
+    key?: string;
+    title?: string;
+    status?: string;
+    goal?: string;
+    progress?: string;
+    nextStep?: string;
+    blockers?: string;
+    artifacts?: string[];
+  }
+): { id: number; key: string; status: WorkingStateStatus; updated: boolean } {
+  const db = openBrain(dbPath);
+  const now = new Date().toISOString();
+  const key = normalizeStateKey(input.key || "", input.title || "");
+
+  const existing = db
+    .prepare(
+      "SELECT id, title, status, goal, progress, next_step, blockers, artifacts_json FROM working_state WHERE key = ? LIMIT 1"
+    )
+    .get(key) as
+    | {
+        id: number;
+        title: string;
+        status: string;
+        goal: string;
+        progress: string;
+        next_step: string;
+        blockers: string;
+        artifacts_json: string;
+      }
+    | undefined;
+
+  const status = input.status !== undefined ? normalizeStateStatus(input.status) : existing ? normalizeStateStatus(existing.status) : "active";
+  const title = (input.title !== undefined ? input.title.trim() : existing?.title || key).slice(0, 120);
+  const goal = (input.goal !== undefined ? input.goal.trim() : existing?.goal || "").slice(0, 400);
+  const progress = (input.progress !== undefined ? input.progress.trim() : existing?.progress || "").slice(0, 600);
+  const nextStep = (input.nextStep !== undefined ? input.nextStep.trim() : existing?.next_step || "").slice(0, 400);
+  const blockers = (input.blockers !== undefined ? input.blockers.trim() : existing?.blockers || "").slice(0, 400);
+  const artifacts =
+    input.artifacts !== undefined
+      ? input.artifacts.map((a) => String(a).trim()).filter(Boolean).slice(0, 12)
+      : existing
+        ? parseArtifactsJson(existing.artifacts_json)
+        : [];
+  const artifactsJson = JSON.stringify(artifacts);
+
+  let id: number;
+  let updated = false;
+  if (existing) {
+    db.prepare(
+      `UPDATE working_state
+       SET title = ?, status = ?, goal = ?, progress = ?, next_step = ?, blockers = ?, artifacts_json = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(title, status, goal, progress, nextStep, blockers, artifactsJson, now, existing.id);
+    id = existing.id;
+    updated = true;
+  } else {
+    const res = db
+      .prepare(
+        `INSERT INTO working_state (key, title, status, goal, progress, next_step, blockers, artifacts_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(key, title, status, goal, progress, nextStep, blockers, artifactsJson, now);
+    id = Number(res.lastInsertRowid);
+  }
+
+  const ftsBody = [
+    goal ? `Goal: ${goal}` : "",
+    progress ? `Progress: ${progress}` : "",
+    nextStep ? `Next: ${nextStep}` : "",
+    blockers ? `Blockers: ${blockers}` : "",
+    artifacts.length ? `Artifacts: ${artifacts.join(", ")}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  syncFtsRow(db, "working_state", id, `${key}: ${title}`, ftsBody, `${status} ${key}`);
+
+  // Keep working_state bounded: prune done rows older than 14 days and cap retained done rows at 20.
+  const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const stale = db
+    .prepare(
+      `SELECT id FROM working_state
+       WHERE status = 'done'
+         AND (updated_at < ? OR id NOT IN (
+           SELECT id FROM working_state WHERE status = 'done' ORDER BY updated_at DESC LIMIT 20
+         ))`
+    )
+    .all(cutoff) as Array<{ id: number }>;
+  for (const row of stale) {
+    db.prepare("DELETE FROM working_state WHERE id = ?").run(row.id);
+    db.prepare("DELETE FROM brain_fts WHERE source_table = 'working_state' AND row_id = ?").run(row.id);
+  }
+
+  return { id, key, status, updated };
+}
+
+export function listWorkingState(
+  dbPath: string,
+  opts: { includeDone?: boolean; limit?: number } = {}
+): WorkingStateRow[] {
+  const db = openBrain(dbPath);
+  const limit = Math.max(1, Math.min(50, opts.limit ?? 10));
+  const where = opts.includeDone ? "" : "WHERE status IN ('active', 'blocked', 'paused')";
+  const rows = db
+    .prepare(
+      `SELECT id, key, title, status, goal, progress, next_step, blockers, artifacts_json, updated_at
+       FROM working_state
+       ${where}
+       ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'blocked' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, updated_at DESC
+       LIMIT ?`
+    )
+    .all(limit) as Array<{
+    id: number;
+    key: string;
+    title: string;
+    status: string;
+    goal: string;
+    progress: string;
+    next_step: string;
+    blockers: string;
+    artifacts_json: string;
+    updated_at: string;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    key: r.key,
+    title: r.title,
+    status: (VALID_STATE_STATUSES.has(r.status as WorkingStateStatus) ? r.status : "active") as WorkingStateStatus,
+    goal: r.goal,
+    progress: r.progress,
+    nextStep: r.next_step,
+    blockers: r.blockers,
+    artifacts: parseArtifactsJson(r.artifacts_json),
+    updatedAt: r.updated_at,
+  }));
+}
+
+export function deleteWorkingStateByKey(dbPath: string, key: string): boolean {
+  const db = openBrain(dbPath);
+  const cleanKey = key.trim().toLowerCase();
+  const row = db.prepare("SELECT id FROM working_state WHERE key = ? LIMIT 1").get(cleanKey) as
+    | { id: number }
+    | undefined;
+  if (!row) return false;
+  db.prepare("DELETE FROM working_state WHERE id = ?").run(row.id);
+  db.prepare("DELETE FROM brain_fts WHERE source_table = 'working_state' AND row_id = ?").run(row.id);
+  return true;
+}
+
+/**
+ * Render a tight, token-capped summary of active/blocked/paused working_state rows
+ * for automatic injection into Pi's turn context (0 chars when nothing is active).
+ */
+export function renderActiveWorkingState(
+  dbPath: string,
+  opts: { maxItems?: number; maxChars?: number } = {}
+): string {
+  const maxItems = Math.max(1, Math.min(10, opts.maxItems ?? 5));
+  const maxChars = Math.max(400, Math.min(3000, opts.maxChars ?? 1600));
+  const items = listWorkingState(dbPath, { includeDone: false, limit: maxItems });
+  if (items.length === 0) return "";
+
+  const header =
+    "## Active Working State (auto-loaded from brain.db)\n" +
+    "Update progress/nextStep via `bnk_brain_write(action=\"state\", key=\"...\")` as milestones change, and set `status=\"done\"` when finished.\n";
+  const blocks: string[] = [header];
+  let len = header.length;
+
+  for (const item of items) {
+    const lines = [`- **[${item.key}] ${item.title}** (\`${item.status}\`, updated ${item.updatedAt.slice(0, 16)}Z)`];
+    if (item.goal) lines.push(`  - Goal: ${item.goal}`);
+    if (item.progress) lines.push(`  - Progress: ${item.progress}`);
+    if (item.nextStep) lines.push(`  - Next: ${item.nextStep}`);
+    if (item.blockers) lines.push(`  - Blockers: ${item.blockers}`);
+    if (item.artifacts.length > 0) lines.push(`  - Artifacts: ${item.artifacts.join(", ")}`);
+    const block = lines.join("\n");
+    if (len + block.length + 1 > maxChars) {
+      const remaining = maxChars - len - 24;
+      if (remaining > 60) blocks.push(block.slice(0, remaining).trimEnd() + " ...");
+      break;
+    }
+    blocks.push(block);
+    len += block.length + 1;
+  }
+
+  return blocks.join("\n");
+}
+
 export function deleteBrainRow(dbPath: string, table: string, id: number): boolean {
-  if (!["memories", "lessons", "episodes", "entities"].includes(table)) {
+  if (!["memories", "lessons", "episodes", "entities", "working_state"].includes(table)) {
     throw new Error(`Invalid table: ${table}`);
   }
   const db = openBrain(dbPath);
@@ -399,6 +650,13 @@ export function getBrainStats(dbPath: string): BrainStats {
   const db = openBrain(dbPath);
   const count = (tbl: string) =>
     Number((db.prepare(`SELECT COUNT(*) AS c FROM ${tbl}`).get() as { c: number } | undefined)?.c ?? 0);
+  const activeStates = Number(
+    (
+      db
+        .prepare("SELECT COUNT(*) AS c FROM working_state WHERE status IN ('active', 'blocked', 'paused')")
+        .get() as { c: number } | undefined
+    )?.c ?? 0
+  );
   let dbSizeBytes = 0;
   try {
     dbSizeBytes = fs.statSync(dbPath).size;
@@ -410,6 +668,7 @@ export function getBrainStats(dbPath: string): BrainStats {
     lessons: count("lessons"),
     episodes: count("episodes"),
     entities: count("entities"),
+    activeStates,
     dbSizeBytes,
   };
 }

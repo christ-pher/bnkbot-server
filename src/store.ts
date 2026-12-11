@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { closeBrain, getBrainStats, openBrain, type BrainStats } from "./brain.ts";
+import { closeBrain, getBrainStats, listWorkingState, openBrain, type BrainStats, type WorkingStateRow } from "./brain.ts";
 import { computeNextRun } from "./cron.ts";
 import {
   BUILT_IN_EXTENSION_FILES,
@@ -279,14 +279,23 @@ export default function (pi: ExtensionAPI) {
     name: "bnk_brain_query",
     label: "Query Brain DB",
     description:
-      "Search or query your persistent SQLite + FTS5 brain database (memories, lessons, past episodes/turns, entities). Use BEFORE asking the user to repeat themselves or guessing prior context.",
+      "Search or query your persistent SQLite + FTS5 brain database (memories, lessons, past episodes/turns, entities, working_state). Use BEFORE asking the user to repeat themselves or guessing prior context.",
     parameters: Type.Object({
       mode: Type.Union(
-        [Type.Literal("fts"), Type.Literal("sql"), Type.Literal("schema"), Type.Literal("stats")],
-        { description: "fts = full-text BM25 search, sql = read-only SELECT, schema = table schema, stats = row counts" }
+        [
+          Type.Literal("fts"),
+          Type.Literal("sql"),
+          Type.Literal("state"),
+          Type.Literal("schema"),
+          Type.Literal("stats"),
+        ],
+        {
+          description:
+            "fts = full-text BM25 search, sql = read-only SELECT, state = list active/paused/blocked working_state (pass query='all' to include done), schema = table schema, stats = row counts",
+        }
       ),
-      query: Type.Optional(Type.String({ description: "Search terms for fts, or read-only SELECT statement for sql" })),
-      table: Type.Optional(Type.String({ description: "Optional filter for fts: memories | lessons | episodes | entities" })),
+      query: Type.Optional(Type.String({ description: "Search terms for fts, read-only SELECT for sql, or 'all' for state" })),
+      table: Type.Optional(Type.String({ description: "Optional filter for fts: memories | lessons | episodes | entities | working_state" })),
       limit: Type.Optional(Type.Number({ description: "Max rows to return (default 10 for fts, 50 for sql)" })),
     }),
     async execute(_id, params) {
@@ -302,13 +311,14 @@ export default function (pi: ExtensionAPI) {
     name: "bnk_brain_write",
     label: "Write Brain DB",
     description:
-      "Store structured long-term knowledge into your SQLite brain database (memories, lessons learned, episode summaries, entities) or delete stale rows.",
+      "Store structured long-term knowledge (memories, lessons, episodes, entities) or upsert in-place working_state for ongoing multi-step tasks in your SQLite brain database.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("memory"),
         Type.Literal("lesson"),
         Type.Literal("episode"),
         Type.Literal("entity"),
+        Type.Literal("state"),
         Type.Literal("delete"),
       ]),
       category: Type.Optional(Type.String({ description: "For memory: preference | fact | infra | rule | project" })),
@@ -319,7 +329,7 @@ export default function (pi: ExtensionAPI) {
       mistakeOrContext: Type.Optional(Type.String({ description: "For lesson: what went wrong or was tricky" })),
       takeaway: Type.Optional(Type.String({ description: "For lesson: reusable fix, rule, or recipe" })),
       skillRef: Type.Optional(Type.String({ description: "Optional related skill name in /pi-agent/skills/" })),
-      title: Type.Optional(Type.String({ description: "For episode: concise task title" })),
+      title: Type.Optional(Type.String({ description: "For episode or state: concise task/workflow title" })),
       summary: Type.Optional(Type.String({ description: "For episode: concise outcome summary" })),
       outcome: Type.Optional(Type.String({ description: "For episode: done | error | partial" })),
       tags: Type.Optional(Type.String({ description: "Comma-separated tags" })),
@@ -327,7 +337,14 @@ export default function (pi: ExtensionAPI) {
       name: Type.Optional(Type.String({ description: "For entity: unique name" })),
       attributes: Type.Optional(Type.Record(Type.String(), Type.Any())),
       notes: Type.Optional(Type.String({ description: "For entity: concise notes (never store raw secrets)" })),
-      table: Type.Optional(Type.String({ description: "For delete: memories | lessons | episodes | entities" })),
+      key: Type.Optional(Type.String({ description: "For state (or deleting a state): short stable slug e.g. 'job-hunt', 'deal-watcher' (updates in place)" })),
+      status: Type.Optional(Type.String({ description: "For state: active | paused | blocked | done (active/paused/blocked auto-load on every turn; done clears from prompt)" })),
+      goal: Type.Optional(Type.String({ description: "For state: overall objective of the multi-step task" })),
+      progress: Type.Optional(Type.String({ description: "For state: concise summary of what is already completed" })),
+      nextStep: Type.Optional(Type.String({ description: "For state: exact next action to take when resuming" })),
+      blockers: Type.Optional(Type.String({ description: "For state: current blocker or waiting-on item (pass empty string '' to clear)" })),
+      artifacts: Type.Optional(Type.Array(Type.String(), { description: "For state: key /workspace file paths or URLs tied to this task" })),
+      table: Type.Optional(Type.String({ description: "For delete: memories | lessons | episodes | entities | working_state" })),
       rowId: Type.Optional(Type.Number({ description: "For delete: numeric row id" })),
     }),
     async execute(_id, params) {
@@ -919,7 +936,7 @@ ${userSection}
 Do not wait to be told which tool or skill to use. Before guessing, improvising, or asking the user to do manual work, **inspect your available tools and skills and choose the best fit automatically**:
 - **Skills first (progressive disclosure):** Check the available skills listed in your system prompt (in \`${skillsPath}\`). Whenever a task matches a built-in or custom skill, read its \`SKILL.md\` (via \`read\` or \`bnk_manage_skill(action="read")\`) before acting.
 - **Environment & shell:** ${envLine} You can run commands, edit files, write scripts, and install packages to get work done.
-- **SQLite FTS5 Brain (\`${brainPath}\`):** Use \`bnk_brain_query\` (BM25 \`fts\` or read-only \`sql\`) **before** asking the user to repeat prior context or guessing server/project details. Store durable facts, entities, and lessons with \`bnk_brain_write\` (keep \`AGENTS.md\` pinned memory minimal).
+- **SQLite FTS5 Brain (\`${brainPath}\`) & Working State:** Use \`bnk_brain_query\` (BM25 \`fts\`, read-only \`sql\`, or \`state\`) **before** asking the user to repeat prior context or guessing server/project details. Store durable facts, entities, and lessons with \`bnk_brain_write\` (keep \`AGENTS.md\` pinned memory minimal). For any **multi-step or ongoing task**, maintain a keyed \`working_state\` slot via \`bnk_brain_write(action="state", key="...", progress="...", nextStep="...")\` — active/blocked/paused items auto-load across resets, compaction, and restarts, so always mark \`status="done"\` when finished (skip it for simple one-off questions).
 - **Web Search (\`bnk_web_search\`) & Live Stealth Browser (\`bnk_browser\`):** Use \`bnk_web_search\` first for fast lookups and finding URLs; then use the first-class \`bnk_browser\` tool to read pages, inspect forms (\`forms\`), fill multiple fields live in one turn (\`batch\`), handle custom dropdowns (\`select\`), and visually inspect pages (\`look\`) without writing throwaway scripts (see \`bnk-web-search\` and \`bnk-browser\` skills).
 - **Sending Files & Screenshots (\`bnk_send_file\`):** Whenever you generate a report, CSV, PDF, script, archive, or screenshot in \`/workspace\` that the user should view or download on their phone, call \`bnk_send_file\` to deliver it right in chat.
 - **Encrypted Credential Vault (\`bnk_credentials\`):** **Never** ask for passwords, tokens, or API keys in chat. Check \`list\` first; if missing, ask whether the user already has an account (use \`request\` modal) or wants you to create a new one (use \`generate\` ONLY after user confirmation), then execute with auto-redacted ephemeral env vars (\`run\`).
@@ -1897,6 +1914,7 @@ export class Store {
     files: string[];
     memory: string;
     brainStats: BrainStats;
+    workingState: WorkingStateRow[];
     containerCrontab: Array<{ schedule: string; command: string; raw: string }>;
   } {
     const agent = this.getAgent(agentId);
@@ -1930,6 +1948,7 @@ export class Store {
       : [];
     const memory = fs.existsSync(paths.agentsMd) ? fs.readFileSync(paths.agentsMd, "utf8") : "";
     const brainStats = getBrainStats(paths.brainDb);
+    const workingState = listWorkingState(paths.brainDb, { includeDone: false, limit: 10 });
     const containerCrontab = this.readContainerCrontab(agentId);
     return {
       extensions,
@@ -1939,6 +1958,7 @@ export class Store {
       files,
       memory,
       brainStats,
+      workingState,
       containerCrontab,
     };
   }

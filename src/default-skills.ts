@@ -11,21 +11,70 @@ export const DEFAULT_BNK_SKILLS: BuiltInSkill[] = [
     name: "bnk-brain",
     content: `---
 name: bnk-brain
-description: Query and update your persistent SQLite + FTS5 brain database (memories, lessons, past episodes/turns, entities) for fast, low-token recall. Trigger BEFORE asking the user to repeat prior context, before guessing server/repo/project details, or whenever you learn durable facts or infrastructure details.
+description: Query and update your persistent SQLite + FTS5 brain database (memories, lessons, past episodes/turns, entities, and active working_state for multi-step task continuity). Trigger BEFORE asking the user to repeat prior context, when starting/updating/finishing any multi-step or resumable workflow, or whenever you learn durable facts or infrastructure details.
 ---
 
 # BNK SQLite Brain (\`/pi-agent/brain.db\`)
 
-Your long-term memory lives in a persistent SQLite + FTS5 database instead of bloating chat context or \`AGENTS.md\`. Every completed turn is auto-indexed into \`episodes\`, so past work stays searchable even after compaction or a new session.
+Your long-term memory AND live multi-step task state live in a persistent SQLite + FTS5 database instead of bloating chat context or \`AGENTS.md\`. Every completed turn is auto-indexed into \`episodes\`, and any \`active\` / \`blocked\` / \`paused\` \`working_state\` items are **automatically injected into your prompt on every turn** (surviving compaction, session resets, and container restarts).
 
 ## Schema
+- \`working_state(id, key, title, status, goal, progress, next_step, blockers, artifacts_json, updated_at)\`
+  - **In-place state board** keyed by a short slug \`key\` (e.g. \`job-hunt\`, \`deal-watcher\`, \`proxmox-migration\`).
+  - \`status\`: \`active\` | \`paused\` | \`blocked\` | \`done\`
+  - Only \`active\`/\`blocked\`/\`paused\` rows auto-load (capped at top 5 / ~1,600 chars). \`done\` rows stop consuming tokens immediately and auto-prune after 14 days.
 - \`memories(id, category, topic, content, confidence, source, recall_count, created_at, updated_at)\`
   - \`category\`: \`preference\` | \`fact\` | \`infra\` | \`rule\` | \`project\`
 - \`lessons(id, domain, trigger_pattern, mistake_or_context, takeaway, skill_ref, applied_count, created_at, updated_at)\`
 - \`episodes(id, title, user_prompt, summary, outcome, tags, tools_used, created_at)\`
 - \`entities(id, kind, name, attributes_json, notes, updated_at)\`
   - \`kind\`: \`server\` | \`repo\` | \`service\` | \`url\` | \`person\` | \`credential_ref\`
-- \`brain_fts(source_table, row_id, title, body, tags)\` — BM25 full-text index across all 4 tables.
+- \`brain_fts(source_table, row_id, title, body, tags)\` — BM25 full-text index across all 5 tables.
+
+## Working State Playbook (Multi-Step Continuity)
+Use \`bnk_brain_write({ "action": "state", ... })\` like a compact cockpit board:
+- **DO use it for:** multi-step builds, ongoing projects, multi-turn browser/application flows, paused work waiting on user input, or recurring workflows where you need to pick up cleanly after a reset or compaction.
+- **DO NOT use it for:** one-off Q&A, quick lookups, or anything finished inside a single turn.
+- **Reuse the same slug \`key\`:** Updates merge in place—you don't need to resend unchanged fields like \`goal\`.
+- **Keep fields atomic & actionable:** \`progress\` = what is already done; \`nextStep\` = exact next command/action to resume; \`artifacts\` = key \`/workspace/...\` files or URLs.
+- **Always close the loop:** Set \`status: "done"\` as soon as the task finishes (or clear \`blockers: ""\` when unblocked) so your prompt stays lean.
+
+### Examples
+1. **Start or checkpoint a multi-step task:**
+   \`\`\`json
+   bnk_brain_write({
+     "action": "state",
+     "key": "job-hunt",
+     "title": "DevOps applications batch",
+     "status": "active",
+     "goal": "Submit 10 tailored Senior DevOps applications",
+     "progress": "Submitted 4/10 (Stripe, Datadog, Linear, Vercel)",
+     "nextStep": "Review and submit Cloudflare SRE application",
+     "artifacts": ["/workspace/job_ledger.json"]
+   })
+   \`\`\`
+2. **Pause on a blocker (e.g. waiting for user input):**
+   \`\`\`json
+   bnk_brain_write({
+     "action": "state",
+     "key": "job-hunt",
+     "status": "blocked",
+     "blockers": "Waiting on user answer about hybrid/relocation preference"
+   })
+   \`\`\`
+3. **Finish (removes from auto-loaded prompt immediately):**
+   \`\`\`json
+   bnk_brain_write({
+     "action": "state",
+     "key": "job-hunt",
+     "status": "done",
+     "progress": "All 10 applications submitted and logged",
+     "nextStep": "",
+     "blockers": ""
+   })
+   \`\`\`
+4. **Inspect state explicitly (including recent \`done\` items):**
+   \`bnk_brain_query({ "mode": "state", "query": "all" })\`
 
 ## Recall Workflow (Low-Token First)
 1. **Start with FTS5 search** (BM25-ranked, ~200 tokens):
@@ -33,16 +82,17 @@ Your long-term memory lives in a persistent SQLite + FTS5 database instead of bl
    { "mode": "fts", "query": "proxmox backup vlan", "limit": 6 }
    \`\`\`
    - Use plain keywords (avoid stray punctuation like \`/\`, \`:\`, or \`-\` inside FTS queries).
-   - Narrow to one table with \`"table": "lessons"\`, \`"episodes"\`, \`"entities"\`, or \`"memories"\`.
+   - Narrow to one table with \`"table": "lessons"\`, \`"episodes"\`, \`"entities"\`, \`"memories"\`, or \`"working_state"\`.
 2. **Use read-only SQL** when you need timelines, exact filters, or JSON attributes (always include \`LIMIT\`):
    - Recent turns: \`SELECT id, title, outcome, tools_used, created_at FROM episodes ORDER BY id DESC LIMIT 10\`
    - Known hosts/services: \`SELECT kind, name, attributes_json, notes FROM entities ORDER BY kind, name LIMIT 30\`
    - Domain lessons: \`SELECT id, trigger_pattern, takeaway, skill_ref FROM lessons WHERE domain = 'browser' ORDER BY id DESC LIMIT 10\`
 
 ## Writing & Hygiene (\`bnk_brain_write\`)
+- **Active multi-step tasks:** \`action: "state"\` with a stable slug \`key\` (mark \`status: "done"\` when finished).
 - **Facts / preferences:** \`action: "memory"\` with concise atomic \`content\`, \`category\`, and \`topic\`.
 - **Servers / repos / services / credential refs:** \`action: "entity"\` with \`kind\`, \`name\`, structured \`attributes\`, and \`notes\` (**never** store raw secrets — store only vault key names like \`{"credentialKey": "proxmox"}\`).
-- **Stale/wrong rows:** Remove them with \`action: "delete"\`, \`table\`, \`rowId\`.
+- **Stale/wrong rows:** Remove them with \`action: "delete"\`, \`table\`, and \`rowId\` (or \`key\` for \`working_state\`).
 `,
   },
   {
