@@ -579,6 +579,7 @@ export default function (pi: ExtensionAPI) {
       includeSymbols: Type.Optional(Type.Boolean({ description: "For generate: include symbols !@#%^&*-_=+ (default true)" })),
       extraFields: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "For generate: optional non-secret metadata fields (e.g. phone, recovery_email)" })),
       reason: Type.Optional(Type.String({ description: "For request: why the agent needs this credential" })),
+      oneTime: Type.Optional(Type.Boolean({ description: "For request: set true for single-use 2FA/OTP/email/SMS verification codes so they stay in host RAM only (10 min TTL, auto-wiped after use) and are NEVER saved to the permanent vault" })),
       steps: Type.Optional(
         Type.Array(
           Type.Object({
@@ -622,6 +623,7 @@ export default function (pi: ExtensionAPI) {
             label: params.label || params.key,
             service: params.service,
             reason: params.reason,
+            ...(typeof params.oneTime === "boolean" ? { oneTime: params.oneTime } : {}),
             fields: params.fields && params.fields.length > 0
               ? params.fields
               : [{ name: "token", label: "Token / Secret", secret: true }],
@@ -630,11 +632,22 @@ export default function (pi: ExtensionAPI) {
         if (data.cancelled) {
           return { content: [{ type: "text", text: \`User cancelled credential request for '\${params.key}'.\` }], details: data };
         }
+        if (data.credential?.oneTime) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: \`One-time code '\${data.credential.key}' received in temporary host memory (not saved to permanent vault; auto-wiped after use or 10 min; fields: \${data.credential.fields.join(", ")}). Use bnk_credentials(action="browser_fill", key="\${data.credential.key}", steps=[...]) to type it into the page.\`,
+              },
+            ],
+            details: data,
+          };
+        }
         return {
           content: [
             {
               type: "text",
-              text: \`Credential '\${data.credential.key}' saved securely in host vault (fields: \${data.credential.fields.join(", ")}). Use bnk_credentials(action="run", keys=["\${data.credential.key}"], command=...) to use it without exposing secrets.\`,
+              text: \`Credential '\${data.credential.key}' saved securely in host vault (fields: \${data.credential.fields.join(", ")}). Use bnk_credentials(action="browser_fill") for website logins or action="run" for API tokens.\`,
             },
           ],
           details: data,

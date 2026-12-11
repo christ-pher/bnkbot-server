@@ -18,6 +18,7 @@ export interface CredentialMeta {
   service?: string;
   fields: string[];
   browserOnly?: boolean;
+  oneTime?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -115,9 +116,27 @@ export function generateStrongPassword(length = 24, includeSymbols = true): stri
   return chars.join("");
 }
 
+export function looksLikeOneTimeRequest(
+  key: string,
+  label: string,
+  fields: Array<{ name?: string; label?: string }>
+): boolean {
+  const fieldNames = fields.map((f) => String(f.name || "").toLowerCase());
+  // Never auto-classify reusable logins / API keys / TOTP seeds as one-time codes
+  if (fieldNames.some((n) => /(password|passwd|api_?key|secret_?key|private_?key|totp_?secret|recovery)/i.test(n))) {
+    return false;
+  }
+  const haystack = [key, label, ...fields.map((f) => `${f.name || ""} ${f.label || ""}`)].join(" ");
+  if (/totp[\s_-]?secret|recovery[\s_-]?code|backup[\s_-]?code/i.test(haystack)) return false;
+  return /(?:^|[\s_-])(otp|2fa|mfa|one[\s_-]?time|verification[\s_-]?code|verify[\s_-]?code|security[\s_-]?code|email[\s_-]?code|sms[\s_-]?code|auth[\s_-]?code|confirmation[\s_-]?code|passcode)(?:$|[\s_-])/i.test(
+    haystack
+  );
+}
+
 export class CredentialVault {
   readonly dataDir: string;
   private readonly masterKey: Buffer;
+  private readonly ephemeral = new Map<string, StoredCredential & { expiresAt: number }>();
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -245,11 +264,87 @@ export class CredentialVault {
     };
   }
 
+  private ephemeralId(agentId: string, key: string): string {
+    return `${agentId}:${key}`;
+  }
+
+  private purgeExpiredEphemeral(): void {
+    const now = Date.now();
+    for (const [id, entry] of this.ephemeral.entries()) {
+      if (entry.expiresAt <= now) {
+        this.ephemeral.delete(id);
+      }
+    }
+  }
+
+  /**
+   * Store a single-use / one-time code strictly in host RAM with a short TTL.
+   * Never persisted to vault.enc and never listed in the user's Credential Store.
+   */
+  setEphemeralCredential(
+    agentId: string,
+    input: {
+      key: string;
+      label?: string;
+      service?: string;
+      fields: Record<string, string>;
+      ttlMs?: number;
+    }
+  ): CredentialMeta & { oneTime: true; expiresAt: string } {
+    this.purgeExpiredEphemeral();
+    const key = normalizeCredKey(input.key);
+    const cleanedFields: Record<string, string> = {};
+    for (const [k, v] of Object.entries(input.fields || {})) {
+      const fk = k.trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_");
+      if (fk && typeof v === "string" && v.length > 0) {
+        cleanedFields[fk] = v;
+      }
+    }
+    if (Object.keys(cleanedFields).length === 0) {
+      throw new Error("At least one non-empty code field is required");
+    }
+
+    const nowMs = Date.now();
+    const ttlMs = Math.max(30_000, Math.min(15 * 60_000, input.ttlMs ?? 10 * 60_000));
+    const now = new Date(nowMs).toISOString();
+    const expiresAtMs = nowMs + ttlMs;
+    const entry: StoredCredential & { expiresAt: number } = {
+      key,
+      label: (input.label || key).trim(),
+      service: input.service?.trim() || undefined,
+      fields: cleanedFields,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: expiresAtMs,
+    };
+    this.ephemeral.set(this.ephemeralId(agentId, key), entry);
+    return {
+      key: entry.key,
+      label: entry.label,
+      service: entry.service,
+      fields: Object.keys(entry.fields),
+      oneTime: true,
+      createdAt: entry.createdAt,
+      updatedAt: entry.updatedAt,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    };
+  }
+
+  consumeEphemeral(agentId: string, rawKey: string): boolean {
+    try {
+      const key = normalizeCredKey(rawKey);
+      return this.ephemeral.delete(this.ephemeralId(agentId, key));
+    } catch {
+      return false;
+    }
+  }
+
   deleteCredential(agentId: string, rawKey: string): boolean {
     const key = normalizeCredKey(rawKey);
+    const deletedEphemeral = this.ephemeral.delete(this.ephemeralId(agentId, key));
     const list = this.loadAll(agentId);
     const next = list.filter((c) => c.key !== key);
-    if (next.length === list.length) return false;
+    if (next.length === list.length) return deletedEphemeral;
     this.saveAll(agentId, next);
     return true;
   }
@@ -388,13 +483,16 @@ export class CredentialVault {
     missing: string[];
     blockedBrowserOnly: Array<{ key: string; allowedDomains: string[] }>;
     hasDomainLocked: boolean;
+    ephemeralKeys: string[];
   } {
+    this.purgeExpiredEphemeral();
     const list = this.loadAll(agentId);
     const byKey = new Map(list.map((c) => [c.key, c]));
     const envVars: Record<string, string> = {};
     const secretValues: string[] = [];
     const missing: string[] = [];
     const blockedBrowserOnly: Array<{ key: string; allowedDomains: string[] }> = [];
+    const ephemeralKeys: string[] = [];
     let hasDomainLocked = false;
 
     for (const raw of keys) {
@@ -405,14 +503,16 @@ export class CredentialVault {
         missing.push(raw);
         continue;
       }
-      const cred = byKey.get(k);
+      const ephem = this.ephemeral.get(this.ephemeralId(agentId, k));
+      const cred = ephem || byKey.get(k);
       if (!cred) {
         missing.push(k);
         continue;
       }
+      if (ephem) ephemeralKeys.push(k);
       const allowedDomains = extractAllowedDomains(cred.service);
       if (allowedDomains.length > 0) hasDomainLocked = true;
-      if (!opts?.allowBrowserOnly && isBrowserOnlyCredential(cred)) {
+      if (!ephem && !opts?.allowBrowserOnly && isBrowserOnlyCredential(cred)) {
         blockedBrowserOnly.push({ key: k, allowedDomains });
         continue;
       }
@@ -431,7 +531,7 @@ export class CredentialVault {
       }
     }
 
-    return { envVars, secretValues, missing, blockedBrowserOnly, hasDomainLocked };
+    return { envVars, secretValues, missing, blockedBrowserOnly, hasDomainLocked, ephemeralKeys };
   }
 }
 

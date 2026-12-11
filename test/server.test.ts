@@ -27,7 +27,7 @@ import { parseMentionedAgents } from "../src/group-runtime.ts";
 import { createBnkServer } from "../src/index.ts";
 import { isSilentCronReply, LfLineSplitter } from "../src/pi-runtime.ts";
 import { createPushRelayServer } from "../push-relay/src/index.ts";
-import { CredentialVault, extractAllowedDomains, redactSecrets } from "../src/vault.ts";
+import { CredentialVault, extractAllowedDomains, looksLikeOneTimeRequest, redactSecrets } from "../src/vault.ts";
 
 test("cron parser matches schedules and computes next runs", () => {
   assert.equal(matchesCron("30 8 * * 1-5", new Date("2026-12-07T08:30:00")), true); // Monday
@@ -2599,6 +2599,126 @@ test("agent and group reset purge Pi session files without cross-deleting group 
     );
     proc.handleLine(JSON.stringify({ type: "agent_settled", aborted: false }));
     assert.equal(app.store.getMessages(agent.id).length, 0, "silent multi-turn wake must not leak messages to chat");
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("one-time codes stay in host RAM only, never persist to vault.enc, and self-consume after browser-fill", async () => {
+  assert.equal(looksLikeOneTimeRequest("acme_otp", "Acme 2FA Code", [{ name: "code" }]), true);
+  assert.equal(looksLikeOneTimeRequest("login_verify", "Email Verification Code", [{ name: "code" }]), true);
+  assert.equal(looksLikeOneTimeRequest("acme_login", "Acme Login", [{ name: "email" }, { name: "password" }]), false);
+  assert.equal(looksLikeOneTimeRequest("github_totp", "GitHub TOTP Secret", [{ name: "totp_secret" }]), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-otp-test-"));
+  const mockBrowse = path.join(tmpDir, "mock-bnk-browse");
+  fs.writeFileSync(
+    mockBrowse,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const envIdx = args.indexOf("--env");
+const envName = envIdx !== -1 ? args[envIdx + 1] : "";
+console.log("ok: typed " + (process.env[envName] || "") + " into " + args[1]);
+`,
+    { encoding: "utf8", mode: 0o755 }
+  );
+
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "otp-admin-tok",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+    bnkBrowseBin: mockBrowse,
+  });
+  const addr = await app.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+  const headers = { authorization: "Bearer otp-admin-tok", "content-type": "application/json" };
+
+  try {
+    const createRes = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "OtpBot", runtime: "host" }),
+    });
+    const { agent } = (await createRes.json()) as { agent: { id: string } };
+
+    // Connect a WS client to capture the credential_request event (simulating iPhone)
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws?token=otp-admin-tok`);
+    const credReqPromise = new Promise<{ id: string; oneTime?: boolean }>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for credential_request")), 4000);
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as { type?: string; request?: { id: string; oneTime?: boolean } };
+        if (msg.type === "credential_request" && msg.request) {
+          clearTimeout(timer);
+          resolve(msg.request);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => ws.once("open", () => resolve()));
+
+    // Request a one-time verification code (auto-detected even without explicit oneTime:true)
+    const reqPromise = fetch(`${base}/api/agents/${agent.id}/credentials/request`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        key: "acme_email_code",
+        label: "Acme Email Verification Code",
+        service: "acme.com",
+        fields: [{ name: "code", label: "6-digit code", secret: false }],
+      }),
+    });
+
+    const pendingReq = await credReqPromise;
+    assert.equal(pendingReq.oneTime, true, "email verification code should be flagged oneTime");
+
+    // Submit the 6-digit code from mobile modal
+    const respRes = await fetch(`${base}/api/agents/${agent.id}/credentials/respond`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ requestId: pendingReq.id, fields: { code: "847291" } }),
+    });
+    assert.equal(respRes.status, 200);
+    const reqOut = (await (await reqPromise).json()) as { cancelled: boolean; credential?: { oneTime?: boolean } };
+    assert.equal(reqOut.cancelled, false);
+    assert.equal(reqOut.credential?.oneTime, true);
+    ws.close();
+
+    // Must NOT be stored in persistent vault or listed in Credential Store!
+    const listRes = await fetch(`${base}/api/agents/${agent.id}/credentials`, { headers });
+    const listJson = (await listRes.json()) as { credentials: Array<{ key: string }> };
+    assert.equal(listJson.credentials.length, 0, "one-time code must not appear in persistent credential list");
+    const encPath = path.join(tmpDir, "agents", agent.id, "vault.enc");
+    assert.equal(fs.existsSync(encPath), false, "one-time code must never touch vault.enc on disk");
+
+    // First browser-fill succeeds, redacts code from output, and self-consumes from RAM
+    const fill1 = await fetch(`${base}/api/agents/${agent.id}/credentials/browser-fill`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        key: "acme_email_code",
+        steps: [{ target: "e12", field: "code", submit: true }],
+      }),
+    });
+    assert.equal(fill1.status, 200);
+    const fill1Json = (await fill1.json()) as { ok: boolean; consumedOneTime?: boolean; lastOutput: string };
+    assert.equal(fill1Json.ok, true);
+    assert.equal(fill1Json.consumedOneTime, true);
+    assert.equal(fill1Json.lastOutput.includes("847291"), false);
+    assert.ok(fill1Json.lastOutput.includes("[REDACTED]"));
+
+    // Second use must fail with 404 because it was auto-wiped immediately after first use
+    const fill2 = await fetch(`${base}/api/agents/${agent.id}/credentials/browser-fill`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        key: "acme_email_code",
+        steps: [{ target: "e12", field: "code" }],
+      }),
+    });
+    assert.equal(fill2.status, 404);
   } finally {
     await app.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

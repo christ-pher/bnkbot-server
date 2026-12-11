@@ -255,6 +255,7 @@ Credentials are encrypted at rest on the host VM (AES-256-GCM) and **never** wri
 - **ALWAYS** ask the user before signing up for a new account: if a login isn't in the vault, ask whether they already have credentials (so you can send a private \`request\` modal) or want you to create a new account (via \`generate\`). **NEVER** call \`action: "generate"\` or create an account on a site without explicit user confirmation first.
 - **NEVER** write \`$CRED_*\` values into files inside \`/workspace\`.
 - **ALWAYS** set \`service\` to the site's domain (e.g. \`"bestbuy.com"\`, \`"github.com"\`) when requesting website logins — \`bnk-browse\` automatically domain-locks \`--env\` credential typing to that domain (and its subdomains) and refuses to type the secret on lookalike/phishing sites.
+- **ALWAYS** pass \`oneTime: true\` when requesting 2FA codes, SMS/email verification codes, or OTPs — one-time codes cannot be reused and must NEVER be saved into the permanent vault.
 
 ## Workflow
 1. **List existing credentials (metadata only):**
@@ -275,6 +276,20 @@ Credentials are encrypted at rest on the host VM (AES-256-GCM) and **never** wri
    \`\`\`
    - If the user cancels the modal, acknowledge cleanly and stop the authenticated step without nagging.
    - Optionally store a non-secret \`credential_ref\` entity in \`brain.db\` linking the service URL to key \`"proxmox"\`.
+2b. **Request a One-Time Code (2FA / OTP / Email or SMS Verification — NOT saved to vault):**
+   \`\`\`json
+   {
+     "action": "request",
+     "key": "site_otp",
+     "label": "Acme Verification Code",
+     "service": "acme.com",
+     "oneTime": true,
+     "reason": "Enter the 6-digit code sent to your email to finish sign-in",
+     "fields": [{ "name": "code", "label": "Verification Code", "secret": false, "placeholder": "123456" }]
+   }
+   \`\`\`
+   - Triggers a fast iOS one-time-code modal (with Apple SMS/Mail AutoFill), holds the code **in host RAM only** (never saved to \`vault.enc\` or shown in the Credential Store), and **auto-wipes it immediately after \`browser_fill\` succeeds** (or after 10 min).
+   - Type it into the page via \`bnk_credentials({ "action": "browser_fill", "key": "site_otp", "steps": [{ "target": "e12", "field": "code", "submit": true }] })\`.
 3. **Create a new website account with a host-generated password (\`action: "generate"\`):**
    - **Ask first, never assume:** If the vault has no login for a site, first ask the user (in chat or via \`ask_user\` with choices like \`["I already have an account", "Create a new account for me", "Skip"]\`) whether they already have credentials or want you to create a new account.
    - If they already have an account → use \`action: "request"\` (step 2).

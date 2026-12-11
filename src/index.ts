@@ -38,7 +38,7 @@ import type {
   ServerEvent,
   ThinkingLevel,
 } from "./types.ts";
-import { CredentialVault, redactSecrets, type CredentialMeta } from "./vault.ts";
+import { CredentialVault, looksLikeOneTimeRequest, redactSecrets, type CredentialMeta } from "./vault.ts";
 import { executeWebSearch, type WebSearchProvider } from "./web-search.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1749,13 +1749,19 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           const rawFields = Array.isArray(body.fields)
             ? (body.fields as CredentialFieldSpec[])
             : [{ name: "token", label: "Token / Secret", secret: true }];
+          const label = typeof body.label === "string" && body.label.trim() ? body.label.trim() : key;
+          const oneTime =
+            typeof body.oneTime === "boolean"
+              ? body.oneTime
+              : looksLikeOneTimeRequest(key, label, rawFields);
           const request: PendingCredentialRequest = {
             id: crypto.randomUUID(),
             agentId,
             key,
-            label: typeof body.label === "string" && body.label.trim() ? body.label.trim() : key,
+            label,
             service: typeof body.service === "string" && body.service.trim() ? body.service.trim() : undefined,
             reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : undefined,
+            ...(oneTime ? { oneTime: true } : {}),
             fields: rawFields.map((f) => ({
               name: String(f.name || "value"),
               label: String(f.label || f.name || "Value"),
@@ -1777,8 +1783,12 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
               // while unlocked phones / zombie WS sockets still receive the alert reliably).
               const ag = store.getAgent(agentId);
               void pushToDevices(
-                `${ag?.name || "BNKBot"} needs a credential`,
-                `Tap to securely enter "${request.label}" in your encrypted vault.`,
+                oneTime
+                  ? `${ag?.name || "BNKBot"} needs a one-time code`
+                  : `${ag?.name || "BNKBot"} needs a credential`,
+                oneTime
+                  ? `Tap to enter "${request.label}" (temporary — not saved to vault).`
+                  : `Tap to securely enter "${request.label}" in your encrypted vault.`,
                 { agentId, requestId: request.id, type: "credential_request" },
                 agentSenderMeta(agentId),
                 `agent:${agentId}`
@@ -1811,12 +1821,19 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             body.fields && typeof body.fields === "object"
               ? (body.fields as Record<string, string>)
               : {};
-          const meta = vault.setCredential(agentId, {
-            key: waiter.request.key,
-            label: waiter.request.label,
-            service: waiter.request.service,
-            fields,
-          });
+          const meta = waiter.request.oneTime
+            ? vault.setEphemeralCredential(agentId, {
+                key: waiter.request.key,
+                label: waiter.request.label,
+                service: waiter.request.service,
+                fields,
+              })
+            : vault.setCredential(agentId, {
+                key: waiter.request.key,
+                label: waiter.request.label,
+                service: waiter.request.service,
+                fields,
+              });
           waiter.resolve({ cancelled: false, credential: meta });
           sendJson(res, 200, { ok: true, credential: meta });
           return;
@@ -1930,9 +1947,14 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             }
           }
 
+          if (allOk && resolved.ephemeralKeys.length > 0) {
+            for (const ek of resolved.ephemeralKeys) vault.consumeEphemeral(agentId, ek);
+          }
+
           sendJson(res, allOk ? 200 : 403, {
             ok: allOk,
             key: normalizedKey,
+            ...(resolved.ephemeralKeys.length > 0 ? { consumedOneTime: allOk } : {}),
             results,
             lastOutput,
           });
@@ -1974,8 +1996,12 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             return;
           }
           const execRes = await runtime.execWithEnv(agentId, command, resolved.envVars, timeoutMs);
+          if (execRes.exitCode === 0 && resolved.ephemeralKeys.length > 0) {
+            for (const ek of resolved.ephemeralKeys) vault.consumeEphemeral(agentId, ek);
+          }
           sendJson(res, 200, {
             exitCode: execRes.exitCode,
+            ...(resolved.ephemeralKeys.length > 0 ? { consumedOneTime: execRes.exitCode === 0 } : {}),
             stdout: redactSecrets(execRes.stdout, resolved.secretValues),
             stderr: redactSecrets(execRes.stderr, resolved.secretValues),
           });

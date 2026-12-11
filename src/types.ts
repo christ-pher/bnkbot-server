@@ -158,6 +158,7 @@ export interface PendingCredentialRequest {
   label: string;
   service?: string;
   reason?: string;
+  oneTime?: boolean;
   fields: CredentialFieldSpec[];
   createdAt: string;
 }
