@@ -2415,8 +2415,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
 
         if (sub === "resources" && method === "GET") {
+          const fresh = url.searchParams.get("fresh") === "1";
           const container =
-            agent.runtime === "docker" ? await getContainerResources(agentId) : null;
+            agent.runtime === "docker" ? await getContainerResources(agentId, { fresh }) : null;
           sendJson(res, 200, {
             runtime: agent.runtime,
             container,

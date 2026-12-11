@@ -33,10 +33,14 @@ export interface ContainerResourceStats {
 }
 
 const STORAGE_CACHE_TTL_MS = 15_000;
+const RESOURCE_FRESH_TTL_MS = 4_000;
+const RESOURCE_SWR_TTL_MS = 60_000;
 const storageCache = new Map<
   string,
   { at: number; storageBytes: number | null; workspaceBytes: number | null; containerRwBytes: number | null }
 >();
+const resourceCache = new Map<string, { at: number; stats: ContainerResourceStats }>();
+const resourceInFlight = new Map<string, Promise<ContainerResourceStats>>();
 
 export function parseDuBytesOutput(raw: string): number | null {
   let total = 0;
@@ -327,7 +331,7 @@ export function getContainerState(agentId: string): ContainerState {
   }
 }
 
-export async function getContainerResources(agentId: string): Promise<ContainerResourceStats> {
+async function collectContainerResources(agentId: string): Promise<ContainerResourceStats> {
   const containerName = getContainerName(agentId);
   const collectedAt = new Date().toISOString();
   const base: ContainerResourceStats = {
@@ -430,6 +434,44 @@ export async function getContainerResources(agentId: string): Promise<ContainerR
     // Container stopped or stats timed out; return inspect metadata cleanly.
   }
   return base;
+}
+
+export async function getContainerResources(
+  agentId: string,
+  opts?: { fresh?: boolean }
+): Promise<ContainerResourceStats> {
+  const containerName = getContainerName(agentId);
+  const now = Date.now();
+  const cached = resourceCache.get(containerName);
+
+  const refresh = () => {
+    let pending = resourceInFlight.get(containerName);
+    if (!pending) {
+      pending = collectContainerResources(agentId)
+        .then((stats) => {
+          resourceCache.set(containerName, { at: Date.now(), stats });
+          return stats;
+        })
+        .finally(() => {
+          resourceInFlight.delete(containerName);
+        });
+      resourceInFlight.set(containerName, pending);
+    }
+    return pending;
+  };
+
+  if (!opts?.fresh && cached) {
+    const age = now - cached.at;
+    if (age < RESOURCE_FRESH_TTL_MS) {
+      return cached.stats;
+    }
+    if (age < RESOURCE_SWR_TTL_MS) {
+      void refresh();
+      return cached.stats;
+    }
+  }
+
+  return refresh();
 }
 
 export function ensureContainerRunning(
@@ -540,6 +582,8 @@ export function ensureContainerRunning(
 
 export function restartContainer(agentId: string): boolean {
   const name = getContainerName(agentId);
+  resourceCache.delete(name);
+  storageCache.delete(name);
   if (getContainerState(agentId) === "missing") return false;
   execFileSync("docker", ["restart", "-t", "5", name], {
     stdio: ["ignore", "ignore", "pipe"],
@@ -550,6 +594,8 @@ export function restartContainer(agentId: string): boolean {
 
 export function removeContainer(agentId: string): void {
   const name = getContainerName(agentId);
+  resourceCache.delete(name);
+  storageCache.delete(name);
   try {
     execFileSync("docker", ["rm", "-f", name], {
       stdio: ["ignore", "ignore", "ignore"],
