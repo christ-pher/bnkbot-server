@@ -323,6 +323,113 @@ function challengeFrame(page, provider) {
   return candidates.find((f) => !/bframe/.test(f.url())) || candidates[0] || null;
 }
 
+const ANY_PROVIDER_RE = new RegExp(Object.values(PROVIDER_FRAME_RE).map((r) => r.source).join("|"));
+
+/**
+ * True when an interactive challenge window (image grid / drag puzzle) is already
+ * open. Re-clicking the anchor checkbox would toggle it closed, so solveChallenge
+ * must check this before touching the anchor.
+ */
+async function challengeWindowOpen(page) {
+  // Primary: main-frame DOM scan. frameElement()/boundingBox() can miss
+  // cross-origin OOPIFs; the DOM never does. Open window iframes are ~500px+
+  // tall; the checkbox widget is ~76px and hidden bframes are 0x0.
+  const domOpen = await page
+    .evaluate(
+      (reSrcs) => {
+        const res = reSrcs.map((s) => new RegExp(s));
+        return Array.from(document.querySelectorAll("iframe")).some((f) => {
+          const r = f.getBoundingClientRect();
+          if (r.height <= 150) return false;
+          return res.some((re) => re.test(f.src || ""));
+        });
+      },
+      Object.values(PROVIDER_FRAME_RE).map((r) => r.source),
+    )
+    .catch(() => false);
+  if (domOpen) return true;
+  // Fallback: frame handles (shadow DOM / nested; reCAPTCHA also expands its
+  // grid inside the widget iframe itself).
+  for (const f of page.frames()) {
+    if (f === page.mainFrame() || !f.url() || !ANY_PROVIDER_RE.test(f.url())) continue;
+    const el = await f.frameElement().catch(() => null);
+    if (!el) continue;
+    const b = await el.boundingBox().catch(() => null);
+    if (b && b.height > 150) return true;
+    const n = await f
+      .locator('button:has-text("Skip"), button:has-text("Verify"), button:has-text("Next")')
+      .count()
+      .catch(() => 0);
+    if (n > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Clip rect covering the visible challenge widget(s) so handoff screenshots are
+ * ≈ widget-sized at native resolution — no look/crop/zoom turns needed for the
+ * agent's vision loop. Union of provider iframe bounding boxes (or the inline
+ * .cf-turnstile container), plus a small pad.
+ */
+async function challengeClip(page, providers) {
+  const union = (a, b) => ({
+    x: Math.min(a.x, b.x),
+    y: Math.min(a.y, b.y),
+    width: Math.max(a.x + a.width, b.x + b.width) - Math.min(a.x, b.x),
+    height: Math.max(a.y + a.height, b.y + b.height) - Math.min(a.y, b.y),
+  });
+  let box = null;
+  for (const name of providers || []) {
+    const re = PROVIDER_FRAME_RE[name];
+    if (!re) continue;
+    for (const f of providerFrames(page, name)) {
+      const el = await f.frameElement().catch(() => null);
+      if (!el) continue;
+      const b = await el.boundingBox().catch(() => null);
+      if (b && b.width > 4) box = box ? union(box, b) : b;
+    }
+  }
+  if (!box && (providers || []).includes("cloudflare")) {
+    const r = await page
+      .evaluate(() => {
+        const el = document.querySelector(".cf-turnstile");
+        if (!el) return null;
+        const b = el.getBoundingClientRect();
+        return { x: b.x, y: b.y, width: b.width, height: b.height };
+      })
+      .catch(() => null);
+    if (r && r.width > 4) box = r;
+  }
+  if (!box) return null;
+  const pad = 8;
+  const clip = {
+    x: Math.max(0, box.x - pad),
+    y: Math.max(0, box.y - pad),
+    width: box.width + pad * 2,
+    height: box.height + pad * 2,
+  };
+  const vp = page.viewportSize();
+  if (vp) {
+    clip.width = Math.min(clip.width, vp.width - clip.x);
+    clip.height = Math.min(clip.height, vp.height - clip.y);
+  }
+  return clip;
+}
+
+/** Best-effort handoff screenshot, tightly cropped to the challenge widget. */
+async function challengeHandoffShot(page, providers, screenshotPath) {
+  if (!screenshotPath) return null;
+  try {
+    fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
+    const clip = await challengeClip(page, providers);
+    await page.screenshot(clip ? { path: screenshotPath, clip } : { path: screenshotPath, fullPage: false });
+    return screenshotPath;
+  } catch {
+    // screenshot is best-effort
+    return null;
+  }
+}
+
 /** A visible inline Cloudflare Turnstile widget (no recognizable provider frame URL). */
 async function inlineTurnstile(page) {
   return page
@@ -587,6 +694,22 @@ export async function solveChallenge(page, { timeout = 30_000, screenshotPath = 
   const attempts = [];
   await humanPause(250, 650);
 
+  // Never re-click the anchor while an interactive grid/drag window is open —
+  // the click toggles it closed and destroys the puzzle. Hand off immediately
+  // with a tight crop so the agent's vision loop can act on the live window.
+  if (await challengeWindowOpen(page)) {
+    attempts.push("handoff: interactive window already open");
+    const after = await detectChallenge(page);
+    return {
+      solved: false,
+      type: after.type || before.type,
+      before,
+      after,
+      attempts,
+      screenshotPath: await challengeHandoffShot(page, providers, screenshotPath),
+    };
+  }
+
   for (const provider of providers) {
     const text = `${before.title}\n${before.text}`;
     let action = "wait";
@@ -611,7 +734,10 @@ export async function solveChallenge(page, { timeout = 30_000, screenshotPath = 
     }
 
     attempts.push(`${provider}: ${action}`);
-    const wait = await waitForChallengeClearance(page, { timeout, provider });
+    // reCAPTCHA/hCaptcha outcomes arrive fast (token or open window); don't burn
+    // the full timeout before handing off to agent vision.
+    const fast = provider === "recaptcha" || provider === "hcaptcha";
+    const wait = await waitForChallengeClearance(page, { timeout: fast ? Math.min(timeout, 6_000) : timeout, provider });
     if (wait.solved) {
       return {
         solved: true,
@@ -628,16 +754,7 @@ export async function solveChallenge(page, { timeout = 30_000, screenshotPath = 
   }
 
   const after = await detectChallenge(page);
-  let saved = null;
-  if (screenshotPath && after.hasChallenge) {
-    try {
-      fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
-      await page.screenshot({ path: screenshotPath, fullPage: false });
-      saved = screenshotPath;
-    } catch {
-      // screenshot is best-effort
-    }
-  }
+  const saved = after.hasChallenge ? await challengeHandoffShot(page, providers, screenshotPath) : null;
 
   return {
     solved: false,
