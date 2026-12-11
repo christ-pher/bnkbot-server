@@ -3012,3 +3012,67 @@ rl.on("line", (line) => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("GET /api/agents/:id/messages supports cursor pagination with limit and before", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-msg-page-test-"));
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "page-secret",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+  });
+  try {
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    const headers = { authorization: "Bearer page-secret" };
+    const agent = app.store.listAgents()[0];
+
+    for (let i = 1; i <= 7; i++) {
+      app.store.appendMessage(agent.id, {
+        id: `m${i}`,
+        role: i % 2 === 1 ? "user" : "assistant",
+        text: `Message ${i}`,
+        timestamp: 1000 + i,
+      });
+    }
+
+    type PageResp = { messages: Array<{ id: string }>; hasMore: boolean; totalCount: number };
+
+    // Page 1: latest 3 (m5, m6, m7)
+    const p1 = (await (await fetch(`${base}/api/agents/${agent.id}/messages?limit=3`, { headers })).json()) as PageResp;
+    assert.deepEqual(p1.messages.map((m) => m.id), ["m5", "m6", "m7"]);
+    assert.equal(p1.hasMore, true);
+    assert.equal(p1.totalCount, 7);
+
+    // Page 2: before m5 -> m2, m3, m4
+    const p2 = (await (
+      await fetch(`${base}/api/agents/${agent.id}/messages?limit=3&before=m5`, { headers })
+    ).json()) as PageResp;
+    assert.deepEqual(p2.messages.map((m) => m.id), ["m2", "m3", "m4"]);
+    assert.equal(p2.hasMore, true);
+
+    // Page 3: before m2 -> m1 (no more)
+    const p3 = (await (
+      await fetch(`${base}/api/agents/${agent.id}/messages?limit=3&before=m2`, { headers })
+    ).json()) as PageResp;
+    assert.deepEqual(p3.messages.map((m) => m.id), ["m1"]);
+    assert.equal(p3.hasMore, false);
+
+    // Unknown cursor returns empty cleanly
+    const pUnknown = (await (
+      await fetch(`${base}/api/agents/${agent.id}/messages?limit=3&before=missing`, { headers })
+    ).json()) as PageResp;
+    assert.deepEqual(pUnknown.messages, []);
+    assert.equal(pUnknown.hasMore, false);
+
+    // Unpaginated call still returns all 7 messages
+    const pAll = (await (await fetch(`${base}/api/agents/${agent.id}/messages`, { headers })).json()) as PageResp;
+    assert.equal(pAll.messages.length, 7);
+    assert.equal(pAll.hasMore, false);
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

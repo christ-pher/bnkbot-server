@@ -2119,8 +2119,36 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           const pendingCredentials = [...pendingCredRequests.values()]
             .filter((p) => p.request.agentId === agentId)
             .map((p) => p.request);
+          const allMessages = store.getMessages(agentId);
+          const rawLimit = Number.parseInt(url.searchParams.get("limit") || "", 10);
+          const limit =
+            Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 400) : null;
+          const before = (url.searchParams.get("before") || "").trim();
+
+          let messages = allMessages;
+          let hasMore = false;
+          if (limit !== null) {
+            if (before) {
+              const idx = allMessages.findIndex((m) => m.id === before);
+              if (idx <= 0) {
+                messages = [];
+                hasMore = false;
+              } else {
+                const start = Math.max(0, idx - limit);
+                messages = allMessages.slice(start, idx);
+                hasMore = start > 0;
+              }
+            } else {
+              const start = Math.max(0, allMessages.length - limit);
+              messages = allMessages.slice(start);
+              hasMore = start > 0;
+            }
+          }
+
           sendJson(res, 200, {
-            messages: store.getMessages(agentId),
+            messages,
+            hasMore,
+            totalCount: allMessages.length,
             isStreaming: runtime.isStreaming(agentId),
             pendingUi: runtime.getPendingUiRequests(agentId),
             pendingCredentials,
