@@ -25,8 +25,68 @@ export interface ContainerResourceStats {
   netTxBytes: number | null;
   blockReadBytes: number | null;
   blockWriteBytes: number | null;
+  storageBytes: number | null;
+  workspaceBytes: number | null;
+  containerRwBytes: number | null;
   startedAt: string | null;
   collectedAt: string;
+}
+
+const STORAGE_CACHE_TTL_MS = 15_000;
+const storageCache = new Map<
+  string,
+  { at: number; storageBytes: number | null; workspaceBytes: number | null; containerRwBytes: number | null }
+>();
+
+export function parseDuBytesOutput(raw: string): number | null {
+  let total = 0;
+  let matched = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+\S/.exec(line);
+    if (m) {
+      total += Number(m[1]);
+      matched += 1;
+    }
+  }
+  return matched > 0 && Number.isFinite(total) ? total : null;
+}
+
+async function getContainerStorageUsage(
+  containerName: string,
+  running: boolean
+): Promise<{ storageBytes: number | null; workspaceBytes: number | null; containerRwBytes: number | null }> {
+  const now = Date.now();
+  const cached = storageCache.get(containerName);
+  if (cached && now - cached.at < STORAGE_CACHE_TTL_MS) {
+    return {
+      storageBytes: cached.storageBytes,
+      workspaceBytes: cached.workspaceBytes,
+      containerRwBytes: cached.containerRwBytes,
+    };
+  }
+
+  const [rwRes, wsRes] = await Promise.all([
+    execFileAsync("docker", ["inspect", "-s", "-f", "{{.SizeRw}}", containerName], 4000).catch(() => ""),
+    running
+      ? execFileAsync(
+          "docker",
+          ["exec", containerName, "du", "-sb", "/workspace", "/pi-agent", "/pi-sessions"],
+          4000
+        ).catch(() => "")
+      : Promise.resolve(""),
+  ]);
+
+  const rwNum = Number(rwRes.trim());
+  const containerRwBytes = Number.isFinite(rwNum) && rwNum >= 0 && rwRes.trim() !== "" ? rwNum : null;
+  const workspaceBytes = wsRes ? parseDuBytesOutput(wsRes) : null;
+  const storageBytes =
+    containerRwBytes !== null || workspaceBytes !== null
+      ? (containerRwBytes ?? 0) + (workspaceBytes ?? 0)
+      : null;
+
+  const entry = { at: now, storageBytes, workspaceBytes, containerRwBytes };
+  storageCache.set(containerName, entry);
+  return { storageBytes, workspaceBytes, containerRwBytes };
 }
 
 const BYTE_UNITS: Record<string, number> = {
@@ -285,6 +345,9 @@ export async function getContainerResources(agentId: string): Promise<ContainerR
     netTxBytes: null,
     blockReadBytes: null,
     blockWriteBytes: null,
+    storageBytes: null,
+    workspaceBytes: null,
+    containerRwBytes: null,
     startedAt: null,
     collectedAt,
   };
@@ -324,10 +387,17 @@ export async function getContainerResources(agentId: string): Promise<ContainerR
   if (state !== "running") return base;
 
   try {
-    const statsOut = (
-      await execFileAsync("docker", ["stats", "--no-stream", "--format", "{{json .}}", containerName], 6000)
-    ).trim();
-    const firstLine = statsOut.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
+    const [statsOut, storage] = await Promise.all([
+      execFileAsync("docker", ["stats", "--no-stream", "--format", "{{json .}}", containerName], 6000),
+      getContainerStorageUsage(containerName, true),
+    ]);
+    base.storageBytes = storage.storageBytes;
+    base.workspaceBytes = storage.workspaceBytes;
+    base.containerRwBytes = storage.containerRwBytes;
+    const firstLine = statsOut
+      .trim()
+      .split(/\r?\n/)
+      .find((l) => l.trim().startsWith("{"));
     if (!firstLine) return base;
     const raw = JSON.parse(firstLine) as {
       CPUPerc?: string;

@@ -22,7 +22,7 @@ import {
   upsertWorkingState,
 } from "../src/brain.ts";
 import { computeNextRun, matchesCron } from "../src/cron.ts";
-import { detectHostTimezone, getContainerState, getDockerStatus, parseDockerByteSize } from "../src/docker.ts";
+import { detectHostTimezone, getContainerState, getDockerStatus, parseDockerByteSize, parseDuBytesOutput } from "../src/docker.ts";
 import { parseMentionedAgents } from "../src/group-runtime.ts";
 import { createBnkServer } from "../src/index.ts";
 import { isSilentCronReply, LfLineSplitter } from "../src/pi-runtime.ts";
@@ -2733,6 +2733,8 @@ test("parseDockerByteSize and GET /api/agents/:id/resources enforce admin auth a
   assert.equal(parseDockerByteSize("2GiB"), 2 * 1024 ** 3);
   assert.equal(parseDockerByteSize(""), null);
   assert.equal(parseDockerByteSize("--"), null);
+  assert.equal(parseDuBytesOutput("6828684\t/workspace\n203355\t/pi-agent\n625893\t/pi-sessions\n"), 7657932);
+  assert.equal(parseDuBytesOutput(""), null);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-resources-test-"));
   const app = createBnkServer({
@@ -2889,6 +2891,123 @@ test("cold-started agents hydrate context stats from Pi session JSONL and persis
     assert.equal(afterAgent?.context?.tokens, 0);
     assert.equal(afterAgent?.context?.totalMessages, 0);
   } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("context_updated streams live mid-run on message_end before agent_settled", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-context-live-test-"));
+  const fakePi = path.join(tmpDir, "fake-pi.mjs");
+  fs.writeFileSync(
+    fakePi,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  if (cmd.type === "get_session_stats") {
+    send({
+      type: "response",
+      id: cmd.id,
+      success: true,
+      data: { totalMessages: 4, tokens: { input: 24000, output: 600 }, contextUsage: { tokens: 18500, contextWindow: 131072, percent: 14.1 } },
+    });
+    return;
+  }
+  if (cmd.type === "prompt") {
+    send({ type: "response", id: cmd.id, success: true, data: {} });
+    send({ type: "agent_start" });
+    send({ type: "turn_start" });
+    send({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Checking..." }],
+        stopReason: "toolUse",
+        usage: { input: 9000, output: 200, totalTokens: 9200 },
+      },
+    });
+    send({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "bash", args: { command: "echo hi" } });
+    setTimeout(() => {
+      send({ type: "tool_execution_end", toolCallId: "tc-1", result: { content: [{ type: "text", text: "hi" }] }, isError: false });
+      send({ type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "Checking..." }] } });
+      send({ type: "turn_start" });
+      send({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "All done." }],
+          stopReason: "stop",
+          usage: { input: 18000, output: 500, totalTokens: 18500 },
+        },
+      });
+      send({ type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "All done." }] } });
+      send({ type: "agent_settled", aborted: false });
+    }, 120);
+  }
+});
+`,
+    { mode: 0o755 }
+  );
+
+  const prevPiBin = process.env.BNK_PI_BIN;
+  process.env.BNK_PI_BIN = fakePi;
+
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "live-ctx-secret",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+  });
+  try {
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    const headers = {
+      authorization: "Bearer live-ctx-secret",
+      "content-type": "application/json",
+    };
+    const agent = app.store.listAgents()[0];
+
+    const events: Array<{ type: string; tokens?: number | null }> = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=live-ctx-secret`);
+    await new Promise<void>((resolve) => ws.once("open", () => resolve()));
+
+    const settled = new Promise<void>((resolve) => {
+      ws.on("message", (buf) => {
+        const ev = JSON.parse(buf.toString("utf8")) as {
+          type: string;
+          agentId?: string;
+          context?: { tokens: number | null };
+        };
+        if (ev.agentId !== agent.id) return;
+        events.push({ type: ev.type, ...(ev.context ? { tokens: ev.context.tokens } : {}) });
+        if (ev.type === "run_settled") resolve();
+      });
+    });
+
+    const promptRes = await fetch(`${base}/api/agents/${agent.id}/prompt`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ message: "Run a long task" }),
+    });
+    assert.equal(promptRes.status, 202);
+    await settled;
+    ws.close();
+
+    const settledIdx = events.findIndex((e) => e.type === "run_settled");
+    const firstCtxIdx = events.findIndex((e) => e.type === "context_updated" && e.tokens === 9200);
+    const secondCtxIdx = events.findIndex((e) => e.type === "context_updated" && e.tokens === 18500);
+    assert.ok(settledIdx > 0, "should receive run_settled");
+    assert.ok(firstCtxIdx !== -1 && firstCtxIdx < settledIdx, "first step context_updated must arrive before run_settled");
+    assert.ok(secondCtxIdx !== -1 && secondCtxIdx < settledIdx, "second step context_updated must arrive before run_settled");
+  } finally {
+    if (prevPiBin === undefined) delete process.env.BNK_PI_BIN;
+    else process.env.BNK_PI_BIN = prevPiBin;
     await app.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

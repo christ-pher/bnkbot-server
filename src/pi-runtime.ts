@@ -300,6 +300,7 @@ class AgentProcess {
     return src === "cron" || src === "wake";
   }
   private deferredReload = false;
+  private turnUpdatedContext = false;
   private uiTimeouts = new Map<string, NodeJS.Timeout>();
   pendingUi = new Map<string, PendingUiRequest>();
   isStreaming = false;
@@ -425,9 +426,9 @@ class AgentProcess {
     this.proc = child;
     this.splitter = new LfLineSplitter();
 
-    // Hydrate live context window stats right after Pi starts.
+    // Hydrate live context window stats right after Pi starts (skip if already streaming a turn).
     setTimeout(() => {
-      if (this.proc === child) void this.refreshContextStats();
+      if (this.proc === child && !this.isStreaming) void this.refreshContextStats();
     }, 350);
 
     child.stdout.setEncoding("utf8");
@@ -628,6 +629,7 @@ class AgentProcess {
 
     if (type === "turn_start") {
       this.draft = { text: "", thinking: "", tools: new Map() };
+      this.turnUpdatedContext = false;
       return;
     }
 
@@ -711,6 +713,9 @@ class AgentProcess {
           this.draft.error = String(msg.errorMessage || "Model returned an error");
           this.runError = this.draft.error;
         }
+        if (this.updateContextFromAssistantMessage(msg)) {
+          this.turnUpdatedContext = true;
+        }
       }
       return;
     }
@@ -719,6 +724,12 @@ class AgentProcess {
       const draft = this.draft;
       this.draft = null;
       const msg = rec.message as Record<string, unknown> | undefined;
+      if (!this.turnUpdatedContext) {
+        if (!this.updateContextFromAssistantMessage(msg)) {
+          void this.refreshContextStats();
+        }
+        this.turnUpdatedContext = true;
+      }
       const extracted = extractTextBlocks(msg?.content);
       const text = (extracted.text || draft?.text || "").trim();
       const thinking = (extracted.thinking || draft?.thinking || "").trim();
@@ -1103,6 +1114,52 @@ class AgentProcess {
     this.emit({ type: "context_updated", agentId: this.agentId, context: this.contextStats });
     const updated = this.store.getAgent(this.agentId);
     if (updated) this.emit({ type: "agent_updated", agent: updated });
+  }
+
+  private updateContextFromAssistantMessage(msg: Record<string, unknown> | undefined): boolean {
+    if (!msg || (msg.role !== undefined && msg.role !== "assistant")) return false;
+    if (msg.stopReason === "error" || msg.stopReason === "aborted") return false;
+    const usage = msg.usage && typeof msg.usage === "object" ? (msg.usage as Record<string, unknown>) : null;
+    if (!usage) return false;
+
+    const inp = Number(usage.input ?? 0) || 0;
+    const out = Number(usage.output ?? 0) || 0;
+    const cacheRead = Number(usage.cacheRead ?? 0) || 0;
+    const cacheWrite = Number(usage.cacheWrite ?? 0) || 0;
+    const totalTokens =
+      typeof usage.totalTokens === "number" && usage.totalTokens > 0
+        ? usage.totalTokens
+        : inp + out + cacheRead + cacheWrite;
+    if (totalTokens <= 0) return false;
+
+    const prev = this.contextStats ?? this.store.getSavedContextStats(this.agentId);
+    let contextWindow = prev?.contextWindow ?? null;
+    if (!contextWindow) {
+      const agent = this.store.getAgent(this.agentId);
+      const cfg = this.store.getInferenceConfig();
+      const modelId = agent?.model?.includes("/")
+        ? agent.model.split("/").slice(1).join("/")
+        : agent?.model;
+      contextWindow = cfg.models.find((m) => m.id === modelId)?.contextWindow ?? null;
+    }
+    const percent =
+      contextWindow && contextWindow > 0
+        ? Math.round((totalTokens / contextWindow) * 1000) / 10
+        : null;
+
+    this.contextStats = {
+      tokens: totalTokens,
+      contextWindow,
+      percent,
+      totalInput: (prev?.totalInput ?? 0) + inp,
+      totalOutput: (prev?.totalOutput ?? 0) + out,
+      totalMessages: (prev?.totalMessages ?? 0) + 1,
+      compacting: false,
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.saveContextStats(this.agentId, this.contextStats);
+    this.emit({ type: "context_updated", agentId: this.agentId, context: this.contextStats });
+    return true;
   }
 
   async refreshContextStats(): Promise<ContextStats | undefined> {
