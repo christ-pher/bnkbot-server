@@ -54,7 +54,12 @@ test("LF line splitter preserves Unicode line separators inside JSON strings", (
   assert.equal(isSilentCronReply("HEARTBEAT_OK"), true);
   assert.equal(isSilentCronReply("`NO_REPLY`"), true);
   assert.equal(isSilentCronReply("**[PASS]**"), true);
+  assert.equal(isSilentCronReply("Checked pending deals — duplicate item.\n\n[SILENT]"), true);
+  assert.equal(isSilentCronReply("Below threshold, skipping alert [SILENT]."), true);
+  assert.equal(isSilentCronReply("Nothing new to report.\nHEARTBEAT_OK"), true);
   assert.equal(isSilentCronReply("Found a great deal on Woot!"), false);
+  assert.equal(isSilentCronReply("The fan runs completely silent now."), false);
+  assert.equal(isSilentCronReply("Your pass is ready."), false);
 });
 
 test("SQLite FTS5 brain stores, searches, queries read-only SQL, and cleans up rows", () => {
@@ -2560,6 +2565,40 @@ test("agent and group reset purge Pi session files without cross-deleting group 
     const gResetRes = await fetch(`${base}/api/groups/${group.id}/reset`, { method: "POST", headers });
     assert.equal(gResetRes.status, 200);
     assert.equal(fs.existsSync(groupSession), false, "group session file must be deleted on group reset");
+
+    // 3. Multi-turn wake run that narrates during a tool step then ends with trailing [SILENT]
+    //    must suppress BOTH buffered chat messages and finalText (no notification/clutter).
+    type WakeProc = {
+      currentSource: "chat" | "cron" | "task" | "wake";
+      deferredCronMessages: Array<Record<string, unknown>>;
+      handleLine(line: string): void;
+    };
+    const proc = (app.runtime as unknown as { getOrCreate(id: string): WakeProc }).getOrCreate(agent.id);
+    proc.currentSource = "wake";
+    proc.deferredCronMessages = [
+      { id: "trig-1", role: "system", text: "[Automation: Deal Monitor] Check changes", timestamp: Date.now(), source: "wake" },
+    ];
+    proc.handleLine(JSON.stringify({ type: "agent_start" }));
+    proc.handleLine(JSON.stringify({ type: "turn_start" }));
+    proc.handleLine(
+      JSON.stringify({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "read", args: { path: "/workspace/changes.json" } })
+    );
+    proc.handleLine(JSON.stringify({ type: "tool_execution_end", toolCallId: "tc-1", toolName: "read", isError: false, result: "ok" }));
+    proc.handleLine(
+      JSON.stringify({
+        type: "turn_end",
+        message: { role: "assistant", content: [{ type: "text", text: "Checking the pending deal changes..." }] },
+      })
+    );
+    proc.handleLine(JSON.stringify({ type: "turn_start" }));
+    proc.handleLine(
+      JSON.stringify({
+        type: "turn_end",
+        message: { role: "assistant", content: [{ type: "text", text: "Duplicate alert, not worth notifying.\n\n[SILENT]" }] },
+      })
+    );
+    proc.handleLine(JSON.stringify({ type: "agent_settled", aborted: false }));
+    assert.equal(app.store.getMessages(agent.id).length, 0, "silent multi-turn wake must not leak messages to chat");
   } finally {
     await app.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

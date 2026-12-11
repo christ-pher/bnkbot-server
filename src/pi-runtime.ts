@@ -56,8 +56,16 @@ export function resolvePiBinary(): string {
  * Does not split on Unicode U+2028/U+2029 as required by Pi's RPC framing spec.
  */
 export function isSilentCronReply(text: string): boolean {
-  const clean = text.trim().replace(/^[`"'*_\s]+|[`"'*_\s]+$/g, "");
-  return /^\[?(?:SILENT|NO_REPLY|HEARTBEAT_OK|PASS)\]?$/i.test(clean);
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const clean = trimmed.replace(/^[`"'*_\s]+|[`"'*_\s]+$/g, "");
+  if (/^\[?(?:SILENT|NO_REPLY|HEARTBEAT_OK|PASS)\]?$/i.test(clean)) return true;
+  // Also treat messages that narrate briefly and end with an explicit bracketed sentinel
+  // (e.g. "Reviewed pending changes — below threshold.\n\n[SILENT]") or a standalone final
+  // HEARTBEAT_OK / NO_REPLY line as silent, without false-matching normal English words.
+  if (/(?:^|\s)\[(?:SILENT|NO_REPLY|HEARTBEAT_OK|PASS)\][.!?\s`"'*_]*$/i.test(trimmed)) return true;
+  if (/(?:^|\n)\s*[`"'*_]*(?:HEARTBEAT_OK|NO_REPLY)[`"'*_]*[.!?]?\s*$/i.test(trimmed)) return true;
+  return false;
 }
 
 export class LfLineSplitter {
@@ -718,18 +726,20 @@ class AgentProcess {
       const error = draft?.error || (typeof msg?.errorMessage === "string" ? msg.errorMessage : undefined);
 
       if (text || toolCalls.length > 0 || error) {
-        // Silent cron/wake runs: buffer the trigger & tool-only steps until the bot emits
-        // a real non-silent message (or error). If it replies [SILENT]/HEARTBEAT_OK, drop chat clutter.
+        // Silent cron/wake runs: buffer the trigger & intermediate tool-call turns (even if
+        // narrated) until the bot emits a real non-silent final message (or error). If it
+        // ends with [SILENT]/HEARTBEAT_OK, drop buffered clutter so chat stays quiet.
         if (this.isSilentCapableSource() && !error) {
           if (text && isSilentCronReply(text)) {
             this.cronRunHadSilentSentinel = true;
+            this.deferredCronMessages = [];
             return;
           }
-          if (!text && toolCalls.length > 0 && this.deferredCronMessages.length > 0) {
+          if (toolCalls.length > 0 && this.deferredCronMessages.length > 0) {
             this.deferredCronMessages.push({
               id: crypto.randomUUID(),
               role: "assistant",
-              text: "",
+              text,
               thinking: thinking || undefined,
               toolCalls,
               timestamp: Date.now(),
