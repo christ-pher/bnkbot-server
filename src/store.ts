@@ -1845,6 +1845,72 @@ export class Store {
     this.updateAgent(agentId, { lastMessagePreview: undefined });
   }
 
+  /**
+   * Delete Pi session `.jsonl` files inside an agent's sessions directory.
+   * - When `sessionId` is provided (e.g. `group-<gid>-<aid>`), deletes only files belonging to that session.
+   * - When omitted, deletes the agent's primary + orphaned 1-on-1 session files while preserving `group-*` sessions.
+   */
+  purgePiSessionFiles(agentId: string, sessionId?: string): number {
+    const paths = this.getAgentPaths(agentId);
+    if (!fs.existsSync(paths.sessionsDir)) return 0;
+    let removed = 0;
+
+    const visit = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          visit(full);
+          continue;
+        }
+        if (!entry.name.endsWith(".jsonl")) continue;
+
+        let headerId = "";
+        try {
+          const fd = fs.openSync(full, "r");
+          try {
+            const buf = Buffer.alloc(1024);
+            const n = fs.readSync(fd, buf, 0, buf.length, 0);
+            const firstLine = buf.subarray(0, n).toString("utf8").split("\n", 1)[0];
+            const parsed = JSON.parse(firstLine) as { type?: string; id?: string };
+            if (parsed?.type === "session" && typeof parsed.id === "string") {
+              headerId = parsed.id;
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+        } catch {
+          // fall back to filename matching
+        }
+
+        const isGroupFile =
+          headerId.startsWith("group-") || /(?:^|_)group-.+\.jsonl$/.test(entry.name);
+
+        let shouldDelete = false;
+        if (sessionId) {
+          shouldDelete =
+            headerId === sessionId ||
+            entry.name === `${sessionId}.jsonl` ||
+            entry.name.endsWith(`_${sessionId}.jsonl`);
+        } else {
+          // 1-on-1 agent reset: remove primary (<agentId>) and any orphaned non-group session files
+          shouldDelete = !isGroupFile;
+        }
+
+        if (shouldDelete) {
+          try {
+            fs.unlinkSync(full);
+            removed += 1;
+          } catch {
+            // ignore race
+          }
+        }
+      }
+    };
+
+    visit(paths.sessionsDir);
+    return removed;
+  }
+
   readContainerCrontab(agentId: string): Array<{ schedule: string; command: string; raw: string }> {
     const paths = this.getAgentPaths(agentId);
     const file = path.join(paths.agentDir, "crontab.txt");

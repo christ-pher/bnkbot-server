@@ -2509,3 +2509,59 @@ test("brain working_state upserts in place, respects token cap, enforces agent s
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("agent and group reset purge Pi session files without cross-deleting group vs 1-on-1 sessions", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-reset-test-"));
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "reset-tok",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+  });
+  const addr = await app.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+  const headers = { authorization: "Bearer reset-tok", "content-type": "application/json" };
+
+  try {
+    const aRes = await fetch(`${base}/api/agents`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "ResetBot", runtime: "host" }),
+    });
+    const { agent } = (await aRes.json()) as { agent: { id: string } };
+    const gRes = await fetch(`${base}/api/groups`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "Ops Room", memberIds: [agent.id] }),
+    });
+    const { group } = (await gRes.json()) as { group: { id: string } };
+
+    const paths = app.store.getAgentPaths(agent.id);
+    const primarySession = path.join(paths.sessionsDir, `2026-12-10T00-00-00-000Z_${agent.id}.jsonl`);
+    const orphanSession = path.join(paths.sessionsDir, `2026-12-10T01-00-00-000Z_deadbeef-1234.jsonl`);
+    const groupSessionId = `group-${group.id}-${agent.id}`;
+    const groupSession = path.join(paths.sessionsDir, `2026-12-10T02-00-00-000Z_${groupSessionId}.jsonl`);
+
+    fs.writeFileSync(primarySession, JSON.stringify({ type: "session", version: 3, id: agent.id }) + "\n");
+    fs.writeFileSync(orphanSession, JSON.stringify({ type: "session", version: 3, id: "deadbeef-1234" }) + "\n");
+    fs.writeFileSync(groupSession, JSON.stringify({ type: "session", version: 3, id: groupSessionId }) + "\n");
+
+    // 1. Agent reset purges primary + orphaned 1-on-1 sessions, preserves group session, zeros context
+    const resetRes = await fetch(`${base}/api/agents/${agent.id}/reset`, { method: "POST", headers });
+    assert.equal(resetRes.status, 200);
+    assert.equal(fs.existsSync(primarySession), false, "primary session file must be deleted on reset");
+    assert.equal(fs.existsSync(orphanSession), false, "orphaned 1-on-1 session file must be deleted on reset");
+    assert.equal(fs.existsSync(groupSession), true, "group session file must stay intact on 1-on-1 reset");
+    assert.equal(app.runtime.getContextStats(agent.id)?.tokens, 0);
+
+    // 2. Group reset purges the group's Pi session file for its members
+    const gResetRes = await fetch(`${base}/api/groups/${group.id}/reset`, { method: "POST", headers });
+    assert.equal(gResetRes.status, 200);
+    assert.equal(fs.existsSync(groupSession), false, "group session file must be deleted on group reset");
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

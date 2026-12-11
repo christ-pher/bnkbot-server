@@ -1064,22 +1064,32 @@ class AgentProcess {
 
   async newSession(): Promise<void> {
     this.store.clearMessages(this.agentId);
+    // Stop any live Pi process first so it cannot flush stale entries back to disk,
+    // then purge primary/orphaned 1-on-1 session files so the next turn starts genuinely fresh
+    // under the canonical `--session-id <agentId>` (and survives restarts without resurrecting old history).
     if (this.proc) {
-      await this.sendCommand({ type: "new_session" }).catch(() => {});
-      void this.refreshContextStats();
-    } else if (this.contextStats) {
-      this.contextStats = {
-        ...this.contextStats,
-        tokens: 0,
-        percent: 0,
-        totalInput: 0,
-        totalOutput: 0,
-        totalMessages: 0,
-        compacting: false,
-        updatedAt: new Date().toISOString(),
-      };
-      this.emit({ type: "context_updated", agentId: this.agentId, context: this.contextStats });
+      await this.stop();
     }
+    this.store.purgePiSessionFiles(this.agentId);
+
+    const agent = this.store.getAgent(this.agentId);
+    const cfg = this.store.getInferenceConfig();
+    const modelId = agent?.model?.includes("/")
+      ? agent.model.split("/").slice(1).join("/")
+      : agent?.model;
+    const modelCfg = cfg.models.find((m) => m.id === modelId);
+    const contextWindow = this.contextStats?.contextWindow ?? modelCfg?.contextWindow ?? null;
+    this.contextStats = {
+      tokens: 0,
+      contextWindow,
+      percent: 0,
+      totalInput: 0,
+      totalOutput: 0,
+      totalMessages: 0,
+      compacting: false,
+      updatedAt: new Date().toISOString(),
+    };
+    this.emit({ type: "context_updated", agentId: this.agentId, context: this.contextStats });
     const updated = this.store.getAgent(this.agentId);
     if (updated) this.emit({ type: "agent_updated", agent: updated });
   }

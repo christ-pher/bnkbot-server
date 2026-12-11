@@ -2860,6 +2860,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         if (sub === "reset" && method === "POST") {
           groupRuntime.abort(groupId);
           store.clearGroupMessages(groupId);
+          for (const memberId of group.memberIds) {
+            store.purgePiSessionFiles(memberId, `group-${groupId}-${memberId}`);
+          }
           const refreshed = store.getGroup(groupId);
           if (refreshed) broadcast({ type: "group_updated", group: refreshed });
           sendJson(res, 200, { reset: true });
