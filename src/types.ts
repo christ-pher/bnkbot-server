@@ -77,7 +77,7 @@ export interface ChatMessage {
   files?: FileAttachment[];
   toolCalls?: ToolCallItem[];
   timestamp: number;
-  source?: "chat" | "cron" | "task" | "wake";
+  source?: "chat" | "cron" | "task" | "wake" | "compaction";
   error?: string;
 }
 

@@ -588,6 +588,32 @@ class AgentProcess {
         isStreaming: this.isStreaming,
         statusText: undefined,
       });
+      const aborted = rec.aborted === true;
+      const errMsg = typeof rec.errorMessage === "string" && rec.errorMessage.trim() ? rec.errorMessage.trim() : "";
+      const result = rec.result && typeof rec.result === "object" ? (rec.result as Record<string, unknown>) : null;
+      if (!aborted && !errMsg && (result || type === "auto_compaction_end")) {
+        const reason = typeof rec.reason === "string" ? rec.reason : type === "auto_compaction_end" ? "threshold" : "manual";
+        const isAuto = reason === "threshold" || reason === "overflow" || type === "auto_compaction_end";
+        const tokensBefore =
+          typeof result?.tokensBefore === "number" && Number.isFinite(result.tokensBefore)
+            ? result.tokensBefore
+            : this.contextStats?.tokens ?? null;
+        const tokStr =
+          tokensBefore !== null && tokensBefore > 0
+            ? ` from ${Math.round(tokensBefore / 1000)}k tokens`
+            : "";
+        const label = isAuto ? `Auto-compacted${tokStr}` : `Manual compaction${tokStr}`;
+        const summary = typeof result?.summary === "string" ? result.summary.trim().slice(0, 1200) : "";
+        const sysMsg: ChatMessage = {
+          id: crypto.randomUUID(),
+          role: "system",
+          text: summary ? `[Compaction: ${label}]\n${summary}` : `[Compaction: ${label}]`,
+          timestamp: Date.now(),
+          source: "compaction",
+        };
+        const stored = this.store.appendMessage(this.agentId, sysMsg);
+        this.emit({ type: "message_created", agentId: this.agentId, message: stored });
+      }
       void this.refreshContextStats();
       return;
     }

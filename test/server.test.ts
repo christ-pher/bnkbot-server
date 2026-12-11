@@ -2409,6 +2409,71 @@ test("brain working_state upserts in place, respects token cap, enforces agent s
       const idleRes = await beforeStart({ systemPrompt: "BASE_PROMPT" });
       assert.equal(idleRes, undefined);
 
+      // Workspace API exposes completed items separately in recentDoneState
+      const wsDoneRes = await fetch(`${base}/api/agents/${a1.id}/workspace`, { headers: adminHeaders });
+      const wsDoneJson = (await wsDoneRes.json()) as {
+        workingState: Array<{ key: string }>;
+        recentDoneState: Array<{ key: string; status: string }>;
+      };
+      assert.equal(wsDoneJson.workingState.length, 0);
+      assert.equal(wsDoneJson.recentDoneState.length, 1);
+      assert.equal(wsDoneJson.recentDoneState[0].key, "job-hunt");
+      assert.equal(wsDoneJson.recentDoneState[0].status, "done");
+
+      // Pre-compaction nudge: 0 at low context, triggers near contextWindow - reserveTokens
+      type ProcInternal = {
+        contextStats?: { tokens: number | null; contextWindow: number; percent: number | null; totalInput: number; totalOutput: number; totalMessages: number; updatedAt: string };
+        handleLine(line: string): void;
+      };
+      const proc1 = (app.runtime as unknown as { getOrCreate(id: string): ProcInternal }).getOrCreate(a1.id);
+      proc1.contextStats = {
+        tokens: 30_000,
+        contextWindow: 131_072,
+        percent: 23,
+        totalInput: 0,
+        totalOutput: 0,
+        totalMessages: 4,
+        updatedAt: new Date().toISOString(),
+      };
+      const lowCtxRes = await fetch(`${base}/api/agents/${a1.id}/brain/state`, {
+        headers: { authorization: `Bearer ${a1Tok}` },
+      });
+      const lowCtxJson = (await lowCtxRes.json()) as { compactionNudge: boolean; summary: string };
+      assert.equal(lowCtxJson.compactionNudge, false);
+      assert.equal(lowCtxJson.summary, "");
+
+      proc1.contextStats = {
+        ...proc1.contextStats,
+        tokens: 90_000, // 131072 - 32768 = 98304; within 16K of auto-compaction!
+        percent: 69,
+      };
+      const highCtxRes = await fetch(`${base}/api/agents/${a1.id}/brain/state`, {
+        headers: { authorization: `Bearer ${a1Tok}` },
+      });
+      const highCtxJson = (await highCtxRes.json()) as { compactionNudge: boolean; summary: string };
+      assert.equal(highCtxJson.compactionNudge, true);
+      assert.ok(highCtxJson.summary.includes("auto-compaction approaching"));
+
+      // compaction_end persists a system compaction pill in chat (and ignores aborted compactions)
+      proc1.handleLine(
+        JSON.stringify({ type: "compaction_end", reason: "threshold", aborted: true, result: { tokensBefore: 98_000 } })
+      );
+      assert.equal(app.store.getMessages(a1.id).filter((m) => m.source === "compaction").length, 0);
+
+      proc1.handleLine(
+        JSON.stringify({
+          type: "compaction_end",
+          reason: "threshold",
+          aborted: false,
+          result: { tokensBefore: 98_400, summary: "Kept recent browser state and summarized earlier search." },
+        })
+      );
+      const compMsgs = app.store.getMessages(a1.id).filter((m) => m.source === "compaction");
+      assert.equal(compMsgs.length, 1);
+      assert.equal(compMsgs[0].role, "system");
+      assert.ok(compMsgs[0].text.includes("[Compaction: Auto-compacted from 98k tokens]"));
+      assert.ok(compMsgs[0].text.includes("Kept recent browser state"));
+
       const activeQ = await fetch(`${base}/api/agents/${a1.id}/brain/query`, {
         method: "POST",
         headers: adminHeaders,

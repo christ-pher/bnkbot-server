@@ -1915,6 +1915,7 @@ export class Store {
     memory: string;
     brainStats: BrainStats;
     workingState: WorkingStateRow[];
+    recentDoneState: WorkingStateRow[];
     containerCrontab: Array<{ schedule: string; command: string; raw: string }>;
   } {
     const agent = this.getAgent(agentId);
@@ -1949,6 +1950,9 @@ export class Store {
     const memory = fs.existsSync(paths.agentsMd) ? fs.readFileSync(paths.agentsMd, "utf8") : "";
     const brainStats = getBrainStats(paths.brainDb);
     const workingState = listWorkingState(paths.brainDb, { includeDone: false, limit: 10 });
+    const recentDoneState = listWorkingState(paths.brainDb, { includeDone: true, limit: 25 })
+      .filter((r) => r.status === "done")
+      .slice(0, 8);
     const containerCrontab = this.readContainerCrontab(agentId);
     return {
       extensions,
@@ -1959,6 +1963,7 @@ export class Store {
       memory,
       brainStats,
       workingState,
+      recentDoneState,
       containerCrontab,
     };
   }

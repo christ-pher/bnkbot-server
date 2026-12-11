@@ -1447,8 +1447,50 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         if (op === "state" && method === "GET") {
           const includeDone = url.searchParams.get("all") === "1";
           const states = listWorkingState(brainDb, { includeDone, limit: includeDone ? 25 : 10 });
-          const summary = renderActiveWorkingState(brainDb);
-          sendJson(res, 200, { states, summary, count: states.length });
+          let summary = renderActiveWorkingState(brainDb);
+
+          // Pre-compaction nudge: warn ~16K tokens (or >=85%) before Pi's auto-compaction threshold
+          // so the bot checkpoints active multi-step progress before history summarizes.
+          let compactionNudge = false;
+          const ctxStats = runtime.getContextStats(agentId);
+          if (
+            ctxStats &&
+            typeof ctxStats.tokens === "number" &&
+            typeof ctxStats.contextWindow === "number" &&
+            ctxStats.contextWindow > 0
+          ) {
+            let reserveTokens = 32768;
+            try {
+              const settingsPath = path.join(store.getAgentPaths(agentId).agentDir, "settings.json");
+              if (fs.existsSync(settingsPath)) {
+                const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+                  compaction?: { enabled?: boolean; reserveTokens?: number };
+                };
+                if (parsed.compaction?.enabled === false) reserveTokens = -1;
+                else if (typeof parsed.compaction?.reserveTokens === "number") {
+                  reserveTokens = parsed.compaction.reserveTokens;
+                }
+              }
+            } catch {
+              // keep default
+            }
+            if (reserveTokens >= 0) {
+              const compactAt = Math.max(1, ctxStats.contextWindow - reserveTokens);
+              const nudgeAt = Math.min(Math.max(0, compactAt - 16_384), Math.round(compactAt * 0.85));
+              if (ctxStats.tokens >= nudgeAt) {
+                compactionNudge = true;
+                const pct = Math.round((ctxStats.tokens / ctxStats.contextWindow) * 100);
+                const remK = Math.max(0, Math.round((compactAt - ctxStats.tokens) / 1000));
+                const notice =
+                  `## Context Notice (auto-compaction approaching)\n` +
+                  `Context is at ${pct}% (${Math.round(ctxStats.tokens / 1000)}k/${Math.round(ctxStats.contextWindow / 1000)}k tokens, ~${remK}k before auto-compaction). ` +
+                  `If you are mid-task, checkpoint your progress and exact nextStep via \`bnk_brain_write(action="state", key="...", ...)\` now so nothing is lost when history compacts.`;
+                summary = summary ? `${summary}\n\n${notice}` : notice;
+              }
+            }
+          }
+
+          sendJson(res, 200, { states, summary, compactionNudge, count: states.length });
           return;
         }
         if (op === "stats" && method === "GET") {
