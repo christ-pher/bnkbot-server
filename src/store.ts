@@ -1411,18 +1411,26 @@ export class Store {
     return this.getUserProfile();
   }
 
-  private syncAgentsMd(agent: AgentRecord): void {
+  private syncAgentsMd(agent: AgentRecord, opts: { preserveCustom?: boolean } = {}): void {
     const paths = this.getAgentPaths(agent.id);
     let existingMemory = "";
+    let current = "";
     if (fs.existsSync(paths.agentsMd)) {
-      const current = fs.readFileSync(paths.agentsMd, "utf8");
+      current = fs.readFileSync(paths.agentsMd, "utf8");
       const marker = "\n## Memory\n";
       const idx = current.indexOf(marker);
       if (idx !== -1) {
         existingMemory = current.slice(idx + marker.length);
+      } else if (opts.preserveCustom) {
+        // Leave hand-crafted non-standard AGENTS.md files untouched during automatic startup syncs.
+        return;
+      }
+      if (opts.preserveCustom && !current.includes("\n## Role & Goals\n")) {
+        return;
       }
     }
     const next = renderAgentsMd(agent, paths, this.profile) + existingMemory;
+    if (next === current) return;
     fs.mkdirSync(paths.workspace, { recursive: true });
     fs.writeFileSync(paths.agentsMd, next, "utf8");
   }
@@ -1430,7 +1438,7 @@ export class Store {
   ensureAgentFilesystem(agent: AgentRecord): AgentPaths {
     const paths = this.getAgentPaths(agent.id);
     this.syncAgentPiConfig(agent);
-    this.syncAgentsMd(agent);
+    this.syncAgentsMd(agent, { preserveCustom: true });
     openBrain(paths.brainDb);
     return paths;
   }
