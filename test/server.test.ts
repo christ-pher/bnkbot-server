@@ -22,7 +22,7 @@ import {
   upsertWorkingState,
 } from "../src/brain.ts";
 import { computeNextRun, matchesCron } from "../src/cron.ts";
-import { detectHostTimezone, getContainerState, getDockerStatus } from "../src/docker.ts";
+import { detectHostTimezone, getContainerState, getDockerStatus, parseDockerByteSize } from "../src/docker.ts";
 import { parseMentionedAgents } from "../src/group-runtime.ts";
 import { createBnkServer } from "../src/index.ts";
 import { isSilentCronReply, LfLineSplitter } from "../src/pi-runtime.ts";
@@ -2719,6 +2719,175 @@ console.log("ok: typed " + (process.env[envName] || "") + " into " + args[1]);
       }),
     });
     assert.equal(fill2.status, 404);
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("parseDockerByteSize and GET /api/agents/:id/resources enforce admin auth and handle host/docker runtimes", async () => {
+  assert.equal(parseDockerByteSize("512B"), 512);
+  assert.equal(parseDockerByteSize("10kB"), 10_000);
+  assert.equal(parseDockerByteSize("8MB"), 8_000_000);
+  assert.equal(parseDockerByteSize("11.5MiB"), Math.round(11.5 * 1024 * 1024));
+  assert.equal(parseDockerByteSize("2GiB"), 2 * 1024 ** 3);
+  assert.equal(parseDockerByteSize(""), null);
+  assert.equal(parseDockerByteSize("--"), null);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-resources-test-"));
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "admin-res-token",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+  });
+  try {
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    const adminHeaders = {
+      authorization: "Bearer admin-res-token",
+      "content-type": "application/json",
+    };
+
+    const hostAgent = app.store.listAgents()[0];
+    const dockerAgent = app.store.createAgent({
+      name: "Container Bot",
+      runtime: "docker",
+    });
+
+    // Scoped agent token is blocked (403)
+    const envSh = fs.readFileSync(
+      path.join(app.store.getAgentPaths(hostAgent.id).agentDir, "env.sh"),
+      "utf8"
+    );
+    const tokenMatch = envSh.match(/BNK_SERVER_TOKEN='([^']+)'/);
+    assert.ok(tokenMatch);
+    const scopedRes = await fetch(`${base}/api/agents/${hostAgent.id}/resources`, {
+      headers: { authorization: `Bearer ${tokenMatch[1]}` },
+    });
+    assert.equal(scopedRes.status, 403);
+
+    // Host runtime returns null container
+    const hostRes = await fetch(`${base}/api/agents/${hostAgent.id}/resources`, {
+      headers: adminHeaders,
+    });
+    assert.equal(hostRes.status, 200);
+    const hostJson = (await hostRes.json()) as { runtime: string; container: unknown };
+    assert.equal(hostJson.runtime, "host");
+    assert.equal(hostJson.container, null);
+
+    // Docker runtime with not-yet-created container returns clean "missing" payload
+    const dockerRes = await fetch(`${base}/api/agents/${dockerAgent.id}/resources`, {
+      headers: adminHeaders,
+    });
+    assert.equal(dockerRes.status, 200);
+    const dockerJson = (await dockerRes.json()) as {
+      runtime: string;
+      container: { state: string; containerName: string; memUsageBytes: number | null };
+    };
+    assert.equal(dockerJson.runtime, "docker");
+    assert.equal(dockerJson.container.state, "missing");
+    assert.ok(dockerJson.container.containerName.startsWith("bnk-agent-"));
+    assert.equal(dockerJson.container.memUsageBytes, null);
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("cold-started agents hydrate context stats from Pi session JSONL and persist across resets", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-context-cold-test-"));
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: tmpDir,
+    authToken: "ctx-secret",
+    enableCronLoop: false,
+    defaultRuntime: "host",
+  });
+  try {
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    const headers = {
+      authorization: "Bearer ctx-secret",
+      "content-type": "application/json",
+    };
+
+    const agent = app.store.listAgents()[0];
+    const paths = app.store.getAgentPaths(agent.id);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true });
+
+    // Write a group session that MUST be ignored when computing 1-on-1 context
+    fs.writeFileSync(
+      path.join(paths.sessionsDir, `2026-12-10T01-00-00-000Z_group-g1-${agent.id}.jsonl`),
+      [
+        JSON.stringify({ type: "session", id: `group-g1-${agent.id}`, timestamp: "2026-12-10T01:00:00.000Z" }),
+        JSON.stringify({
+          type: "message",
+          timestamp: "2026-12-10T01:00:05.000Z",
+          message: { role: "assistant", stopReason: "stop", usage: { input: 99000, output: 1000, totalTokens: 100000 } },
+        }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    // Write the agent's 1-on-1 Pi session file
+    fs.writeFileSync(
+      path.join(paths.sessionsDir, `2026-12-10T00-00-00-000Z_${agent.id}.jsonl`),
+      [
+        JSON.stringify({ type: "session", id: agent.id, timestamp: "2026-12-10T00:00:00.000Z" }),
+        JSON.stringify({ type: "message", timestamp: "2026-12-10T00:00:01.000Z", message: { role: "user", content: [] } }),
+        JSON.stringify({
+          type: "message",
+          timestamp: "2026-12-10T00:00:02.000Z",
+          message: { role: "assistant", stopReason: "stop", usage: { input: 5000, output: 200, totalTokens: 5200 } },
+        }),
+        JSON.stringify({ type: "message", timestamp: "2026-12-10T00:00:03.000Z", message: { role: "user", content: [] } }),
+        JSON.stringify({
+          type: "message",
+          timestamp: "2026-12-10T00:00:04.000Z",
+          message: { role: "assistant", stopReason: "stop", usage: { input: 12000, output: 300, totalTokens: 12300 } },
+        }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    // Without ever waking the Pi process, GET /api/agents returns the real context stats
+    const agentsRes = await fetch(`${base}/api/agents`, { headers });
+    assert.equal(agentsRes.status, 200);
+    const agentsJson = (await agentsRes.json()) as {
+      agents: Array<{
+        id: string;
+        context?: {
+          tokens: number | null;
+          contextWindow: number | null;
+          percent: number | null;
+          totalInput: number;
+          totalOutput: number;
+          totalMessages: number;
+        };
+      }>;
+    };
+    const found = agentsJson.agents.find((a) => a.id === agent.id);
+    assert.ok(found?.context);
+    assert.equal(found.context.tokens, 12300);
+    assert.equal(found.context.totalInput, 17000);
+    assert.equal(found.context.totalOutput, 500);
+    assert.equal(found.context.totalMessages, 4);
+    assert.ok(found.context.contextWindow && found.context.contextWindow > 0);
+    assert.ok(found.context.percent !== null && found.context.percent > 0);
+    assert.equal(fs.existsSync(paths.contextFile), true, "context.json cache should be written");
+
+    // Resetting session clears both Pi session files and persisted context stats
+    const resetRes = await fetch(`${base}/api/agents/${agent.id}/reset`, { method: "POST", headers });
+    assert.equal(resetRes.status, 200);
+    const afterRes = await fetch(`${base}/api/agents`, { headers });
+    const afterJson = (await afterRes.json()) as typeof agentsJson;
+    const afterAgent = afterJson.agents.find((a) => a.id === agent.id);
+    assert.equal(afterAgent?.context?.tokens, 0);
+    assert.equal(afterAgent?.context?.totalMessages, 0);
   } finally {
     await app.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -1099,6 +1099,7 @@ class AgentProcess {
       compacting: false,
       updatedAt: new Date().toISOString(),
     };
+    this.store.saveContextStats(this.agentId, this.contextStats);
     this.emit({ type: "context_updated", agentId: this.agentId, context: this.contextStats });
     const updated = this.store.getAgent(this.agentId);
     if (updated) this.emit({ type: "agent_updated", agent: updated });
@@ -1134,6 +1135,7 @@ class AgentProcess {
         compacting: false,
         updatedAt: new Date().toISOString(),
       };
+      this.store.saveContextStats(this.agentId, this.contextStats);
       this.emit({ type: "context_updated", agentId: this.agentId, context: this.contextStats });
       return this.contextStats;
     } catch {
@@ -1407,10 +1409,33 @@ export class PiRuntimeManager {
     const cfg = this.store.getInferenceConfig();
     const modelId = agent.model.includes("/") ? agent.model.split("/").slice(1).join("/") : agent.model;
     const modelCfg = cfg.models.find((m) => m.id === modelId);
-    if (!modelCfg?.contextWindow) return undefined;
+    const configuredWindow = modelCfg?.contextWindow ?? null;
+
+    let persisted = this.store.getSavedContextStats(agentId);
+    if (!persisted) {
+      persisted = this.store.readPiSessionContextStats(agentId, configuredWindow);
+      if (persisted) {
+        this.store.saveContextStats(agentId, persisted);
+      }
+    }
+    if (persisted) {
+      const contextWindow = configuredWindow ?? persisted.contextWindow ?? null;
+      const percent =
+        persisted.tokens !== null && contextWindow && contextWindow > 0
+          ? Math.round((persisted.tokens / contextWindow) * 1000) / 10
+          : persisted.percent;
+      return {
+        ...persisted,
+        contextWindow,
+        percent,
+        compacting: false,
+      };
+    }
+
+    if (!configuredWindow) return undefined;
     return {
       tokens: null,
-      contextWindow: modelCfg.contextWindow,
+      contextWindow: configuredWindow,
       percent: null,
       totalInput: 0,
       totalOutput: 0,

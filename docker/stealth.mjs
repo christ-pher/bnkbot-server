@@ -84,6 +84,16 @@ function intEnv(name, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+// Use RAM-backed /dev/shm when the container mounts >= 256 MiB; fall back to /tmp otherwise.
+function shouldDisableDevShm() {
+  try {
+    const st = fs.statfsSync("/dev/shm");
+    return st.bsize * st.blocks < 256 * 1024 * 1024;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Stop the bnk-browse daemon (if running) so its browser releases the profile.
  * Resolves true if a daemon was stopped.
@@ -432,7 +442,7 @@ export async function launchStealthContext(opts = {}) {
     "--window-position=0,0",
     `--lang=${locale}`,
     `--accept-lang=${acceptLanguageHeader(languages)}`,
-    "--disable-dev-shm-usage",
+    ...(shouldDisableDevShm() ? ["--disable-dev-shm-usage"] : []),
     // Keep WebGL available on GPU-less VMs; the patch above hides SwiftShader.
     "--enable-unsafe-swiftshader",
     // Don't leak the container's internal Docker IP through WebRTC ICE candidates.

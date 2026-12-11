@@ -20,6 +20,7 @@ import type {
   AgentRecord,
   AgentRuntimeMode,
   ChatMessage,
+  ContextStats,
   CronJob,
   FileAttachment,
   GroupMessage,
@@ -45,6 +46,7 @@ export interface AgentPaths {
   sessionsDir: string;
   agentsMd: string;
   messagesFile: string;
+  contextFile: string;
   uploadsDir: string;
   outboxDir: string;
   brainDb: string;
@@ -1354,6 +1356,7 @@ export class Store {
       sessionsDir: path.join(root, "sessions"),
       agentsMd: path.join(workspace, "AGENTS.md"),
       messagesFile: path.join(root, "messages.json"),
+      contextFile: path.join(root, "context.json"),
       uploadsDir: path.join(root, "uploads"),
       outboxDir: path.join(root, "outbox"),
       brainDb: path.join(agentDir, "brain.db"),
@@ -1921,7 +1924,164 @@ export class Store {
     };
 
     visit(paths.sessionsDir);
+    if (!sessionId) {
+      fs.rmSync(paths.contextFile, { force: true });
+    }
     return removed;
+  }
+
+  getSavedContextStats(agentId: string): ContextStats | undefined {
+    const paths = this.getAgentPaths(agentId);
+    const saved = readJson<ContextStats | null>(paths.contextFile, null);
+    if (!saved || typeof saved !== "object" || typeof saved.updatedAt !== "string") {
+      return undefined;
+    }
+    return saved;
+  }
+
+  saveContextStats(agentId: string, stats: ContextStats): void {
+    const paths = this.getAgentPaths(agentId);
+    writeJsonAtomic(paths.contextFile, { ...stats, compacting: false });
+  }
+
+  /**
+   * Reconstruct context usage from the agent's latest 1-on-1 Pi session `.jsonl` file
+   * so cold-started servers/sleeping agents show real context usage before waking Pi.
+   */
+  readPiSessionContextStats(agentId: string, contextWindow: number | null): ContextStats | undefined {
+    const paths = this.getAgentPaths(agentId);
+    if (!fs.existsSync(paths.sessionsDir)) return undefined;
+
+    const candidates: Array<{ file: string; mtimeMs: number; exact: boolean }> = [];
+    const visit = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          visit(full);
+          continue;
+        }
+        if (!entry.name.endsWith(".jsonl")) continue;
+
+        let headerId = "";
+        try {
+          const fd = fs.openSync(full, "r");
+          try {
+            const buf = Buffer.alloc(1024);
+            const n = fs.readSync(fd, buf, 0, buf.length, 0);
+            const firstLine = buf.subarray(0, n).toString("utf8").split("\n", 1)[0];
+            const parsed = JSON.parse(firstLine) as { type?: string; id?: string };
+            if (parsed?.type === "session" && typeof parsed.id === "string") {
+              headerId = parsed.id;
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+        } catch {
+          // fall back to filename matching
+        }
+
+        const isGroupFile =
+          headerId.startsWith("group-") || /(?:^|_)group-.+\.jsonl$/.test(entry.name);
+        if (isGroupFile) continue;
+
+        const exact =
+          headerId === agentId ||
+          entry.name === `${agentId}.jsonl` ||
+          entry.name.endsWith(`_${agentId}.jsonl`);
+        try {
+          const st = fs.statSync(full);
+          candidates.push({ file: full, mtimeMs: st.mtimeMs, exact });
+        } catch {
+          // ignore race
+        }
+      }
+    };
+
+    visit(paths.sessionsDir);
+    if (candidates.length === 0) return undefined;
+
+    candidates.sort((a, b) => {
+      if (a.exact !== b.exact) return a.exact ? -1 : 1;
+      if (a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs;
+      return b.file.localeCompare(a.file);
+    });
+
+    let totalInput = 0;
+    let totalOutput = 0;
+    let totalMessages = 0;
+    let lastTokens: number | null = null;
+    let updatedAt = new Date(candidates[0].mtimeMs).toISOString();
+
+    try {
+      const content = fs.readFileSync(candidates[0].file, "utf8");
+      for (const rawLine of content.split("\n")) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        let rec: Record<string, unknown>;
+        try {
+          rec = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (typeof rec.timestamp === "string" && rec.timestamp) {
+          updatedAt = rec.timestamp;
+        }
+        if (rec.type === "compaction") {
+          lastTokens = null;
+          continue;
+        }
+        if (rec.type !== "message" || !rec.message || typeof rec.message !== "object") {
+          continue;
+        }
+        totalMessages += 1;
+        const msg = rec.message as {
+          role?: string;
+          stopReason?: string;
+          usage?: {
+            input?: number;
+            output?: number;
+            cacheRead?: number;
+            cacheWrite?: number;
+            totalTokens?: number;
+          };
+        };
+        if (msg.role === "assistant" && msg.usage) {
+          const inp = Number(msg.usage.input ?? 0) || 0;
+          const out = Number(msg.usage.output ?? 0) || 0;
+          const cacheRead = Number(msg.usage.cacheRead ?? 0) || 0;
+          const cacheWrite = Number(msg.usage.cacheWrite ?? 0) || 0;
+          totalInput += inp;
+          totalOutput += out;
+          if (msg.stopReason !== "error" && msg.stopReason !== "aborted") {
+            const total =
+              typeof msg.usage.totalTokens === "number" && msg.usage.totalTokens > 0
+                ? msg.usage.totalTokens
+                : inp + out + cacheRead + cacheWrite;
+            if (total > 0) lastTokens = total;
+          }
+        }
+      }
+    } catch {
+      return undefined;
+    }
+
+    if (totalMessages === 0) return undefined;
+
+    const percent =
+      lastTokens !== null && contextWindow && contextWindow > 0
+        ? Math.round((lastTokens / contextWindow) * 1000) / 10
+        : null;
+
+    return {
+      tokens: lastTokens,
+      contextWindow,
+      percent,
+      totalInput,
+      totalOutput,
+      totalMessages,
+      compacting: false,
+      updatedAt,
+    };
   }
 
   readContainerCrontab(agentId: string): Array<{ schedule: string; command: string; raw: string }> {

@@ -24,7 +24,7 @@ import {
   upsertWorkingState,
 } from "./brain.ts";
 import { matchesCron } from "./cron.ts";
-import { detectHostTimezone, getContainerState, getDockerStatus, getGroupVolumeName, removeGroupVolume } from "./docker.ts";
+import { detectHostTimezone, getContainerResources, getContainerState, getDockerStatus, getGroupVolumeName, removeGroupVolume } from "./docker.ts";
 import { GroupRuntimeManager } from "./group-runtime.ts";
 import { PiRuntimeManager, resolvePiBinary } from "./pi-runtime.ts";
 import { Store } from "./store.ts";
@@ -2410,6 +2410,16 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             context: runtime.getContextStats(agentId),
             crons: store.listCrons(agentId),
             tasks: store.listTasks(agentId),
+          });
+          return;
+        }
+
+        if (sub === "resources" && method === "GET") {
+          const container =
+            agent.runtime === "docker" ? await getContainerResources(agentId) : null;
+          sendJson(res, 200, {
+            runtime: agent.runtime,
+            container,
           });
           return;
         }
