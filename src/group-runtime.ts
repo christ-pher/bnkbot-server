@@ -92,18 +92,21 @@ interface ActiveGroupRun {
 export class GroupRuntimeManager {
   private readonly runs = new Map<string, ActiveGroupRun>();
   private readonly store: Store;
+  private readonly usage?: (thread:string,tokens:number)=>void;
   private readonly emit: (event: ServerEvent) => void;
   private readonly getInternalUrl: (forDocker: boolean) => string;
   private readonly getAgentToken: (agentId: string) => string;
 
   constructor(opts: {
     store: Store;
+    usage?: (thread:string,tokens:number)=>void;
     emit: (event: ServerEvent) => void;
     getInternalUrl: (forDocker: boolean) => string;
     getAgentToken: (agentId: string) => string;
   }) {
     this.store = opts.store;
     this.emit = opts.emit;
+    this.usage = opts.usage;
     this.getInternalUrl = opts.getInternalUrl;
     this.getAgentToken = opts.getAgentToken;
   }
@@ -565,7 +568,8 @@ export class GroupRuntimeManager {
       const toolsUsed = new Set<string>();
       let stderrBuf = "";
 
-      const finish = (finalText: string) => {
+      let failed = false;
+      const finish = (finalText: string, failure = false) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
@@ -575,7 +579,7 @@ export class GroupRuntimeManager {
         } catch {
           // ignore
         }
-        this.emit({ type: "group_turn_done", groupId, agentId: agent.id });
+        this.emit({ type: "group_turn_done", groupId, agentId: agent.id, settled:true, failed: failed || failure });
         resolve({ replyText: finalText, toolsUsed: [...toolsUsed] });
       };
 
@@ -595,7 +599,7 @@ export class GroupRuntimeManager {
           this.store.appendGroupMessage(groupId, errMsg);
           this.emit({ type: "group_message_created", groupId, message: errMsg });
         }
-        finish("");
+        finish("", true);
       }, 5 * 60_000);
 
       const handleLine = (line: string) => {
@@ -696,6 +700,9 @@ export class GroupRuntimeManager {
         if (type === "message_end") {
           const msg = rec.message as Record<string, unknown> | undefined;
           if (msg?.role === "assistant") {
+            const usage = msg.usage as Record<string,number> | undefined;
+            if (usage) this.usage?.("group:"+groupId,usage.totalTokens ?? ((usage.input || 0)+(usage.output || 0)));
+            if(msg.errorMessage || msg.stopReason === "error") failed=true;
             if (!draft) draft = { text: "", thinking: "", tools: new Map() };
             const extracted = extractTextBlocks(msg.content);
             if (extracted.text) draft.text = extracted.text;
@@ -793,7 +800,7 @@ export class GroupRuntimeManager {
           this.store.appendGroupMessage(groupId, errMsg);
           this.emit({ type: "group_message_created", groupId, message: errMsg });
         }
-        finish("");
+        finish("", true);
       });
 
       child.on("exit", (code) => {
@@ -832,7 +839,7 @@ export class GroupRuntimeManager {
       try {
         child.stdin.write(JSON.stringify(rpcPrompt) + "\n");
       } catch (err) {
-        finish("");
+        finish("", true);
       }
     });
   }

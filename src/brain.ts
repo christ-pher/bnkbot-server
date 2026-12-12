@@ -133,6 +133,10 @@ export function openBrain(dbPath: string): DatabaseSync {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec(SCHEMA_SQL);
+  const cols = db.prepare("PRAGMA table_info(memories)").all();
+  for (const name of ["pinned","archived","last_used"]) {
+    if (!cols.some(c=>c.name===name)) db.exec("ALTER TABLE memories ADD COLUMN "+name+" INTEGER DEFAULT 0");
+  }
   dbCache.set(dbPath, db);
   return db;
 }
@@ -190,8 +194,8 @@ export function searchBrainFts(
       .prepare(
         `SELECT source_table, row_id, title, body, tags, bm25(brain_fts) AS rank
          FROM brain_fts
-         WHERE brain_fts MATCH ? AND source_table = ?
-         ORDER BY rank
+         WHERE (source_table != 'memories' OR row_id NOT IN (SELECT id FROM memories WHERE archived=1)) AND brain_fts MATCH ? AND source_table = ?
+         ORDER BY (source_table='memories' AND row_id IN (SELECT id FROM memories WHERE pinned=1)) DESC, rank
          LIMIT ?`
       )
       .all(fts, opts.table, limit) as unknown as BrainSearchHit[];
@@ -200,15 +204,15 @@ export function searchBrainFts(
       .prepare(
         `SELECT source_table, row_id, title, body, tags, bm25(brain_fts) AS rank
          FROM brain_fts
-         WHERE brain_fts MATCH ?
-         ORDER BY rank
+         WHERE (source_table != 'memories' OR row_id NOT IN (SELECT id FROM memories WHERE archived=1)) AND brain_fts MATCH ?
+         ORDER BY (source_table='memories' AND row_id IN (SELECT id FROM memories WHERE pinned=1)) DESC, rank
          LIMIT ?`
       )
       .all(fts, limit) as unknown as BrainSearchHit[];
   }
 
   // Increment recall_count on matched memories for frequency tracking
-  const bumpMem = db.prepare("UPDATE memories SET recall_count = recall_count + 1 WHERE id = ?");
+  const bumpMem = db.prepare("UPDATE memories SET recall_count = recall_count + 1, last_used=unixepoch() WHERE id = ?");
   const bumpLesson = db.prepare("UPDATE lessons SET applied_count = applied_count + 1 WHERE id = ?");
   for (const r of rows) {
     if (r.source_table === "memories") bumpMem.run(r.row_id);

@@ -1,3 +1,6 @@
+import {readJsonBody,sendJson} from "./http.ts";
+import {jobsApi} from "./jobs-api.ts";
+import { Operations } from "./operations.ts";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -42,7 +45,7 @@ import { CredentialVault, looksLikeOneTimeRequest, redactSecrets, type Credentia
 import { executeWebSearch, type WebSearchProvider } from "./web-search.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MB for base64 image attachments
+
 const MAX_PROXY_BODY_BYTES = 32 * 1024 * 1024; // 32 MB cap on /internal/v1 inference proxy
 
 function safeSecretEqual(a: string, b: string): boolean {
@@ -117,43 +120,6 @@ function getPiVersion(): string {
     }
     return "unavailable";
   }
-}
-
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    req.on("data", (chunk: Buffer) => {
-      total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
-        reject(new Error("Request body too large"));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => {
-      if (chunks.length === 0) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
-      } catch {
-        reject(new Error("Invalid JSON body"));
-      }
-    });
-    req.on("error", reject);
-  });
-}
-
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  res.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "x-content-type-options": "nosniff",
-    "x-frame-options": "DENY",
-    "access-control-allow-origin": "*",
-    "access-control-allow-headers": "content-type, authorization",
-    "access-control-allow-methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
-  });
-  res.end(JSON.stringify(payload));
 }
 
 const APNS_HEX_TOKEN_RE = /^[a-fA-F0-9]{64,200}$/;
@@ -406,6 +372,12 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       apiKey: proxySecret,
     }),
   });
+  const operations = new Operations(path.join(dataDir,"activity.sqlite"));
+  let activityError: string | undefined;
+  function track(operation:()=>void){
+    try { operation(); }
+    catch { activityError="Run logging unavailable. Check storage and restart the daemon."; }
+  }
   const vault = new CredentialVault(dataDir);
   const clients = new Set<WebSocket>();
   const runningCrons = new Set<string>();
@@ -437,6 +409,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     sender?: PushSenderMeta,
     threadId?: string
   ) => {
+    if (data.type !== "test" && typeof data.agentId === "string" && operations.muted(data.agentId)) {
+      return { delivered: 0, failed: 0, lastError: undefined };
+    }
     const res = await sendPushNotifications({
       tokens: store.getPushTokens(),
       title,
@@ -478,6 +453,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   };
 
   const broadcast = (event: ServerEvent) => {
+    track(()=>operations.observe(event,store));
     const serialized = JSON.stringify(event);
     for (const ws of clients) {
       if (ws.readyState === ws.OPEN) {
@@ -550,8 +526,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   }
 
   const runtime = new PiRuntimeManager({
+    journal:{
+      queue:(id,agentId,source)=>track(()=>operations.queue(id,agentId,source,store)),
+      finishQueued:(id,failed)=>track(()=>operations.finishQueued(id,failed))
+    },
     store,
     emit: broadcast,
+    usage: (thread,tokens)=>track(()=>operations.usage(thread,tokens)),
     hasConnectedClients: () => clients.size > 0 || store.getPushTokens().length > 0,
     getInternalUrl: (forDocker) =>
       forDocker
@@ -563,6 +544,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   const groupRuntime = new GroupRuntimeManager({
     store,
     emit: broadcast,
+    usage: (thread,tokens)=>track(()=>operations.usage(thread,tokens)),
     getInternalUrl: (forDocker) =>
       forDocker
         ? `http://host.docker.internal:${actualPort}`
@@ -681,7 +663,16 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     return false;
   }
 
-  async function discoverRemoteModels(includeProps = false): Promise<{
+  let cached: {key:string,until:number,value: ReturnType<typeof fetchModels>} | undefined;
+  function discoverRemoteModels(props=false) {
+    const cfg=store.getInferenceConfig();
+    const key=JSON.stringify([cfg.baseUrl,cfg.apiKey]);
+    if (!props && cached && cached.key===key && cached.until>Date.now()) return cached.value;
+    const value=fetchModels(props);
+    cached={key,until:Date.now()+10000,value};
+    return value;
+  }
+  async function fetchModels(includeProps = false): Promise<{
     reachable: boolean;
     liveModels: string[];
     liveModelDetails: Array<{ id: string; contextWindow?: number; maxTokens?: number }>;
@@ -983,22 +974,21 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         });
         return;
       }
-      const discovery = await discoverRemoteModels();
       sendJson(res, 200, {
         ok: true,
         service: "bnk-agentd",
         hostname: os.hostname(),
         piVersion,
-        docker: getDockerStatus(),
+        docker: dockerInfo,
+        activityError,
+        pushRelayConfigured:Boolean(pushRelayUrl),
         defaultRuntime,
         authRequired: Boolean(authToken),
         addresses: getNetworkAddresses(),
         port: actualPort,
         inference: {
           ...store.getPublicInferenceConfig(),
-          reachable: discovery.reachable,
-          liveModels: discovery.liveModels,
-          error: discovery.error,
+          status: "unchecked",
         },
         counts: {
           agents: store.listAgents().length,
@@ -1020,6 +1010,17 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     }
 
     try {
+      if(auth.role==="admin" && method==="GET"){
+        const awaiting = new Set<string>();
+        if(pathname==="/api/activity"){
+          for(const pending of pendingCredRequests.values())awaiting.add(pending.request.agentId);
+          for(const agent of store.listAgents())if(runtime.getPendingUiRequests(agent.id).length)awaiting.add(agent.id);
+        }
+        const result=operations.query(url,store,awaiting);
+        if(result) return sendJson(res,200,result);
+      }
+      if(auth.role==="admin" && method==="POST" && pathname==="/api/preferences")
+        return sendJson(res,200,operations.update(await readJsonBody(req),store));
       // --- VM Server Self-Update (admin only) ---
       if (pathname === "/api/server/update/status" && method === "GET") {
         sendJson(res, 200, {
@@ -2480,150 +2481,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
       }
 
-      // --- Crons ---
-      if (pathname === "/api/crons" && method === "GET") {
-        const agentId =
-          auth.role === "agent" ? auth.agentId : url.searchParams.get("agentId") || undefined;
-        sendJson(res, 200, { crons: store.listCrons(agentId) });
+      if (/^\/api\/(crons|tasks)(?:\/|$)/.test(pathname)) {
+        await jobsApi(req,res,url,auth,store,broadcast,executeCronJob,executeTask);
         return;
-      }
-
-      if (pathname === "/api/crons" && method === "POST") {
-        const body = await readJsonBody(req);
-        const agentId = typeof body.agentId === "string" ? body.agentId : "";
-        if (auth.role === "agent" && agentId !== auth.agentId) {
-          sendJson(res, 403, { error: "Scoped agent token can only create crons for itself" });
-          return;
-        }
-        const name = typeof body.name === "string" ? body.name.trim() : "";
-        const schedule = typeof body.schedule === "string" ? body.schedule.trim() : "";
-        const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-        if (!agentId || !store.getAgent(agentId)) {
-          sendJson(res, 400, { error: "Valid agentId is required" });
-          return;
-        }
-        if (!name || !schedule || !prompt) {
-          sendJson(res, 400, { error: "name, schedule, and prompt are required" });
-          return;
-        }
-        const cron = store.createCron({
-          agentId,
-          name,
-          schedule,
-          prompt,
-          enabled: typeof body.enabled === "boolean" ? body.enabled : true,
-        });
-        broadcast({ type: "cron_updated", cron });
-        sendJson(res, 201, { cron });
-        return;
-      }
-
-      const cronMatch = pathname.match(/^\/api\/crons\/([^/]+)(?:\/([^/]+))?$/);
-      if (cronMatch) {
-        const cronId = decodeURIComponent(cronMatch[1]);
-        const sub = cronMatch[2];
-        if (!store.getCron(cronId)) {
-          sendJson(res, 404, { error: "Cron job not found" });
-          return;
-        }
-        if (!sub && method === "PATCH") {
-          const body = await readJsonBody(req);
-          const cron = store.updateCron(cronId, {
-            ...(typeof body.name === "string" ? { name: body.name } : {}),
-            ...(typeof body.schedule === "string" ? { schedule: body.schedule } : {}),
-            ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
-            ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
-            ...(typeof body.agentId === "string" && auth.role === "admin"
-              ? { agentId: body.agentId }
-              : {}),
-          });
-          if (cron) broadcast({ type: "cron_updated", cron });
-          sendJson(res, 200, { cron });
-          return;
-        }
-        if (!sub && method === "DELETE") {
-          store.deleteCron(cronId);
-          broadcast({ type: "cron_deleted", cronId });
-          sendJson(res, 200, { deleted: true });
-          return;
-        }
-        if (sub === "run" && method === "POST") {
-          void executeCronJob(cronId);
-          sendJson(res, 202, { started: true });
-          return;
-        }
-      }
-
-      // --- Tasks ---
-      if (pathname === "/api/tasks" && method === "GET") {
-        const agentId =
-          auth.role === "agent" ? auth.agentId : url.searchParams.get("agentId") || undefined;
-        sendJson(res, 200, { tasks: store.listTasks(agentId) });
-        return;
-      }
-
-      if (pathname === "/api/tasks" && method === "POST") {
-        const body = await readJsonBody(req);
-        const agentId = typeof body.agentId === "string" ? body.agentId : "";
-        if (auth.role === "agent" && agentId !== auth.agentId) {
-          sendJson(res, 403, { error: "Scoped agent token can only create tasks for itself" });
-          return;
-        }
-        const title = typeof body.title === "string" ? body.title.trim() : "";
-        const prompt = typeof body.prompt === "string" ? body.prompt.trim() : title;
-        if (!agentId || !store.getAgent(agentId)) {
-          sendJson(res, 400, { error: "Valid agentId is required" });
-          return;
-        }
-        if (!title) {
-          sendJson(res, 400, { error: "Task title is required" });
-          return;
-        }
-        const task = store.createTask({ agentId, title, prompt });
-        broadcast({ type: "task_updated", task });
-        if (body.runNow === true) {
-          void executeTask(task.id);
-        }
-        sendJson(res, 201, { task });
-        return;
-      }
-
-      const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/([^/]+))?$/);
-      if (taskMatch) {
-        const taskId = decodeURIComponent(taskMatch[1]);
-        const sub = taskMatch[2];
-        if (!store.getTask(taskId)) {
-          sendJson(res, 404, { error: "Task not found" });
-          return;
-        }
-        if (!sub && method === "PATCH") {
-          const body = await readJsonBody(req);
-          const task = store.updateTask(taskId, {
-            ...(typeof body.title === "string" ? { title: body.title } : {}),
-            ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
-            ...(body.status === "pending" ||
-            body.status === "running" ||
-            body.status === "done" ||
-            body.status === "failed"
-              ? { status: body.status }
-              : {}),
-            ...(typeof body.result === "string" ? { result: body.result } : {}),
-          });
-          if (task) broadcast({ type: "task_updated", task });
-          sendJson(res, 200, { task });
-          return;
-        }
-        if (!sub && method === "DELETE") {
-          store.deleteTask(taskId);
-          broadcast({ type: "task_deleted", taskId });
-          sendJson(res, 200, { deleted: true });
-          return;
-        }
-        if (sub === "run" && method === "POST") {
-          void executeTask(taskId);
-          sendJson(res, 202, { started: true });
-          return;
-        }
       }
 
       // --- Apple Shortcuts / Action Button Prompt Endpoint ---
@@ -2636,10 +2496,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
         const query = typeof body.agent === "string" ? body.agent.trim().toLowerCase() : "";
         const allAgents = store.listAgents();
-        const target =
-          (query
-            ? allAgents.find((a) => a.id.toLowerCase() === query || a.name.toLowerCase() === query)
-            : allAgents[0]) || allAgents[0];
+        const names=allAgents.filter(a=>a.name.toLowerCase()===query);
+        const target=query ? allAgents.find(a=>a.id.toLowerCase()===query) ?? (names.length===1 ? names[0] : undefined) : allAgents[0];
         if (!target) {
           sendJson(res, 404, { error: "No agent available" });
           return;
@@ -3052,7 +2910,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   let lastTickMinute = "";
 
   const runCronTick = (now: Date = new Date()): Promise<void>[] => {
-    const key = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
+    const key = String(Math.floor(now.getTime()/60000));
     if (key === lastTickMinute) return [];
     lastTickMinute = key;
 
@@ -3118,6 +2976,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       groupRuntime.shutdownAll();
       await runtime.stopAll();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      operations.db.close();
     },
   };
 }

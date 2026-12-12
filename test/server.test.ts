@@ -407,7 +407,7 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
     fs.rmSync(crontabPath, { force: true });
 
     // If local inference server is live, test an end-to-end Pi RPC streaming chat + cron tick + overlap serialization!
-    if (health.inference.reachable) {
+    if (((await (await fetch(base+"/api/models", {headers})).json()) as {reachable:boolean}).reachable) {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=test-secret`);
       await new Promise<void>((resolve, reject) => {
         ws.once("open", () => resolve());

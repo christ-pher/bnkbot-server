@@ -176,7 +176,7 @@ export interface PendingUiRequest {
 }
 
 export type ServerEvent =
-  | { type: "agent_status"; agentId: string; isStreaming: boolean; statusText?: string }
+  | { type: "agent_status"; agentId: string; isStreaming: boolean; source?: string; statusText?: string }
   | { type: "context_updated"; agentId: string; context: ContextStats }
   | { type: "message_created"; agentId: string; message: ChatMessage }
   | { type: "text_delta"; agentId: string; delta: string }
@@ -188,6 +188,7 @@ export type ServerEvent =
   | {
       type: "run_settled";
       agentId: string;
+      failed?: boolean;
       aborted: boolean;
       source?: "chat" | "cron" | "task" | "wake";
       finalText?: string;
@@ -211,5 +212,5 @@ export type ServerEvent =
   | { type: "group_tool_start"; groupId: string; agentId: string; agentName: string; agentColor: string; toolCall: ToolCallItem }
   | { type: "group_tool_update"; groupId: string; agentId: string; toolCallId: string; output: string }
   | { type: "group_tool_end"; groupId: string; agentId: string; toolCallId: string; output: string; isError: boolean; durationMs?: number }
-  | { type: "group_turn_done"; groupId: string; agentId: string }
+  | { type: "group_turn_done"; settled?: boolean; failed?: boolean; groupId: string; agentId: string }
   | { type: "error"; agentId?: string; message: string };

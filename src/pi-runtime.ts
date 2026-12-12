@@ -1,3 +1,5 @@
+import {isSilentCronReply,LfLineSplitter,extractTextBlocks,extractToolText} from "./pi-protocol.ts";
+export {isSilentCronReply,LfLineSplitter} from "./pi-protocol.ts";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -55,44 +57,6 @@ export function resolvePiBinary(): string {
  * Splits a UTF-8 stream strictly on LF (\n), stripping an optional preceding CR (\r).
  * Does not split on Unicode U+2028/U+2029 as required by Pi's RPC framing spec.
  */
-export function isSilentCronReply(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  const clean = trimmed.replace(/^[`"'*_\s]+|[`"'*_\s]+$/g, "");
-  if (/^\[?(?:SILENT|NO_REPLY|HEARTBEAT_OK|PASS)\]?$/i.test(clean)) return true;
-  // Also treat messages that narrate briefly and end with an explicit bracketed sentinel
-  // (e.g. "Reviewed pending changes — below threshold.\n\n[SILENT]") or a standalone final
-  // HEARTBEAT_OK / NO_REPLY line as silent, without false-matching normal English words.
-  if (/(?:^|\s)\[(?:SILENT|NO_REPLY|HEARTBEAT_OK|PASS)\][.!?\s`"'*_]*$/i.test(trimmed)) return true;
-  if (/(?:^|\n)\s*[`"'*_]*(?:HEARTBEAT_OK|NO_REPLY)[`"'*_]*[.!?]?\s*$/i.test(trimmed)) return true;
-  return false;
-}
-
-export class LfLineSplitter {
-  private buffer = "";
-
-  push(chunk: string): string[] {
-    this.buffer += chunk;
-    const lines: string[] = [];
-    let nl = this.buffer.indexOf("\n");
-    while (nl !== -1) {
-      let line = this.buffer.slice(0, nl);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      if (line.length > 0) lines.push(line);
-      this.buffer = this.buffer.slice(nl + 1);
-      nl = this.buffer.indexOf("\n");
-    }
-    return lines;
-  }
-
-  flush(): string[] {
-    if (!this.buffer) return [];
-    const rest = this.buffer.endsWith("\r") ? this.buffer.slice(0, -1) : this.buffer;
-    this.buffer = "";
-    return rest ? [rest] : [];
-  }
-}
-
 interface PendingRpc {
   resolve: (data: unknown) => void;
   reject: (err: Error) => void;
@@ -109,42 +73,6 @@ interface TurnDraft {
 interface RunWaiter {
   resolve: (output: string) => void;
   reject: (err: Error) => void;
-}
-
-function extractTextBlocks(content: unknown): { text: string; thinking: string } {
-  if (typeof content === "string") return { text: content, thinking: "" };
-  if (!Array.isArray(content)) return { text: "", thinking: "" };
-  const textParts: string[] = [];
-  const thinkingParts: string[] = [];
-  for (const block of content) {
-    if (!block || typeof block !== "object") continue;
-    const b = block as Record<string, unknown>;
-    if (b.type === "text" && typeof b.text === "string") {
-      textParts.push(b.text);
-    } else if (b.type === "thinking" && typeof b.thinking === "string") {
-      thinkingParts.push(b.thinking);
-    }
-  }
-  return { text: textParts.join(""), thinking: thinkingParts.join("") };
-}
-
-function extractToolText(result: unknown): string {
-  if (!result || typeof result !== "object") return "";
-  const r = result as Record<string, unknown>;
-  if (Array.isArray(r.content)) {
-    return r.content
-      .map((c) => {
-        if (c && typeof c === "object" && (c as Record<string, unknown>).type === "text") {
-          return String((c as Record<string, unknown>).text ?? "");
-        }
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n")
-      .slice(0, 6000);
-  }
-  if (typeof r.text === "string") return r.text.slice(0, 6000);
-  return "";
 }
 
 function shellSingleQuote(value: string): string {
@@ -308,6 +236,7 @@ class AgentProcess {
   contextStats?: ContextStats;
 
   private readonly store: Store;
+  private readonly usage?: (thread:string,tokens:number)=>void;
   private readonly emit: (event: ServerEvent) => void;
   private readonly hasConnectedClients: () => boolean;
   private readonly getInternalUrl: (forDocker: boolean) => string;
@@ -316,6 +245,7 @@ class AgentProcess {
   constructor(opts: {
     agentId: string;
     store: Store;
+    usage?: (thread:string,tokens:number)=>void;
     emit: (event: ServerEvent) => void;
     hasConnectedClients: () => boolean;
     getInternalUrl: (forDocker: boolean) => string;
@@ -324,6 +254,7 @@ class AgentProcess {
     this.agentId = opts.agentId;
     this.store = opts.store;
     this.emit = opts.emit;
+    this.usage = opts.usage;
     this.hasConnectedClients = opts.hasConnectedClients;
     this.getInternalUrl = opts.getInternalUrl;
     this.authToken = opts.authToken;
@@ -570,7 +501,7 @@ class AgentProcess {
       this.runOutputs = [];
       this.runTools.clear();
       this.runError = null;
-      this.emit({ type: "agent_status", agentId: this.agentId, isStreaming: true });
+      this.emit({ type: "agent_status", agentId: this.agentId, isStreaming: true, source: this.currentSource });
       return;
     }
 
@@ -805,7 +736,7 @@ class AgentProcess {
         type: "run_settled",
         agentId: this.agentId,
         aborted,
-        source: settledSource,
+        source: settledSource, failed: Boolean(this.runError),
         ...(finalText ? { finalText } : {}),
       });
 
@@ -1131,6 +1062,7 @@ class AgentProcess {
         ? usage.totalTokens
         : inp + out + cacheRead + cacheWrite;
     if (totalTokens <= 0) return false;
+    this.usage?.("agent:"+this.agentId,totalTokens);
 
     const prev = this.contextStats ?? this.store.getSavedContextStats(this.agentId);
     let contextWindow = prev?.contextWindow ?? null;
@@ -1407,9 +1339,15 @@ class AgentProcess {
   }
 }
 
+interface QueueJournal {
+  queue:(id:string,agentId:string,source:string)=>void;
+  finishQueued:(id:string,failed:boolean)=>void;
+}
 export class PiRuntimeManager {
+  private readonly journal?: QueueJournal;
   private processes = new Map<string, AgentProcess>();
   private readonly store: Store;
+  private readonly usage?: (thread:string,tokens:number)=>void;
   private readonly emit: (event: ServerEvent) => void;
   private readonly hasConnectedClients: () => boolean;
   private readonly getInternalUrl: (forDocker: boolean) => string;
@@ -1417,13 +1355,17 @@ export class PiRuntimeManager {
 
   constructor(opts: {
     store: Store;
+    journal?:QueueJournal;
+    usage?: (thread:string,tokens:number)=>void;
     emit: (event: ServerEvent) => void;
     hasConnectedClients: () => boolean;
     getInternalUrl: (forDocker: boolean) => string;
     getAgentToken: (agentId: string) => string;
   }) {
     this.store = opts.store;
+    this.journal=opts.journal;
     this.emit = opts.emit;
+    this.usage = opts.usage;
     this.hasConnectedClients = opts.hasConnectedClients;
     this.getInternalUrl = opts.getInternalUrl;
     this.getAgentToken = opts.getAgentToken;
@@ -1435,7 +1377,7 @@ export class PiRuntimeManager {
       proc = new AgentProcess({
         agentId,
         store: this.store,
-        emit: this.emit,
+        emit: this.emit, usage: this.usage,
         hasConnectedClients: this.hasConnectedClients,
         getInternalUrl: this.getInternalUrl,
         authToken: this.getAgentToken(agentId),
@@ -1535,8 +1477,17 @@ export class PiRuntimeManager {
     return this.getOrCreate(agentId).prompt({ ...opts, source: "chat" });
   }
 
-  promptAndWait(agentId: string, opts: { message: string; source: "cron" | "task" | "wake"; timeoutMs?: number }) {
-    return this.getOrCreate(agentId).promptAndWait(opts);
+  async promptAndWait(agentId: string, opts: { message: string; source: "cron" | "task" | "wake"; timeoutMs?: number }) {
+    const id=crypto.randomUUID();
+    this.journal?.queue(id,agentId,opts.source);
+    try {
+      const result=await this.getOrCreate(agentId).promptAndWait(opts);
+      this.journal?.finishQueued(id,false);
+      return result;
+    }catch(error){
+      this.journal?.finishQueued(id,true);
+      throw error;
+    }
   }
 
   syncWakeHelpers(agentId?: string): void {

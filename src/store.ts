@@ -1,3 +1,5 @@
+import { readJson, writeJsonAtomic } from "./persistence.ts";
+import { detectHostTimezone } from "./docker.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -62,28 +64,6 @@ interface PiModelsFile {
       models?: ModelConfig[];
     }
   >;
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", mode ? { encoding: "utf8", mode } : "utf8");
-  fs.renameSync(tmp, filePath);
-  if (mode) {
-    try {
-      fs.chmodSync(filePath, mode);
-    } catch {
-      // ignore on platforms without POSIX chmod
-    }
-  }
-}
-
-function readJson<T>(filePath: string, fallback: T): T {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
-  } catch {
-    return fallback;
-  }
 }
 
 function slugId(prefix: string, name: string): string {
@@ -1025,7 +1005,7 @@ export class Store {
     // Recompute nextRunAt on boot for enabled crons
     for (const cron of this.crons) {
       try {
-        cron.nextRunAt = cron.enabled ? computeNextRun(cron.schedule) : null;
+        cron.nextRunAt = cron.enabled ? this.nextRun(cron.schedule) : null;
       } catch {
         cron.nextRunAt = null;
       }
@@ -1419,7 +1399,12 @@ export class Store {
       notes: patch.notes !== undefined ? patch.notes.trim() : this.profile.notes,
       updatedAt: new Date().toISOString(),
     };
+    const changed = this.profile.timezone !== next.timezone;
     this.profile = next;
+    if (changed) {
+      for (const cron of this.crons) cron.nextRunAt = cron.enabled ? this.nextRun(cron.schedule) : null;
+      this.saveCrons();
+    }
     writeJsonAtomic(this.file("profile.json"), this.profile);
     for (const agent of this.agents) {
       this.syncAgentsMd(agent);
@@ -2232,7 +2217,7 @@ export class Store {
     prompt: string;
     enabled?: boolean;
   }): CronJob {
-    const nextRunAt = computeNextRun(input.schedule);
+    const nextRunAt = this.nextRun(input.schedule);
     const enabled = input.enabled ?? true;
     const cron: CronJob = {
       id: slugId("cron", input.name),
@@ -2257,7 +2242,7 @@ export class Store {
     const idx = this.crons.findIndex((c) => c.id === id);
     if (idx === -1) return undefined;
     const merged: CronJob = { ...this.crons[idx], ...patch };
-    const next = computeNextRun(merged.schedule);
+    const next = this.nextRun(merged.schedule);
     merged.nextRunAt = merged.enabled ? next : null;
     this.crons[idx] = merged;
     this.saveCrons();
@@ -2275,7 +2260,7 @@ export class Store {
     cron.lastOutput = run.output.slice(0, 2000);
     cron.history = [run, ...cron.history].slice(0, 20);
     try {
-      cron.nextRunAt = cron.enabled ? computeNextRun(cron.schedule) : null;
+      cron.nextRunAt = cron.enabled ? this.nextRun(cron.schedule) : null;
     } catch {
       cron.nextRunAt = null;
     }
@@ -2289,6 +2274,10 @@ export class Store {
     this.crons.splice(idx, 1);
     this.saveCrons();
     return true;
+  }
+
+  private nextRun(schedule: string) {
+    return computeNextRun(schedule, new Date(), detectHostTimezone({ preferred: this.profile.timezone }));
   }
 
   private saveCrons(): void {

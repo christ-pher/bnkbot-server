@@ -7,7 +7,7 @@
     "start": "node src/index.ts",
     "dev": "node --watch src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/server.test.ts"
+    "test": "node --test test/*.test.ts"
   },
   "dependencies": {
     "ws": "^8.18.3"

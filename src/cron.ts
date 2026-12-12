@@ -13,6 +13,7 @@ function parseField(field: string, min: number, max: number, wrapSeven = false):
   for (const part of field.split(",")) {
     const trimmed = part.trim();
     if (!trimmed) throw new Error(`Empty cron segment in "${field}"`);
+    if (!/^(?:\*|\d+(?:-\d+)?)(?:\/\d+)?$/.test(trimmed)) throw new Error("Invalid cron field " + field);
     const [rangePart, stepStr] = trimmed.split("/");
     const step = stepStr !== undefined ? Number.parseInt(stepStr, 10) : 1;
     if (!Number.isInteger(step) || step <= 0) {
@@ -73,7 +74,12 @@ const WEEKDAY_MAP: Record<string, number> = {
   Sat: 6,
 };
 
-function datePartsInZone(date: Date, timeZone?: string): {
+let formatter: Intl.DateTimeFormat | undefined;
+let zone: string | undefined;
+function datePartsInZone(
+  date: Date,
+  timeZone?: string,
+): {
   minute: number;
   hour: number;
   day: number;
@@ -89,15 +95,18 @@ function datePartsInZone(date: Date, timeZone?: string): {
       dow: date.getDay(),
     };
   }
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    weekday: "short",
-    month: "numeric",
-    day: "numeric",
-    hour: "numeric",
-    minute: "numeric",
-  }).formatToParts(date);
+  if (!formatter || zone !== timeZone)
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      weekday: "short",
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "numeric",
+    });
+  zone = timeZone;
+  const parts = formatter.formatToParts(date);
   const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
   return {
     minute: Number.parseInt(get("minute"), 10),
@@ -111,8 +120,10 @@ function datePartsInZone(date: Date, timeZone?: string): {
 export function matchesCron(expr: string, date: Date, timeZone?: string): boolean {
   const c = parseCron(expr);
   const p = datePartsInZone(date, timeZone);
-  if (!c.minute.has(p.minute)) return false;
-  if (!c.hour.has(p.hour)) return false;
+  return c.minute.has(p.minute) && c.hour.has(p.hour) && matchesDay(c, p);
+}
+
+function matchesDay(c: ParsedCron, p: ReturnType<typeof datePartsInZone>) {
   if (!c.month.has(p.month)) return false;
 
   const domMatch = c.dayOfMonth.has(p.day);
@@ -124,19 +135,22 @@ export function matchesCron(expr: string, date: Date, timeZone?: string): boolea
   return domMatch || dowMatch;
 }
 
-export function computeNextRun(expr: string, from = new Date()): string | null {
-  parseCron(expr);
-  const cursor = new Date(from.getTime());
-  cursor.setSeconds(0, 0);
-  cursor.setMinutes(cursor.getMinutes() + 1);
-
-  // Search up to 1 year of minutes (~525,600 iterations max, fast in practice).
-  const limit = 366 * 24 * 60;
-  for (let i = 0; i < limit; i++) {
-    if (matchesCron(expr, cursor)) {
-      return cursor.toISOString();
+export function computeNextRun(expr: string, from = new Date(), timeZone?: string): string | null {
+  const c = parseCron(expr);
+  const minute = 60_000;
+  const end = from.getTime() + 8 * 366 * 1440 * minute;
+  // Advance in real time so both occurrences of a repeated local minute are eligible.
+  for (let t = Math.floor(from.getTime() / minute) * minute + minute; t <= end; ) {
+    const p = datePartsInZone(new Date(t), timeZone);
+    if (!matchesDay(c, p) && p.hour < 20) {
+      t += (20 - p.hour) * 60 * minute;
+    } else if (matchesDay(c, p) && c.hour.has(p.hour)) {
+      if (c.minute.has(p.minute)) return new Date(t).toISOString();
+      t += minute;
+    } else {
+      // Recheck on half-hour boundaries, including half-hour DST changes.
+      t += (30 - (p.minute % 30)) * minute;
     }
-    cursor.setMinutes(cursor.getMinutes() + 1);
   }
   return null;
 }
