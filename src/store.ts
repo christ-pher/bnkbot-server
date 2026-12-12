@@ -493,7 +493,9 @@ export default function (pi: ExtensionAPI) {
       const name = safeName(params.name);
       const skillFile = path.join(skillsDir, name, "SKILL.md");
 
-      const managed=/^(bnk|shared)-/.test(name);
+      const manifest = path.join(skillsDir, ".managed.json");
+      const managed = fs.existsSync(manifest) &&
+        Object.hasOwn(JSON.parse(fs.readFileSync(manifest, "utf8")), name);
       const archive=path.join(skillsDir,".revisions",name);
       for(const dir of [path.dirname(archive),archive]){
         if(fs.existsSync(dir)&&!fs.lstatSync(dir).isDirectory())throw Error("Invalid skill archive");
