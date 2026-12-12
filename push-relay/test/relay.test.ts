@@ -101,6 +101,7 @@ test("relay enforces auth, token validation, payload sanitization, 410 unregiste
           members: [
             { name: "Boonk", color: "#0A84FF" },
             { name: "Ops", color: "invalid-color" },
+            { name: "Research assistant for infrastructure and networks", color: "#ABCDEF" },
           ],
         },
       }),
@@ -114,8 +115,9 @@ test("relay enforces auth, token validation, payload sanitization, 410 unregiste
       color: "#5E5CE6",
       isGroup: true,
       members: [
-        { name: "Boonk", color: "#0A84FF" },
-        { name: "Ops", color: "#0A84FF" },
+        { name: "Boonk", color: "#0A84FF", avatarSeed: 400726324 },
+        { name: "Ops", color: "#0A84FF", avatarSeed: 3089275291 },
+        { name: "Research assistant for infrastructure an", color: "#ABCDEF", avatarSeed: 280305922 },
       ],
     });
 

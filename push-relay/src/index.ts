@@ -127,6 +127,14 @@ function sanitizeData(raw: unknown): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+// Same UTF-16 FNV-1a input as AgentAvatar. Hash before shortening the display name.
+function avatarSeed(name: string) {
+  const key = name.trim().toLowerCase() || "bnk-bot";
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
+  return (hash >>> 0) || 0x9e3779b9;
+}
+
 function sanitizeSender(raw: unknown): ApnsSenderMeta | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
@@ -134,7 +142,7 @@ function sanitizeSender(raw: unknown): ApnsSenderMeta | undefined {
   const color = typeof rec.color === "string" && HEX_COLOR_RE.test(rec.color.trim()) ? rec.color.trim() : "#0A84FF";
   if (!name) return undefined;
   const isGroup = rec.isGroup === true;
-  let members: Array<{ name: string; color: string }> | undefined;
+  let members: ApnsSenderMeta["members"];
   if (Array.isArray(rec.members)) {
     const cleaned = rec.members
       .slice(0, 3)
@@ -144,9 +152,9 @@ function sanitizeSender(raw: unknown): ApnsSenderMeta | undefined {
         const mName = typeof mr.name === "string" ? mr.name.trim().slice(0, 40) : "";
         const mColor =
           typeof mr.color === "string" && HEX_COLOR_RE.test(mr.color.trim()) ? mr.color.trim() : "#0A84FF";
-        return mName ? { name: mName, color: mColor } : null;
+        return mName ? { name: mName, color: mColor, avatarSeed: avatarSeed(String(mr.name)) } : null;
       })
-      .filter((x): x is { name: string; color: string } => Boolean(x));
+      .filter((x) => x !== null);
     if (cleaned.length > 0) members = cleaned;
   }
   return { name, color, ...(isGroup ? { isGroup: true } : {}), ...(members ? { members } : {}) };

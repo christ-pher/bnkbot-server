@@ -12,6 +12,7 @@ export interface ApnsConfig {
 }
 
 export interface ApnsSenderMember {
+  avatarSeed?: number;
   name: string;
   color: string;
 }
