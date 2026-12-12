@@ -1722,6 +1722,14 @@ test("bnk_browser Pi extension executes open, forms, batch, select, and vision l
     assert.equal(receivedReqs.at(-1)?.session,initial || "default");
     assert.deepEqual(receivedReqs.at(-1)?.argv,["result","step-7"]);
 
+    const parserInput = {
+      file: "/workspace/capture.html", target: "li", emptySelector: ".empty",
+      fields: [{ name: "link", selector: "a", attribute: "href" }],
+    };
+    await tool.execute("parse-1", { action: "parse_html", ...parserInput });
+    assert.deepEqual(receivedReqs.at(-1)?.argv, ["parse_html"]);
+    assert.deepEqual(receivedReqs.at(-1)?.params, parserInput);
+
     // 4. humanDrag unit verification: down -> stepped moves -> final exact coord -> up (and release on error)
     const browserLibPath = path.resolve(import.meta.dirname, "../docker/browser-lib.mjs");
     const browserLib = (await import(browserLibPath)) as {

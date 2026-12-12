@@ -130,6 +130,24 @@ echo '<title>Local report</title><p>local ok</p>' > /workspace/report.html
 out=$(bnk-browse open file:///workspace/report.html 2>&1);           expect "file:// inside workspace allowed" "local ok" "$out"
 out=$(bnk-browse open "javascript:alert(1)" 2>&1);                   expect "other schemes blocked" "unsupported URL scheme" "$out"
 
+# Saved responses parse independently of the active page or its scripts.
+echo '<!DOCTYPE html><li><a href="/example">One</a></li><li><a href="/other">Two</a></li>' >/workspace/cards.html
+fields='[{"name":"link","selector":"a","attribute":"href"}]'
+out=$(bnk-browse parse_html cards.html li "$fields" --json 2>&1)
+expect "fragment parser returns both bare cards" '"matched": 2' "$out"
+out=$(bnk-browse parse_html cards.html article "$fields" 2>&1)
+expect "missing rows raise an anomaly" "Parse anomaly" "$out"
+
+# A re-render replaces a button. Only the newly confirmed ref may be clicked.
+echo '<textarea oninput="button.replaceWith(button.cloneNode(true))"></textarea><button id="button" onclick="document.title=123">Search</button>' >/workspace/ref-change.html
+bnk-browse open file:///workspace/ref-change.html >/dev/null
+old=$(ref 'button "Search"')
+bnk-browse fill "$(ref textbox)" test >/dev/null
+out=$(bnk-browse click "$old" --timeout 2000 2>&1)
+expect "stale button stops before click" "Click was not sent" "$out"
+out=$(bnk-browse click "$(ref 'button "Search"')" 2>&1)
+expect "fresh button reference works" '"123"' "$out"
+
 if [[ "${1:-}" != "--general" ]]; then
 out=$(bnk-browse open "$BASE/challenge.html" --no-snapshot 2>&1)
 expect "challenge fixture detected" "possible bot challenge / access block (cloudflare)" "$out"

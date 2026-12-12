@@ -54,6 +54,9 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends cron procps \
   && rm -rf /var/lib/apt/lists/*
 
+COPY docker/parser/package*.json /usr/local/lib/bnk-browser/parser/
+RUN npm ci --prefix /usr/local/lib/bnk-browser/parser --omit=dev --ignore-scripts --no-audit --no-fund
+COPY docker/parser/index.mjs /usr/local/lib/bnk-browser/parser/
 COPY docker/stealth.mjs /usr/local/lib/bnk-browser/stealth.mjs
 COPY docker/browser-lib.mjs /usr/local/lib/bnk-browser/browser-lib.mjs
 COPY docker/command-queue.mjs docker/browser-tools.mjs /usr/local/lib/bnk-browser/

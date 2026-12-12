@@ -1,0 +1,12 @@
+{
+  "name": "bnk-html-parser",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "cheerio": "1.2.0"
+  },
+  "scripts": {
+    "test": "node --test index.test.mjs"
+  }
+}

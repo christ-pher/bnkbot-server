@@ -402,12 +402,21 @@ Reading (current page, or pass a URL to read it in a throwaway tab):
   markdown|scrape [url] [--max-chars 12000] [--offset N] [--wait-for "<css>"] [--scroll N] [--full] [--json]
   text [url] [--max-chars 8000] [--offset N]
   map [url] [--limit 100] [--filter "<substr>"] [--all-origins]
+  parse_html <workspace.html> <row-selector> <fields-json> [--empty-selector <css>]
   eval [url] "<js>"          runs in the page; supports await and multi-statement bodies (use return)
 
 Housekeeping:
   handoff | session_list | session_close | history | result <id> | cancel <id>
   status | stop | doctor [url] | reset-profile | run <script.mjs>
 Global: --session <name> (shared login by default, isolated-<name> for a separate profile), --json (structured output)`;
+
+// A ref identifies one DOM node. Never redirect a click to a replacement node.
+async function clickTarget(page, target, opts) {
+  const locator = lib.resolveTarget(page, target);
+  if (lib.isRef(target) && await locator.count() !== 1)
+    throw Error("Stale aria-ref " + target + ". Click was not sent. Choose the target from the latest snapshot.");
+  return lib.humanClick(page, locator, opts);
+}
 
 async function handle(req) {
   const { pos, flags } = parseArgs(req.argv || []);
@@ -440,6 +449,15 @@ async function handle(req) {
     case undefined:
     case "help":
       return { text: HELP };
+
+    case "parse_html": {
+      const { parseFile } = await import("./parser/index.mjs");
+      return result(parseFile(params.file ?? pos[0], {
+        target: params.target ?? pos[1],
+        fields: params.fields ?? JSON.parse(pos[2] || "[]"),
+        emptySelector: params.emptySelector ?? flags["empty-selector"],
+      }));
+    }
 
     case "session_list":
     case "status": {
@@ -571,7 +589,7 @@ async function handle(req) {
               await lib.clickAt(p, x, y, opts);
               log.push(`✓ ${i + 1}. click @ ${x},${y}`);
             } else {
-              await lib.humanClick(p, lib.resolveTarget(p, step.target), opts);
+              await clickTarget(p, step.target, opts);
               log.push(`✓ ${i + 1}. click ${step.target}`);
             }
           } else if (act === "drag") {
@@ -709,7 +727,7 @@ async function handle(req) {
         await lib.clickAt(p, x, y, opts);
         return afterAction(p, sessionName, flags, `ok: clicked at ${x},${y}`);
       }
-      await lib.humanClick(p, lib.resolveTarget(p, pos[0]), opts);
+      await clickTarget(p, pos[0], opts);
       return afterAction(p, sessionName, flags, `ok: clicked ${pos[0]}`);
     }
 

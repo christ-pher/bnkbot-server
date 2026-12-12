@@ -579,6 +579,7 @@ export default function (pi: ExtensionAPI) {
         Type.Literal("download_wait"),
         Type.Literal("extract_table"),
         Type.Literal("extract_schema"),
+        Type.Literal("parse_html"),
         Type.Literal("snapshot_diff"),
         Type.Literal("history"),
         Type.Literal("result"),
@@ -593,7 +594,8 @@ export default function (pi: ExtensionAPI) {
       id: Type.Optional(Type.String({description:"Prior command ID for result/cancel or download ID for download_wait"})),
       step: Type.Optional(Type.String({description:"Short non-sensitive checkpoint label"})),
       conditions: Type.Optional(Type.Array(Type.Object({textVisible:Type.Optional(Type.String()),urlContains:Type.Optional(Type.String()),target:Type.Optional(Type.String())}))),
-      fields: Type.Optional(Type.Array(Type.Object({name:Type.String(),selector:Type.String(),type:Type.Optional(Type.Union([Type.Literal("text"),Type.Literal("number")]))}))),
+      emptySelector: Type.Optional(Type.String({description:"parse_html only. CSS selector confirming a legitimate empty response."})),
+      fields: Type.Optional(Type.Array(Type.Object({name:Type.String(),selector:Type.String(),attribute:Type.Optional(Type.String()),type:Type.Optional(Type.Union([Type.Literal("text"),Type.Literal("number")]))}))),
       url: Type.Optional(Type.String({ description: "URL for open, read, tab_new, or wait" })),
       target: Type.Optional(Type.String({ description: "Element ref ('e12', 'f1e3'), selector, or scroll direction ('down'|'up'|'top'|'bottom')" })),
       to: Type.Optional(Type.String({ description: "Destination element ref ('e20', 'f1e4') or selector for action='drag'" })),
@@ -607,7 +609,7 @@ export default function (pi: ExtensionAPI) {
       dragSteps: Type.Optional(Type.Number({ description: "Intermediate mouse move steps for action='drag' (1-100)" })),
       holdMs: Type.Optional(Type.Number({ description: "Milliseconds to hold mouse down before moving for action='drag'" })),
       files: Type.Optional(Type.Array(Type.String(), { description: "File path(s) inside /workspace for upload" })),
-      file: Type.Optional(Type.String({ description: "Single file path inside /workspace for upload" })),
+      file: Type.Optional(Type.String({ description: "Single file path inside /workspace for upload or parse_html (saved HTML response)" })),
       steps: Type.Optional(Type.Array(BatchStepSchema, { description: "2-20 live actions to run sequentially for action='batch'" })),
       includeForms: Type.Optional(Type.Boolean({ description: "Include live form field checklist (refs, required, values, options, errors)" })),
       screenshot: Type.Optional(Type.Boolean({ description: "Attach an inline annotated screenshot image in the tool result (automatic on action='look')" })),
@@ -649,18 +651,18 @@ export default function (pi: ExtensionAPI) {
       };
       const extraActions = [
         "verify", "checkpoint", "resume", "handoff", "session_list", "session_close",
-        "download_list", "download_wait", "extract_table", "extract_schema", "snapshot_diff",
+        "download_list", "download_wait", "extract_table", "extract_schema", "parse_html", "snapshot_diff",
         "history", "result", "cancel", "console_errors", "pdf", "accessibility", "permissions"
       ];
       if (extraActions.includes(params.action)) {
-        const {action,id,step,fields,conditions,target,timeout}=params;
+        const {action,id,step,fields,conditions,target,timeout,file,emptySelector}=params;
         const argv=[action];
         if(action==="cancel"||action==="result"){
           if(!id)throw Error("Prior command ID required");
           argv.push(id);
         }
         if(timeout)argv.push("--timeout",String(timeout));
-        const r=await invoke({argv,session,params:{id,step,fields,conditions,target}});
+        const r=await invoke({argv,session,params:{id,step,fields,conditions,target,file,emptySelector}});
         if(r.ok && action==="handoff" && process.env.BNK_AGENT_ID){
           const agent=encodeURIComponent(process.env.BNK_AGENT_ID);
           const response=await fetch((process.env.BNK_INTERNAL_URL||"http://127.0.0.1:8787")+"/api/agents/"+agent+"/notify",{

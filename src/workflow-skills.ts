@@ -14,7 +14,7 @@ const workflows = [
   [
     "browser-recovery",
     "Recover from stale references, disconnects, timeouts and expired sessions.",
-    "Check status and history. For a known command ID use result with id. If queued, wait or cancel once. A running cancellation can close the profile. For paused batches, count completedSteps and inspect the new page. For failed steps, inspect the field and correct only the failed operation.",
+    "After fill or a page update, use the new snapshot refs. If a button was replaced, confirm its label and context again before clicking. Never replay a completed step. Check status and history. For a known command ID use result with id. If queued, wait or cancel once. A running cancellation can close the profile. For paused batches, count completedSteps and inspect the new page. For failed steps, inspect the field and correct only the failed operation.",
     "After a timeout, interruption or restart, compare actual account state and receipts before considering another attempt. A missing result is not evidence of failure. Use handoff only when user input is necessary or requested, then wait for the user to resume.",
   ],
   [
@@ -27,7 +27,7 @@ const workflows = [
     "data-extraction",
     "Convert authorized tables and page content to structured datasets.",
     'Inspect headings and selectors first. Use extract_table with target for up to 100 rows and 25 columns, or extract_schema with fields [{"name":"price","selector":".price","type":"number"}]. Keep missing values distinct from zero. Use text for formatted currency.',
-    "Track pagination, source URL and stable row identifiers. Check duplicates and row counts. Indicate truncation. Escape spreadsheet formulas before CSV export. Review for personal information before sharing. Use download_wait to verify file completion.",
+    "For saved HTML fragments use bnk_browser parse_html with file under /workspace, target as the row selector and fields with name, selector and optional attribute. Use :scope for the row itself. Mark genuine empty pages with emptySelector. A parse anomaly means unknown results. Inspect the existing response before retrying or reporting an empty pool. Track pagination, source URL and stable row identifiers. Check duplicates and row counts. Indicate truncation. Escape spreadsheet formulas before CSV export. Review for personal information before sharing. Use download_wait to verify file completion.",
   ],
   [
     "action-safety",
