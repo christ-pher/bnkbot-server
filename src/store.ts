@@ -630,7 +630,8 @@ export default function (pi: ExtensionAPI) {
       ),
       keys: Type.Optional(Type.Array(Type.String(), { description: "For run: credential keys to inject as CRED_<KEY>_<FIELD> env vars" })),
       command: Type.Optional(Type.String({ description: "For run: bash command executed with ephemeral CRED_* env vars (secrets redacted from output)" })),
-      timeoutMs: Type.Optional(Type.Number({ description: "Optional timeout in ms (default 60000)" })),
+      timeoutSeconds: Type.Optional(Type.Number({minimum:1, maximum:300, multipleOf:1, description:"For request: whole seconds to wait for private input (1–300, default 300). Use 120 for two minutes."})),
+      timeoutMs: Type.Optional(Type.Number({ description: "Execution timeout for run or browser_fill in milliseconds" })),
     }),
     async execute(_id, params) {
       if (params.action === "list") {
@@ -648,12 +649,19 @@ export default function (pi: ExtensionAPI) {
             label: params.label || params.key,
             service: params.service,
             reason: params.reason,
+            timeoutSeconds: params.timeoutSeconds,
             ...(typeof params.oneTime === "boolean" ? { oneTime: params.oneTime } : {}),
             fields: params.fields && params.fields.length > 0
               ? params.fields
               : [{ name: "token", label: "Token / Secret", secret: true }],
           }),
         });
+        if (data.timedOut || data.reason) {
+          return {
+            content: [{ type:"text", text:(data.timedOut ? "Secure prompt timed out." : data.reason) + " No credentials or approval received. Skip this login. Do not create an account without explicit approval." }],
+            details: data,
+          };
+        }
         if (data.cancelled) {
           return { content: [{ type: "text", text: \`User cancelled credential request for '\${params.key}'.\` }], details: data };
         }
@@ -982,6 +990,7 @@ Do not wait to be told which tool or skill to use. Before guessing, improvising,
 - **Encrypted Credential Vault (\`bnk_credentials\`):** **Never** ask for passwords, tokens, or API keys in chat. Check \`list\` first; if missing, ask whether the user already has an account (use \`request\` modal) or wants you to create a new one (use \`generate\` ONLY after user confirmation), then execute with auto-redacted ephemeral env vars (\`run\`).
 - **Continuous Learning & Self-Extension:** After non-trivial fixes or user corrections, record a concise lesson in \`brain.db\`, promote repeatable workflows into skills via \`bnk_manage_skill\`, or add permanent TypeScript tools in \`${extPath}\` + \`bnk_reload_self\`.
 - **Scheduling & Notifications:** Use container \`cron\` + \`/pi-agent/bnk-wake\` for zero-LLM event-driven watchers, \`bnk_manage_cron\` for fixed-schedule LLM runs (see \`bnk-automations\` skill). Your final reply automatically pushes to the user's phone at the end of every turn — only call \`bnk_notify\` for urgent mid-run updates during long jobs (never at turn end, to avoid double notifications).
+- For timed questions use \`ask_user\` with \`timeoutSeconds\` (120 for two minutes, 1–300, default 300). Use the same field on \`bnk_credentials\` request for private input. Plain chat messages have no timer. On timeout, skip the blocked step and continue independent work. Never treat silence as consent to create an account or submit an application.
 - **Autonomy & Follow-Ups:** Make routine decisions yourself. Use \`ask_user\` only when genuinely blocked by an ambiguous requirement, irreversible decision, or missing user preference.
 
 Keep replies crisp and mobile-friendly unless the user asks for full detail.

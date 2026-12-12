@@ -439,6 +439,9 @@ class AgentProcess {
   private clearUiRequests(): void {
     for (const t of this.uiTimeouts.values()) clearTimeout(t);
     this.uiTimeouts.clear();
+    for (const requestId of this.pendingUi.keys()) {
+      this.emit({ type: "extension_ui_resolved", agentId: this.agentId, requestId });
+    }
     this.pendingUi.clear();
   }
 
@@ -824,7 +827,10 @@ class AgentProcess {
         this.writeRecord({ type: "extension_ui_response", id, cancelled: true });
         return;
       }
+      const timeout = typeof rec.timeout === "number" && Number.isFinite(rec.timeout) && rec.timeout > 0
+        ? Math.min(rec.timeout, 2_147_483_647) : 300_000;
       const req: PendingUiRequest = {
+        expiresAt: Date.now() + timeout,
         id,
         agentId: this.agentId,
         method,
@@ -833,33 +839,34 @@ class AgentProcess {
         options: Array.isArray(rec.options) ? rec.options.map(String) : undefined,
         placeholder: typeof rec.placeholder === "string" ? rec.placeholder : undefined,
         prefill: typeof rec.prefill === "string" ? rec.prefill : undefined,
-        timeout: typeof rec.timeout === "number" ? rec.timeout : undefined,
+        timeout,
       };
       this.pendingUi.set(id, req);
       this.emit({ type: "extension_ui_request", agentId: this.agentId, request: req });
 
-      const fallbackMs = req.timeout ? req.timeout + 1000 : 300_000;
       const timer = setTimeout(() => {
-        if (this.pendingUi.has(id)) {
-          this.pendingUi.delete(id);
-          this.uiTimeouts.delete(id);
-          this.writeRecord({ type: "extension_ui_response", id, cancelled: true });
-        }
-      }, fallbackMs);
+        this.respondUi({ id, cancelled: true });
+      }, timeout);
+      timer.unref();
       this.uiTimeouts.set(id, timer);
     }
   }
 
   respondUi(response: { id: string; value?: string; confirmed?: boolean; cancelled?: boolean }): boolean {
-    if (!this.pendingUi.has(response.id)) return false;
+    const request = this.pendingUi.get(response.id);
+    if (!request) return false;
+    const expired = Date.now() >= (request.expiresAt ?? Infinity);
     this.pendingUi.delete(response.id);
     const timer = this.uiTimeouts.get(response.id);
     if (timer) {
       clearTimeout(timer);
       this.uiTimeouts.delete(response.id);
     }
-    this.writeRecord({ type: "extension_ui_response", ...response });
-    return true;
+    this.emit({ type: "extension_ui_resolved", agentId: this.agentId, requestId: response.id });
+    this.writeRecord(expired
+      ? { type: "extension_ui_response", id: response.id, cancelled: true }
+      : { type: "extension_ui_response", ...response });
+    return !expired;
   }
 
   async prompt(opts: {
@@ -1012,6 +1019,7 @@ class AgentProcess {
   }
 
   async abort(): Promise<void> {
+    this.clearUiRequests();
     if (!this.proc) return;
     await this.sendCommand({ type: "clear_queue" }).catch(() => {});
     await this.sendCommand({ type: "abort" }, 15_000).catch(() => {});

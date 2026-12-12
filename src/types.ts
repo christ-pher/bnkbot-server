@@ -152,6 +152,7 @@ export interface CredentialFieldSpec {
 }
 
 export interface PendingCredentialRequest {
+  expiresAt?: number;
   id: string;
   agentId: string;
   key: string;
@@ -164,6 +165,7 @@ export interface PendingCredentialRequest {
 }
 
 export interface PendingUiRequest {
+  expiresAt?: number;
   id: string;
   agentId: string;
   method: "select" | "confirm" | "input" | "editor";
@@ -194,6 +196,7 @@ export type ServerEvent =
       finalText?: string;
     }
   | { type: "extension_notify"; agentId: string; message: string; notifyType: "info" | "warning" | "error" }
+  | { type: "extension_ui_resolved"; agentId: string; requestId: string }
   | { type: "extension_ui_request"; agentId: string; request: PendingUiRequest }
   | { type: "credential_request"; request: PendingCredentialRequest }
   | { type: "credential_resolved"; agentId: string; requestId: string }

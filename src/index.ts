@@ -392,7 +392,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     string,
     {
       request: PendingCredentialRequest;
-      resolve: (res: { cancelled: boolean; credential?: CredentialMeta }) => void;
+      resolve: (res: { cancelled: boolean; timedOut?: boolean; credential?: CredentialMeta }) => void;
       timer: NodeJS.Timeout;
     }
   >();
@@ -1748,6 +1748,11 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             sendJson(res, 400, { error: "key is required" });
             return;
           }
+          const seconds = body.timeoutSeconds === undefined ? 300 : body.timeoutSeconds;
+          if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 1 || seconds > 300) {
+            sendJson(res, 400, { error: "timeoutSeconds must be a whole number from 1 to 300" });
+            return;
+          }
           const hasPush = store.getPushTokens().length > 0;
           if (clients.size === 0 && !hasPush) {
             sendJson(res, 200, {
@@ -1765,6 +1770,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
               ? body.oneTime
               : looksLikeOneTimeRequest(key, label, rawFields);
           const request: PendingCredentialRequest = {
+            expiresAt: Date.now() + seconds * 1000,
             id: crypto.randomUUID(),
             agentId,
             key,
@@ -1780,14 +1786,21 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             })),
             createdAt: new Date().toISOString(),
           };
-          const outcome = await new Promise<{ cancelled: boolean; credential?: CredentialMeta }>(
+          const outcome = await new Promise<{ cancelled: boolean; timedOut?: boolean; credential?: CredentialMeta }>(
             (resolve) => {
               const timer = setTimeout(() => {
                 pendingCredRequests.delete(request.id);
                 broadcast({ type: "credential_resolved", agentId, requestId: request.id });
-                resolve({ cancelled: true });
-              }, 300_000);
+                resolve({ cancelled: true, timedOut: true });
+              }, seconds * 1000);
+              timer.unref();
               pendingCredRequests.set(request.id, { request, resolve, timer });
+              res.once("close", () => {
+                if (!pendingCredRequests.delete(request.id)) return;
+                clearTimeout(timer);
+                broadcast({ type: "credential_resolved", agentId, requestId: request.id });
+                resolve({ cancelled: true });
+              });
               broadcast({ type: "credential_request", request });
               // Always push credential alerts (foreground iOS handler suppresses redundant banners
               // while unlocked phones / zombie WS sockets still receive the alert reliably).
@@ -1821,6 +1834,11 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           pendingCredRequests.delete(requestId);
           broadcast({ type: "credential_resolved", agentId, requestId });
 
+          if (Date.now() >= (waiter.request.expiresAt ?? Infinity)) {
+            waiter.resolve({cancelled:true, timedOut:true});
+            sendJson(res, 404, {error:"Credential request expired"});
+            return;
+          }
           if (body.cancelled) {
             waiter.resolve({ cancelled: true });
             sendJson(res, 200, { ok: true, cancelled: true });
@@ -3002,6 +3020,11 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     },
     async close(): Promise<void> {
       clearInterval(upgradeTimer);upgrades.pending.clear();
+      for (const waiter of pendingCredRequests.values()) {
+        clearTimeout(waiter.timer);
+        waiter.resolve({ cancelled: true });
+      }
+      pendingCredRequests.clear();
       if (cronTimer) {
         clearInterval(cronTimer);
         cronTimer = null;

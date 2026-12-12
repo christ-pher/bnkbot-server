@@ -15,7 +15,7 @@ export const DEFAULT_BNK_EXTENSIONS: BuiltInExtension[] = [
     fileName: "bnk-ask-user.ts",
     label: "Follow-Up Questions",
     description:
-      "Adds ask_user tool for native iOS multiple-choice / text follow-ups when genuinely blocked.",
+      "Adds ask_user tool for mobile multiple-choice / text follow-ups when genuinely blocked.",
     content: `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -24,12 +24,13 @@ export default function (pi: ExtensionAPI) {
     name: "ask_user",
     label: "Ask User Follow-Up",
     description:
-      "Ask the user a concise follow-up question via a native iOS ActionSheet (multiple choice) or text prompt. ONLY use when genuinely blocked by an ambiguous requirement, irreversible decision, or missing user preference — handle routine choices autonomously.",
+      "Ask the user a concise follow-up question via a multiple-choice or text prompt. Set timeoutSeconds per question (120 for two minutes). If unanswered, skip the blocked step and continue independent work. Silence is never approval. ONLY use when genuinely blocked by an ambiguous requirement, irreversible decision, or missing user preference — handle routine choices autonomously.",
     parameters: Type.Object({
+      timeoutSeconds: Type.Optional(Type.Number({minimum:1, maximum:300, multipleOf:1, description:"Whole seconds to wait for this answer (1–300, default 300). Use 120 for a two-minute wait."})),
       question: Type.String({ description: "Short, clear question for the user" }),
       options: Type.Optional(
         Type.Array(Type.String(), {
-          description: "Optional 2-6 concise tappable choices (renders a native iOS ActionSheet)",
+          description: "Optional 2-8 concise tappable choices",
         })
       ),
       placeholder: Type.Optional(Type.String({ description: "Optional placeholder for free-text input" })),
@@ -47,31 +48,40 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
-      if (params.options && params.options.length >= 2) {
-        const picked = await ctx.ui.select(params.question, params.options.slice(0, 8));
-        if (!picked) {
+      const seconds = params.timeoutSeconds ?? 300;
+      if (!Number.isInteger(seconds) || seconds < 1 || seconds > 300) {
+        throw new Error("timeoutSeconds must be a whole number from 1 to 300");
+      }
+      const timeout = seconds * 1000;
+      const dialog = {timeout, signal: _signal};
+      const choices = params.options && params.options.length >= 2;
+      // Pi returns undefined for both dismissal and expiry. Register the clock
+      // before opening the dialog so its timeout and ours fire in order.
+      let expired = false;
+      const timer = setTimeout(() => { expired = true; }, timeout);
+      try {
+        const answer = choices
+          ? await ctx.ui.select(params.question, params.options!.slice(0, 8), dialog)
+          : await ctx.ui.input(params.question, params.placeholder || "", dialog);
+        if (expired) {
           return {
-            content: [{ type: "text", text: "User cancelled the selection." }],
+            content: [{ type: "text", text: "No answer after " + seconds + " seconds. This is not permission. Skip or defer anything requiring approval, including creating an account. Continue unrelated work." }],
+            details: { timedOut: true, timeoutSeconds: seconds },
+          };
+        }
+        if (answer === undefined || !answer.trim()) {
+          return {
+            content: [{ type: "text", text: "Question dismissed or unavailable. No permission was granted." }],
             details: { cancelled: true },
           };
         }
         return {
-          content: [{ type: "text", text: \`User selected: \${picked}\` }],
-          details: { answer: picked },
+          content: [{ type: "text", text: (choices ? "User selected: " : "User replied: ") + answer }],
+          details: { answer },
         };
+      } finally {
+        clearTimeout(timer);
       }
-
-      const answer = await ctx.ui.input(params.question, params.placeholder || "");
-      if (answer === undefined) {
-        return {
-          content: [{ type: "text", text: "User cancelled the prompt." }],
-          details: { cancelled: true },
-        };
-      }
-      return {
-        content: [{ type: "text", text: \`User replied: \${answer}\` }],
-        details: { answer },
-      };
     },
   });
 }
