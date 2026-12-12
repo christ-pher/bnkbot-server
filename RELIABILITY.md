@@ -28,3 +28,23 @@ scripts/snapshot.sh restore /secure/backups/bnk-2026-12-12.gpg ./data-review
 GnuPG prompts interactively or accepts a protected passphrase file via BNK_PASSPHRASE_FILE. Restore only trusted archives. The destination must be new. Validate the restored directory before switching BNK_DATA_DIR. Keep the old directory until the replacement is verified.
 
 Malformed critical JSON stops initialization. A missing file still uses its first-run default. Inspect the named file and its .bak and .bak.2 copies before restoring. Those copies cover agent, group, task, schedule, profile, inference and search metadata. They do not cover the full workspace. Preserve unreadable originals for diagnosis. A startup failure must be diagnosed in the service log because the daemon cannot serve the app until initialization succeeds.
+
+## Browser operations
+
+The full check also needs Docker. It builds the separate `bnk-browser-additive:isolated` image and uses disconnected containers with local fixtures. It runs the general browser suite, browser controls and the authenticated mobile client integration. The general suite excludes the access challenge and external doctor checks. To run only the non-browser checks, set `BNK_SKIP_BROWSER=1`.
+
+The browser inspector needs an admin token, a Docker agent and a protocol 2 image. It reports mismatches and lets an administrator request an upgrade when the agent and browser are idle. Pending upgrades and recent command records are in memory. A daemon restart loses this state. Verify uncertain effects before repeating a command.
+
+### Session behavior
+
+- Plain names share the interactive profile and its login state. Closing one collection leaves tabs in other collections open. Dialog preferences and download lists belong to the collection.
+- Prefix a name with `isolated-` for a separate persistent profile. Scheduled work and groups use the reserved prefixes `scheduled-` and `group-`. Names starting with `research-` and `sensitive-` use temporary profiles removed on close. Up to four profiles can run concurrently.
+- An unnamed standalone script retains the original interactive profile behavior and requires the browser to release it first. Named scripts use a separate directory under `/pi-agent/browser-scripts`. Select one using `--profile-name`.
+- A vault fill disables ordinary screenshots, previews and PDF export for its profile until the associated sessions close. Masking cannot conceal all page text. Use separate agents for different trust boundaries. Browser profiles share the container and operating system account.
+- The explicit handoff action pauses the session for user review. A preview tap requires a paused session, a fresh still image and confirmation. Resuming does not replay previous actions.
+
+### Shared and local skills
+
+Publish reviewed procedures as `shared-<name>.md` files in the server data directory under `shared-skills`. The YAML header starts with a matching name and a one-line description. Workspace sync tracks the installed versions in `.managed.json`. Locally changed copies take precedence during sync. Use `local-<name>` for additions to managed instructions.
+
+Use the skill manager's history and read actions to inspect saved revisions. Rollback restores a local revision and archives the current file. Archives and the local change ledger live under the agent's skills directory. Keep secrets out of both.
