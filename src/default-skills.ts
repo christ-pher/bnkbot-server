@@ -499,8 +499,8 @@ export function syncDefaultSkills(skillsDir: string, sharedDir?: string): void {
     const previous = fs.readFileSync(file, "utf8");
     backup(name, previous);
     fs.unlinkSync(file);
+  }
   const tmp = manifest + "." + crypto.randomUUID();
   fs.writeFileSync(tmp, JSON.stringify(versions, null, 2), { flag: "wx", mode: 0o600 });
   fs.renameSync(tmp, manifest);
-  }
 }
