@@ -56,6 +56,7 @@ RUN apt-get update \
 
 COPY docker/stealth.mjs /usr/local/lib/bnk-browser/stealth.mjs
 COPY docker/browser-lib.mjs /usr/local/lib/bnk-browser/browser-lib.mjs
+COPY docker/command-queue.mjs docker/browser-tools.mjs /usr/local/lib/bnk-browser/
 COPY docker/bnk-browse-daemon.mjs /usr/local/lib/bnk-browser/bnk-browse-daemon.mjs
 COPY docker/bnk-browse.mjs /usr/local/lib/bnk-browser/bnk-browse.mjs
 RUN chmod +x /usr/local/lib/bnk-browser/bnk-browse.mjs \
@@ -70,6 +71,9 @@ RUN chmod +x /usr/local/bin/bnk-entrypoint.sh /usr/local/bin/bnk-crontab-wrapper
 RUN mkdir -p /workspace /pi-agent/extensions /pi-agent/skills /pi-sessions
 WORKDIR /workspace
 
+RUN node --check /usr/local/lib/bnk-browser/bnk-browse-daemon.mjs \
+ && bnk-browse status --json | jq -e '.protocol == 2' && bnk-browse stop
+LABEL bnk.browser_protocol="2"
 ARG BNK_DOCKER_HASH=""
 LABEL bnk.docker_hash="${BNK_DOCKER_HASH}"
 

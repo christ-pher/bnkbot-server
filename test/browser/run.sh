@@ -53,7 +53,7 @@ expect "drag by relative offset" "slid 120" "$out"
 
 out=$(bnk-browse wait --text "Late button" 2>&1);                    expect "wait --text for late content" 'button "Late button"' "$out"
 
-out=$(bnk-browse dialogs accept 2>&1 && bnk-browse click "$(ref 'button "Delete item"')" 2>&1)
+out=$(bnk-browse dialogs accept-once 2>&1 && bnk-browse click "$(ref 'button "Delete item"')" 2>&1)
 expect "confirm dialog reported" 'confirm dialog accepted: "Really delete?"' "$out"
 expect "confirm dialog accepted" "deleted" "$out"
 
@@ -65,6 +65,10 @@ expect "download saved" "download saved: /workspace/downloads/file.txt" "$out"
 out=$(bnk-browse eval "await new Promise(r => setTimeout(() => r(document.title), 50))" 2>&1); expect "eval with await" '"BNK Test Shop"' "$out"
 out=$(bnk-browse eval "const a = 2; const b = 3; return a * b" 2>&1);                          expect "eval multi-statement" "6" "$out"
 
+out=$(bnk-browse screenshot /workspace/shots/private.png 2>&1)
+expect "credentials disable screenshots" "Private session" "$out"
+bnk-browse session_close >/dev/null
+bnk-browse open "$BASE/" >/dev/null
 out=$(bnk-browse screenshot /workspace/shots/a.png --annotate 2>&1)
 expect "annotated screenshot saved" "saved: /workspace/shots/a.png" "$out"
 expect "annotated legend lists refs" 'button "Sign in" @' "$out"
@@ -86,7 +90,7 @@ out=$(bnk-browse tabs 2>&1);                                         reject "ses
 
 out=$(bnk-browse open "$BASE/missing.html" 2>&1);                    expect "404 surfaced" "HTTP 404" "$out"
 out=$(bnk-browse open "https://no-such-host.invalid" 2>&1); code=$?
-expect "dns error is one clean line" "error: net::ERR_NAME_NOT_RESOLVED" "$out"
+if grep -Eq "^error: net::ERR_(NAME_NOT_RESOLVED|INTERNET_DISCONNECTED)" <<<"$out"; then ok "offline error"; else bad "offline error" "$out"; fi
 [ $code -ne 0 ] && ok "dns error exit code" || bad "dns error exit code" "$code"
 reject "no stack traces" "at async" "$out"
 out=$(bnk-browse open "$BASE/" --wait-for "#nope" --timeout 1500 2>&1); expect "--wait-for miss is reported" '--wait-for "#nope" did not appear' "$out"
@@ -107,6 +111,10 @@ console.log((await aiSnapshot(p, { interactive: true })).includes("Sign in") ? "
 console.log((await extractMarkdown(p)).markdown.slice(0, 40));
 await ctx.close();
 JS
+out=$(bnk-browse run /tmp/flow.mjs "$BASE/" --profile-name isolated-test 2>&1)
+expect "named script has its own profile" "script snapshot ok" "$out"
+out=$(bnk-browse status --json 2>&1)
+expect "named script retains active browser" '"browser": "running"' "$out"
 out=$(bnk-browse run /tmp/flow.mjs "$BASE/" 2>&1);                   expect "run script while daemon was up" "script snapshot ok" "$out"
 out=$(bnk-browse open "$BASE/page2.html" 2>&1);                      expect "daemon restarts after script" '"Page Two"' "$out"
 
@@ -122,6 +130,7 @@ echo '<title>Local report</title><p>local ok</p>' > /workspace/report.html
 out=$(bnk-browse open file:///workspace/report.html 2>&1);           expect "file:// inside workspace allowed" "local ok" "$out"
 out=$(bnk-browse open "javascript:alert(1)" 2>&1);                   expect "other schemes blocked" "unsupported URL scheme" "$out"
 
+if [[ "${1:-}" != "--general" ]]; then
 out=$(bnk-browse open "$BASE/challenge.html" --no-snapshot 2>&1)
 expect "challenge fixture detected" "possible bot challenge / access block (cloudflare)" "$out"
 out=$(bnk-browse challenge --timeout 6000 2>&1)
@@ -129,6 +138,7 @@ expect "challenge helper solves cloudflare fixture" "ok: challenge solved (cloud
 expect "challenge helper page cleared" '"Cleared"' "$out"
 
 out=$(bnk-browse doctor 2>&1);                                       expect "doctor clean" '"warnings": []' "$out"
+fi
 bnk-browse stop >/dev/null
 perms=$(stat -c %a /tmp/bnk-browse-daemon.log 2>/dev/null); [ "$perms" = "600" ] && ok "daemon log is 0600" || bad "daemon log is 0600" "$perms"
 

@@ -120,9 +120,6 @@ export async function stopBrowseDaemon() {
   });
 
   if (!replied) {
-    try {
-      fs.unlinkSync(BROWSE_SOCK);
-    } catch {}
     return false;
   }
 

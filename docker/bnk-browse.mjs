@@ -31,8 +31,16 @@ if (cmd === "run") {
     console.error("usage: bnk-browse run <script.mjs> [args...]");
     process.exit(1);
   }
-  // Scripts launch their own browser on the same profile; free it first.
-  await stopBrowseDaemon();
+  // Unnamed scripts retain the original interactive profile and login state.
+  const profile = flag("--profile-name") || process.env.BNK_BROWSE_SESSION;
+  if (profile && profile !== "default") {
+    if (!/^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,47}$/.test(profile)) throw Error("Invalid profile name");
+    process.env.BNK_BROWSER_PROFILE = "/pi-agent/browser-scripts/" + profile;
+    process.env.BNK_BROWSE_SOCK = "/tmp/bnk-script-" + profile + ".sock";
+  } else {
+    await stopBrowseDaemon();
+    if (fs.existsSync(SOCK)) throw Error("Browser is still using the interactive profile");
+  }
   const res = spawnSync(process.execPath, [scriptPath, ...argv.slice(2)], {
     stdio: "inherit",
     env: { ...process.env, NODE_PATH: process.env.NODE_PATH || "/usr/local/lib/node_modules" },
@@ -42,6 +50,7 @@ if (cmd === "run") {
 
 if (cmd === "reset-profile") {
   await stopBrowseDaemon();
+  if (fs.existsSync(SOCK)) throw Error("Browser is still running. Profile reset cancelled.");
   fs.rmSync(DEFAULT_PROFILE_DIR, { recursive: true, force: true });
   console.log("Cleared browser profile:", DEFAULT_PROFILE_DIR);
   process.exit(0);
@@ -59,6 +68,7 @@ function send(payload) {
   return new Promise((resolve, reject) => {
     const sock = net.connect(SOCK);
     let buf = "";
+    sock.setTimeout(95000,()=>sock.destroy(new Error("Unknown outcome. Check result "+payload.commandId)));
     sock.setEncoding("utf8");
     sock.on("connect", () => sock.write(JSON.stringify(payload) + "\n"));
     sock.on("data", (d) => (buf += d));
@@ -81,8 +91,9 @@ function startDaemon() {
   const child = spawn(process.execPath, [DAEMON], {
     detached: true,
     stdio: ["ignore", log, log],
-    env: { ...process.env, NODE_PATH: process.env.NODE_PATH || "/usr/local/lib/node_modules" },
+    env: Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith("CRED_") && key!=="BNK_SERVER_TOKEN" && !/^BNK_BROWSER_(LEASE|FIRST|LAST|DEADLINE|SUPERVISOR)$/.test(key))),
   });
+  fs.closeSync(log);
   child.unref();
 }
 
@@ -105,7 +116,12 @@ async function request(payload) {
   throw new Error("browser daemon did not start within 15s (see " + DAEMON_LOG + ")");
 }
 
-const payload = { argv: argv.length ? argv : ["help"], session: flag("--session") || process.env.BNK_BROWSE_SESSION || "default" };
+const payload = {
+ commandId:flag("--command-id")||crypto.randomUUID(),deadline:Number(process.env.BNK_BROWSER_DEADLINE)||Date.now()+90000,
+ params:flag("--params")?JSON.parse(flag("--params")):{},
+ lease:process.env.BNK_BROWSER_LEASE,first:process.env.BNK_BROWSER_FIRST==="1",last:process.env.BNK_BROWSER_LAST==="1",
+ supervisor:process.env.BNK_BROWSER_SUPERVISOR==="1",
+ argv: argv.length ? argv : ["help"], session: flag("--session") || process.env.BNK_BROWSE_SESSION || "default" };
 
 // `type <ref> --env VAR`: read the secret here so it never appears in argv, shell history, or output.
 const envVar = flag("--env");
@@ -141,6 +157,7 @@ try {
   } else if (reply.ok) {
     console.log(reply.text);
   } else {
+    if(reply.commandId)console.error("command: "+reply.commandId);
     console.error(`error: ${reply.error}${reply.hint ? `\nhint: ${reply.hint}` : ""}`);
   }
   process.exit(reply.ok ? 0 : 1);

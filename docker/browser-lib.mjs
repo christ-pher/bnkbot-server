@@ -771,7 +771,7 @@ export async function passwordValues(page) {
   const out = [];
   for (const frame of page.frames()) {
     const vals = await frame
-      .evaluate(() => [...document.querySelectorAll("input[type=password]")].map((i) => i.value).filter(Boolean))
+      .evaluate(() => [...document.querySelectorAll("input[type=password],input[autocomplete=one-time-code],input[autocomplete^=cc-],input[name*=otp i],input[name*=token i],input[name*=secret i]")].map((i) => i.value).filter(Boolean))
       .catch(() => []);
     out.push(...vals);
   }
@@ -829,7 +829,7 @@ export async function annotatedScreenshot(page, outPath, { maxElements = 150 } =
     elements.push({ ...el, x: Math.round(box.x), y: Math.round(box.y), w: Math.round(box.width), h: Math.round(box.height) });
     if (elements.length >= maxElements) break;
   }
-  const png = await page.screenshot({ type: "png" });
+  const png = await page.screenshot({ type: "png", mask:page.frames().map(f=>f.locator("input,textarea,[contenteditable=true],[data-private],[data-sensitive]")) });
 
   const COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#008080", "#9a6324", "#800000"];
   const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
@@ -1180,7 +1180,7 @@ export async function inspectForms(page) {
           let empty = true;
           let options = [];
 
-          if (tag === "input" && inputType === "password") {
+          if (tag === "input" && (inputType === "password" || /one-time-code|cc-|password/i.test(el.autocomplete) || /otp|secret|token/i.test(el.name))) {
             value = el.value ? "[PASSWORD SET]" : "";
             empty = !el.value;
           } else if (tag === "input" && (inputType === "checkbox" || inputType === "radio")) {

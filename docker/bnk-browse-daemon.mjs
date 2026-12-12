@@ -7,6 +7,8 @@
 //   request  { argv: string[], session?: string, secret?: string }
 //   reply    { ok: true, text, data } | { ok: false, error, hint? }
 import fs from "node:fs";
+import {CommandQueue} from "./command-queue.mjs";
+import {extraAction,mask,protocol,result,publicUrl} from "./browser-tools.mjs";
 import net from "node:net";
 import path from "node:path";
 import { launchStealthContext } from "./stealth.mjs";
@@ -25,52 +27,83 @@ const BOOL_FLAGS = new Set([
   "no-snapshot", "double", "right", "new-tab", "boxes", "forms",
 ]);
 
-let context = null;
-let launching = null;
-const sessions = new Map(); // name -> { pages: Page[], current: number }
-const secrets = new Set(); // values typed via --env; always redacted
-const pageState = new WeakMap(); // page -> { status, events: string[], session }
-let dialogPolicy = "dismiss";
-let queue = Promise.resolve();
-let idleTimer = null;
-
-// ---------------------------------------------------------------- browser + sessions
-
-async function ensureContext() {
-  if (context) return context;
-  if (!launching) {
-    launching = (async () => {
-      try {
-        const ctx = await launchStealthContext({ fromDaemon: true });
-        ctx.on("close", () => {
-          context = null;
-          shutdown(0);
-        });
-        context = ctx;
-        return ctx;
-      } catch (err) {
-        const msg = String(err?.message || err);
-        if (/ProcessSingleton|already in use|profile.*in use|SingletonLock/i.test(msg)) {
-          throw new Error(
-            "browser profile is locked by another process (probably a `bnk-browse run` script still running). Wait for it to finish, then retry."
-          );
-        }
-        throw err;
-      } finally {
-        launching = null;
-      }
-    })();
+process.umask(0o077);
+const sessions=new Map();
+const pageState=new WeakMap();
+let idleTimer;
+const sessionRoot="/pi-agent/browser-sessions";
+// Plain tab collections keep their original shared login. Background work and
+// explicitly isolated sessions have independent cookies, secrets and lifecycle.
+const profiles = new Map();
+function getSession(name) {
+  if (!/^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,47}$/.test(name)) throw Error("Invalid browser session");
+  if (sessions.has(name)) return sessions.get(name);
+  if (sessions.size >= 32) throw Error("Close unused browser sessions first");
+  const ephemeral = /^(research|sensitive)(-|$)/.test(name);
+  const isolated = ephemeral || /^(scheduled|group|isolated)-/.test(name);
+  const key = isolated ? name : "default";
+  const dir = ephemeral ? fs.mkdtempSync("/tmp/bnk-private-") : path.join(sessionRoot, name);
+  fs.mkdirSync(dir, {recursive:true,mode:0o700});
+  let checkpoint = null;
+  try { checkpoint = JSON.parse(fs.readFileSync(path.join(dir, "checkpoint.json"), "utf8")); } catch {}
+  if (!profiles.has(key)) {
+    profiles.set(key, {key, secrets:new Set(), sensitive:name.startsWith("sensitive"), context:null});
   }
-  return launching;
+  const profile = profiles.get(key);
+  const session = {
+    name, dir, ephemeral, checkpoint, profile, pages:[], current:0, dialogs:"dismiss",
+    errors:[], downloads:[], secrets:profile.secrets,
+    get context() {return profile.context},
+    get sensitive() {return profile.sensitive},
+    set sensitive(value) {profile.sensitive=value},
+    get lock() {return profile.lock},
+    set lock(value) {profile.lock=value},
+  };
+  sessions.set(name, session);
+  return session;
 }
 
-function getSession(name) {
-  let s = sessions.get(name);
-  if (!s) {
-    s = { pages: [], current: 0 };
-    sessions.set(name, s);
+async function closeSession(name) {
+  const s = sessions.get(name);
+  if (!s || s.closing) return;
+  s.closing = true;
+  const profile = s.profile;
+  sessions.delete(name);
+  const remaining = [...sessions.values()].filter(other => other.profile === profile);
+  if (remaining.some(other => other.pages.length > 0)) {
+    await Promise.all(s.pages.map(p => p.close().catch(() => {})));
+  } else {
+    if (!remaining.length) profiles.delete(profile.key);
+    const ctx = profile.context;
+    profile.context = null;
+    await ctx?.close().catch(() => {});
+    if (remaining.length) {
+      profile.secrets.clear();
+      profile.sensitive = false;
+      profile.lock = null;
+    }
   }
-  return s;
+  if (s.ephemeral) fs.rmSync(s.dir, {recursive:true,force:true});
+}
+
+async function ensureContext(name) {
+  const s = getSession(name);
+  const {profile} = s;
+  if (profile.context) return profile.context;
+  if ([...profiles.values()].filter(x => x.context).length >= 4)
+    throw Error("Four active browser profiles. Close an idle session.");
+  const options = profile.key === "default" ? {} : {profileDir:path.join(s.dir,"profile")};
+  const ctx = await launchStealthContext({fromDaemon:true, ...options});
+  if (s.closing) {await ctx.close(); throw Error("Session closed")}
+  ctx.on("close", () => {
+    if (profile.context !== ctx) return;
+    profile.context = null;
+    for (const other of sessions.values()) {
+      if (other.profile === profile) { other.pages=[]; other.current=0; }
+    }
+  });
+  profile.context = ctx;
+  return ctx;
 }
 
 function claimedPages() {
@@ -90,18 +123,34 @@ function track(page, sessionName) {
       if (res.request().isNavigationRequest() && res.frame() === page.mainFrame()) st.status = res.status();
     } catch {}
   });
+  const owner=sessions.get(sessionName);
+  page.on("framenavigated",()=>{if(owner?.view?.page===page)owner.view=null});
+  page.on("pageerror",err=>{
+    if(owner){owner.errors.push(firstLine(err).slice(0,240));owner.errors=owner.errors.slice(-20)}
+  });
+  page.on("console",msg=>{
+    if(owner&&msg.type()==="error"){owner.errors.push(msg.text().slice(0,240));owner.errors=owner.errors.slice(-20)}
+  });
   page.on("download", async (dl) => {
-    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
-    const target = uniquePath(path.join(DOWNLOAD_DIR, safeFilename(dl.suggestedFilename())));
+    if(!owner)return dl.cancel().catch(()=>{});
+    const item={id:crypto.randomUUID(),status:"pending"};
+    owner.downloads.push(item);
+    owner.downloads=owner.downloads.slice(-50);
+    const folder=sessionName==="default"?DOWNLOAD_DIR:path.join(DOWNLOAD_DIR,sessionName);
+    try{
+    fs.mkdirSync(folder, { recursive: true });
+    const target = uniquePath(path.join(folder, safeFilename(dl.suggestedFilename())));
     st.events.push(`download started: ${dl.suggestedFilename()}`);
-    try {
-      await dl.saveAs(target);
+    await dl.saveAs(target);
+      Object.assign(item,{file:target,size:fs.statSync(target).size,status:"saved"});
       st.events.push(`download saved: ${target}`);
     } catch (err) {
-      st.events.push(`download failed: ${firstLine(err)}`);
+      item.status="failed";st.events.push(`download failed: ${firstLine(err)}`);
     }
   });
   page.on("dialog", async (dlg) => {
+    const dialogPolicy=owner?.dialogs==="accept-once"?"accept":owner?.dialogs;
+    if(owner?.dialogs==="accept-once")owner.dialogs="dismiss";
     st.events.push(`${dlg.type()} dialog ${dialogPolicy === "accept" ? "accepted" : "dismissed"}: "${dlg.message().slice(0, 200)}"`);
     await (dialogPolicy === "accept" ? dlg.accept() : dlg.dismiss()).catch(() => {});
   });
@@ -128,7 +177,7 @@ function track(page, sessionName) {
 }
 
 async function currentPage(sessionName, { fresh = false } = {}) {
-  const ctx = await ensureContext();
+  const ctx = await ensureContext(sessionName);
   const s = getSession(sessionName);
   if (!fresh && s.pages[s.current] && !s.pages[s.current].isClosed()) return s.pages[s.current];
   const claimed = claimedPages();
@@ -141,8 +190,8 @@ async function currentPage(sessionName, { fresh = false } = {}) {
 }
 
 /** Run fn on a throwaway tab (read-only one-shot commands) so the session's page is untouched. */
-async function withTempPage(url, flags, fn) {
-  const ctx = await ensureContext();
+async function withTempPage(sessionName,url, flags, fn) {
+  const ctx = await ensureContext(sessionName);
   const page = await ctx.newPage();
   const st = track(page, "__temp__");
   try {
@@ -356,28 +405,52 @@ Reading (current page, or pass a URL to read it in a throwaway tab):
   eval [url] "<js>"          runs in the page; supports await and multi-statement bodies (use return)
 
 Housekeeping:
+  handoff | session_list | session_close | history | result <id> | cancel <id>
   status | stop | doctor [url] | reset-profile | run <script.mjs>
-Global: --session <name> (separate tabs, shared cookies; default "default"), --json (structured output)`;
+Global: --session <name> (shared login by default, isolated-<name> for a separate profile), --json (structured output)`;
 
 async function handle(req) {
   const { pos, flags } = parseArgs(req.argv || []);
   const sessionName = req.session || flags.session || "default";
   const cmd = pos.shift();
   const page = () => currentPage(sessionName);
-  const timeout = num(flags.timeout, ACTION_TIMEOUT);
+  const timeout = Math.max(1,Math.min(60000,num(flags.timeout, ACTION_TIMEOUT)));
+  const session=getSession(sessionName);
+  const context=session.context;
+  const secrets=session.secrets;
+  const current=session.pages[session.current];
+  const params=req.params||{};
+  if(!["preview","takeover","status","session_list"].includes(cmd))session.view=null;
+  if(session.paused && !req.supervisor && !["status","session_list","history","checkpoint","stop"].includes(cmd))throw Error("Session paused. Wait for the user to resume.");
+  if(session.lock && session.lock.until>Date.now() && req.lease!==session.lock.id && !["status","session_list"].includes(cmd))throw Error("Credential operation in progress");
+  if(req.lease){
+    if(req.first){
+      if(!current)throw Error("Open the login page first");
+      session.lock={id:req.lease,page:current,url:current.url(),until:Date.now()+65000};
+      current.once("framenavigated",()=>{if(session.lock?.id===req.lease)session.lock.changed=true});
+    }
+    const lock=session.lock;
+    if(!lock||lock.id!==req.lease||lock.changed||lock.url!==current?.url()||lock.page!==current||lock.until<Date.now())throw Error("Credential page changed or expired. Inspect before continuing.");
+    lock.until=Date.now()+65000;
+  }
+  if(session.sensitive&&["screenshot","preview","pdf"].includes(cmd))throw Error("Private session. Close this session before capturing images.");
+
 
   switch (cmd) {
     case undefined:
     case "help":
       return { text: HELP };
 
+    case "session_list":
     case "status": {
       const info = {
         browser: context ? "running" : "not started",
         stealth: context?.bnkStealth || null,
-        dialogs: dialogPolicy,
+        protocol,dialogs: session.dialogs,
+        downloads:session.downloads,history:commands.history(sessionName).filter(x=>!["status","preview","session_list"].includes(x.action)),
+        paused:session.paused||false,sensitive:session.sensitive,checkpoint:session.checkpoint,
         sessions: Object.fromEntries(
-          [...sessions].map(([n, s]) => [n, { current: s.current, tabs: s.pages.map((p) => p.url()) }])
+          [...sessions].map(([n, s]) => [n, { current: s.current, tabs: s.pages.map((p) => publicUrl(p.url())),paused:!!s.paused }])
         ),
       };
       return { text: JSON.stringify(info, null, 2), data: info };
@@ -385,13 +458,54 @@ async function handle(req) {
 
     case "stop":
     case "close":
+      if(sessionName!=="default"){await closeSession(sessionName);return result({closed:true})}
       setTimeout(() => shutdown(0), 50);
       return { text: "browser stopped" };
 
     case "dialogs":
-      if (!["accept", "dismiss"].includes(pos[0])) throw new Error("usage: dialogs accept|dismiss");
-      dialogPolicy = pos[0];
-      return { text: `dialogs will be ${dialogPolicy === "accept" ? "accepted" : "dismissed"}` };
+      if(!["accept","accept-once","dismiss"].includes(pos[0]))throw Error("Invalid dialog policy");
+      session.dialogs=pos[0];
+      return result({dialogs:session.dialogs});
+    case "session_close":
+      await closeSession(sessionName);return result({closed:true});
+    case "download_list":return result({downloads:session.downloads});
+    case "checkpoint":{
+      if(!current)throw Error("No active page");
+      const checkpoint={url:publicUrl(current.url()),step:String(params.step||"review").slice(0,100),at:Date.now()};
+      if(session.sensitive)throw Error("Cannot persist sensitive state");
+      session.checkpoint=checkpoint;
+      fs.writeFileSync(path.join(session.dir,"checkpoint.json"),JSON.stringify(checkpoint));
+      return result({checkpoint});
+    }
+    case "resume":{
+      if(!session.checkpoint)throw Error("No checkpoint");
+      return result({checkpoint:session.checkpoint,samePage:!!current && publicUrl(current.url())===session.checkpoint.url,instruction:"Inspect current state. Never replay a submission automatically."});
+    }
+    case "handoff":
+    case "pause":
+      session.paused=true;return result({paused:true,reason:"User review required. No further actions until resumed."});
+    case "release":
+      if(!req.supervisor)throw Error("Requires mobile supervision");
+      session.paused=false;return result({paused:false});
+    case "preview":{
+      if(!req.supervisor||!current)throw Error("No active page");
+      const size=await lib.viewportSize(current);
+      const bytes=await current.screenshot({type:"jpeg",quality:55,mask:mask(current)});
+      session.view={scroll:await current.evaluate(()=>[scrollX,scrollY].join()),page:current,url:current.url(),id:crypto.randomUUID(),expires:Date.now()+30000};
+
+      return result({image:bytes.toString("base64"),...size,view:session.view.id});
+    }
+    case "takeover":{
+      const v=session.view;session.view=null;
+      if(!req.supervisor||!session.paused||!current||v?.page!==current||v.url!==current.url()||v.id!==params.view||v.scroll!==await current.evaluate(()=>[scrollX,scrollY].join())||Date.now()>v.expires)throw Error("Pause and refresh preview before interacting");
+      if(![params.x,params.y].every(n=>Number.isFinite(n)&&n>=0&&n<=1))throw Error("Invalid position");
+      const {width,height}=await lib.viewportSize(current);
+      await current.mouse.click(params.x*width,params.y*height);
+      return result({clicked:true});
+    }
+    case "verify": case "extract_table": case "extract_schema":case "snapshot_diff":
+    case "accessibility":case "console_errors":case "permissions":case "download_wait":case "pdf":
+      return extraAction(cmd,await page(),session,params,timeout,sessionName==="default"?DOWNLOAD_DIR:path.join(DOWNLOAD_DIR,sessionName));
 
     case "open": {
       const url = pos[0];
@@ -438,13 +552,16 @@ async function handle(req) {
       const s = getSession(sessionName);
       const startTabCount = s.pages.length;
       const log = [];
+      const results=[];
+      let outcome="completed";
       let stoppedAt = null;
       let stoppedReason = null;
 
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i] || {};
         const act = String(step.action || "").toLowerCase();
-        const stepTimeout = num(step.timeout, timeout);
+        const stepTimeout = Math.max(1,Math.min(60000,num(step.timeout, timeout)));
+        const started=Date.now();
         try {
           if (act === "click") {
             const opts = { button: step.right ? "right" : "left", clickCount: step.double ? 2 : 1, timeout: stepTimeout };
@@ -546,17 +663,20 @@ async function handle(req) {
             throw new Error(`unsupported batch step action "${act}"`);
           }
 
+          results.push({step:i+1,action:act,status:"completed",durationMs:Date.now()-started});
           // Human cadence between form steps without making batch calls painfully slow.
           await lib.humanPause(180, 620);
           // Stop cleanly if this step navigated or opened a new tab so remaining steps don't hit stale refs.
           await p.waitForTimeout(120).catch(() => {});
           if (i < steps.length - 1 && (p.url() !== startUrl || s.pages.length !== startTabCount)) {
             stoppedAt = i + 1;
+            outcome="paused";
             stoppedReason = "page navigated or opened a new tab — paused so you can inspect fresh refs before continuing";
             log.push(`⏸ paused after step ${i + 1}: ${stoppedReason}`);
             break;
           }
         } catch (err) {
+          outcome="failed";results.push({step:i+1,action:act,status:"failed",durationMs:Date.now()-started});
           const { error, hint } = explain(err);
           stoppedAt = i + 1;
           stoppedReason = `${error}${hint ? ` (hint: ${hint})` : ""}`;
@@ -571,11 +691,12 @@ async function handle(req) {
         active,
         sessionName,
         { ...flags, interactive: flags.interactive !== false, forms: Boolean(flags.forms || req.includeForms) },
-        `batch (${log.length}/${steps.length} steps):\n${log.join("\n")}`
+        `batch (${results.filter(x=>x.status==="completed").length}/${steps.length} steps):\n${log.join("\n")}`
       );
       return {
         text: res.text,
-        data: { ...res.data, log, stoppedAt, stoppedReason, completedSteps: stoppedAt ? stoppedAt - 1 : steps.length, totalSteps: steps.length },
+        ...(outcome==="failed"?{error:stoppedReason}:{}),
+        data: { ...res.data, outcome, results, log, stoppedAt, stoppedReason, completedSteps: results.filter(x=>x.status==="completed").length, totalSteps: steps.length },
       };
     }
 
@@ -638,7 +759,7 @@ async function handle(req) {
       let shown = text;
       if (req.secret !== undefined) {
         text = req.secret;
-        secrets.add(text);
+        secrets.add(text);session.sensitive=true;
         shown = `$${flags.env}`;
       }
       if (text === undefined) throw new Error('usage: type <ref> "<text>"  or  type <ref> --env VAR');
@@ -788,9 +909,9 @@ async function handle(req) {
       // Legacy form: screenshot <url> <outPath> [--full-page]
       if (looksLikeUrl(pos[0])) {
         const out = pos[1] || path.join(SCREENSHOT_DIR, `shot-${Date.now()}.png`);
-        return withTempPage(pos[0], flags, async (p) => {
+        return withTempPage(sessionName,pos[0], flags, async (p) => {
           fs.mkdirSync(path.dirname(out), { recursive: true });
-          await p.screenshot({ path: out, fullPage: !!flags["full-page"] });
+          await p.screenshot({mask:mask(p), path: out, fullPage: !!flags["full-page"] });
           return { text: `saved: ${out}`, data: { saved: out, url: p.url(), title: await p.title() } };
         });
       }
@@ -806,8 +927,8 @@ async function handle(req) {
           data: { saved: out, ...header.data, elements },
         };
       }
-      if (flags.for) await lib.resolveTarget(p, flags.for).screenshot({ path: out, timeout });
-      else await p.screenshot({ path: out, fullPage: !!flags["full-page"] });
+      if (flags.for) await lib.resolveTarget(p, flags.for).screenshot({mask:mask(p),path:out,timeout});
+      else await p.screenshot({mask:mask(p), path: out, fullPage: !!flags["full-page"] });
       const header = await pageHeader(p, sessionName);
       return { text: `saved: ${out}\n${header.text}`, data: { saved: out, ...header.data } };
     }
@@ -845,7 +966,7 @@ async function handle(req) {
         const body = (prefix ? prefix + "\n\n" : "") + md.markdown;
         return { text: lib.sliceText(body, num(flags.offset, 0), num(flags["max-chars"], 12000)), data: md };
       };
-      if (pos[0]) return withTempPage(pos[0], flags, run);
+      if (pos[0]) return withTempPage(sessionName,pos[0], flags, run);
       return run(await page());
     }
 
@@ -897,9 +1018,9 @@ async function handle(req) {
 
     case "doctor": {
       const url = pos[0] || "https://example.com";
-      return withTempPage(url, flags, async (p) => {
+      return withTempPage(sessionName,url, flags, async (p) => {
         const seen = await p.evaluate(DOCTOR_PROBE, undefined, undefined, false);
-        const launch = context?.bnkStealth ?? null;
+        const launch = session.context?.bnkStealth ?? null;
         const warnings = [];
         if (seen.webdriver) warnings.push("navigator.webdriver is true");
         if (/Headless/i.test(seen.userAgent) || (seen.uaBrands || []).some((b) => /Headless/i.test(b))) warnings.push("UA / client hints mention Headless");
@@ -1060,30 +1181,26 @@ function explain(err) {
 
 // ---------------------------------------------------------------- server
 
-function scrub(text, page) {
-  return lib.redact(text, [...secrets, ...(page || [])]);
+async function processRequest(req){
+ const session=getSession(req.session);
+ let response;
+ try{response=await handle(req)}
+ catch(err){response=explain(err)}
+ finally{if(req.lease && session.lock?.id===req.lease && (req.last||response?.error))session.lock=null}
+ const values=[...session.secrets];
+ if(!["status","session_list"].includes(req.pos[0]))for(const p of session.pages)if(!p.isClosed())values.push(...await lib.passwordValues(p).catch(()=>[]));
+ function clean(x){
+   if(typeof x==="string")return lib.redact(x,values);
+   if(Array.isArray(x))return x.map(clean);
+   if(x&&typeof x==="object")return Object.fromEntries(Object.entries(x).map(([k,v])=>[k,clean(v)]));
+   return x;
+ }
+ const reply=clean({ok:!response.error,...response});
+ if(req.pos[0]==="preview"&&response.data?.image){reply.data.image=response.data.image;reply.text="Masked preview";}
+ return reply;
 }
 
-async function processRequest(req) {
-  try {
-    const result = await Promise.race([
-      handle(req),
-      new Promise((_, rej) => setTimeout(() => rej(new Error("command exceeded hard time limit (120s)")), 120_000)),
-    ]);
-    // Redact password-field contents and vault secrets from everything we return.
-    const pw = [];
-    for (const s of sessions.values()) for (const p of s.pages) if (!p.isClosed()) pw.push(...(await lib.passwordValues(p).catch(() => [])));
-    return {
-      ok: true,
-      text: scrub(result.text ?? "", pw),
-      data: result.data === undefined ? undefined : JSON.parse(scrub(JSON.stringify(result.data), pw)),
-    };
-  } catch (err) {
-    const { error, hint } = explain(err);
-    return { ok: false, error: scrub(error), hint };
-  }
-}
-
+const commands=new CommandQueue(processRequest,closeSession,resetIdle);
 function resetIdle() {
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => shutdown(0), IDLE_MS);
@@ -1099,7 +1216,7 @@ async function shutdown(code) {
   try {
     fs.unlinkSync(SOCK);
   } catch {}
-  if (context) await Promise.race([context.close().catch(() => {}), new Promise((r) => setTimeout(r, 8000))]);
+  await Promise.race([Promise.all([...sessions.keys()].map(closeSession)),new Promise(r=>setTimeout(r,8000))]);
   process.exit(code);
 }
 
@@ -1108,6 +1225,7 @@ const server = net.createServer((sock) => {
   sock.setEncoding("utf8");
   sock.on("data", (chunk) => {
     buf += chunk;
+    if(buf.length>2000000){sock.destroy();return}
     const nl = buf.indexOf("\n");
     if (nl === -1) return;
     let req;
@@ -1117,13 +1235,14 @@ const server = net.createServer((sock) => {
       sock.end(JSON.stringify({ ok: false, error: "bad request" }) + "\n");
       return;
     }
-    resetIdle();
-    // Commands run strictly one at a time (shared browser, predictable state).
-    queue = queue.then(async () => {
-      const reply = await processRequest(req);
-      sock.end(JSON.stringify(reply) + "\n");
-      resetIdle();
-    });
+    sock.removeAllListeners("data");
+    if(!Array.isArray(req?.argv)||!req.argv.every(x=>typeof x==="string")|| (req.commandId&&!/^[a-zA-Z0-9_-]{1,100}$/.test(req.commandId))){
+      sock.end(JSON.stringify({ok:false,error:"Invalid command"}));return;
+    }
+    req.pos=parseArgs(req.argv).pos;
+    req.session ||= "default";
+    clearTimeout(idleTimer);
+    void commands.submit(req).then(reply=>sock.end(JSON.stringify(reply)+"\n")).catch(()=>sock.end(JSON.stringify({ok:false,error:"Command rejected"}))).finally(()=>{if(!commands.running)resetIdle()});
   });
   sock.on("error", () => {});
 });
