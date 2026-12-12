@@ -295,6 +295,7 @@ function getContainerHasInit(name: string): boolean | null {
 export function getDockerStatus(image = DEFAULT_DOCKER_IMAGE): {
   available: boolean;
   imageReady: boolean;
+  browserProtocol?:number;
   image: string;
 } {
   try {
@@ -307,11 +308,11 @@ export function getDockerStatus(image = DEFAULT_DOCKER_IMAGE): {
   }
 
   try {
-    execFileSync("docker", ["image", "inspect", image], {
-      stdio: ["ignore", "ignore", "ignore"],
+    const protocol=execFileSync("docker", ["image", "inspect", "--format", '{{index .Config.Labels "bnk.browser_protocol"}}',image], {
+      stdio: ["ignore", "pipe", "ignore"],
       timeout: 3000,
     });
-    return { available: true, imageReady: true, image };
+    return { available: true, imageReady: true, image, browserProtocol:Number(protocol.toString().trim())||0 };
   } catch {
     return { available: true, imageReady: false, image };
   }

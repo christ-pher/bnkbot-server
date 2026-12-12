@@ -1,3 +1,5 @@
+import {browserControl,browserCompatibility,BrowserUpgrades,browserProtocol} from "./browser-control.ts";
+import type { BrowserControl } from "./contract.ts";
 import {readJsonBody,sendJson} from "./http.ts";
 import {jobsApi} from "./jobs-api.ts";
 import { Operations } from "./operations.ts";
@@ -362,6 +364,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
   let actualPort = port;
   const dockerInfo = getDockerStatus();
+  if(dockerInfo.imageReady && dockerInfo.browserProtocol!==browserProtocol){
+    console.warn("Browser controls require protocol "+browserProtocol+". Rebuild "+dockerInfo.image+" and schedule upgrades in the agent inspector.");
+  }
   const defaultRuntime: AgentRuntimeMode =
     opts.defaultRuntime ?? (dockerInfo.available && dockerInfo.imageReady ? "docker" : "host");
 
@@ -525,6 +530,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     return safeSecretEqual(raw, expected) ? candidateId : null;
   }
 
+  const upgrades=new BrowserUpgrades();
+  let upgradeTimer: NodeJS.Timeout | undefined;
   const runtime = new PiRuntimeManager({
     journal:{
       queue:(id,agentId,source)=>track(()=>operations.queue(id,agentId,source,store)),
@@ -750,6 +757,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     const startedAt = new Date().toISOString();
     try {
       const output = await runtime.promptAndWait(cron.agentId, {
+        browserSession: "scheduled-" + cronId.slice(0,38),
         message: `[Scheduled Cron: ${cron.name}]\n${cron.prompt}`,
         source: "cron",
       });
@@ -802,6 +810,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
     try {
       const output = await runtime.promptAndWait(task.agentId, {
+        browserSession: "scheduled-" + taskId.slice(0,38),
         message: `[Task: ${task.title}]\n${task.prompt}`,
         source: "task",
       });
@@ -1919,6 +1928,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           let lastOutput = "";
           let allOk = true;
 
+          const lease=crypto.randomUUID();
           for (let i = 0; i < parsedSteps.length; i++) {
             const st = parsedSteps[i];
             const isLast = i === parsedSteps.length - 1;
@@ -1931,6 +1941,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
             // Inject ONLY this single field + the domain-lock allowlist directly into bnk-browse (no shell, no scripts)
             const stepEnv: Record<string, string> = {
+              BNK_BROWSER_LEASE:lease, BNK_BROWSER_FIRST:i===0?"1":"0",BNK_BROWSER_LAST:isLast?"1":"0",
+              BNK_BROWSER_DEADLINE:String(Date.now()+timeoutMs-500),
               [st.envVar]: resolved.envVars[st.envVar],
               ...(resolved.envVars[domainsVar] ? { [domainsVar]: resolved.envVars[domainsVar] } : {}),
             };
@@ -2026,6 +2038,22 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           return;
         }
 
+        if(sub==="browser" && method==="POST"){
+          if(auth.role!=="admin"||!authToken){sendJson(res,403,{error:"Browser supervision requires configured admin authentication"});return;}
+          if(agent.runtime!=="docker")throw Error("Browser supervision requires a Docker agent");
+          const input=await readJsonBody(req) as unknown as BrowserControl;
+          if(input.action==="upgrade"||input.action==="cancel_upgrade"){
+            const compatibility=await browserCompatibility(agentId);
+            if(input.action==="upgrade"){
+              if(!compatibility.imageReady || !compatibility.outdated)throw Error("No compatible upgrade available");
+              upgrades.pending.set(agentId,compatibility.target);
+            }else upgrades.pending.delete(agentId);
+            sendJson(res,200,{compatibility,upgradePending:upgrades.pending.has(agentId)});return;
+          }
+          const report=await browserControl(agentId,input);
+          sendJson(res,200,{...report,upgradePending:upgrades.pending.has(agentId)});
+          return;
+        }
         if (!sub && method === "GET") {
           sendJson(res, 200, {
             agent: {
@@ -2381,6 +2409,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           incPromptWaiter(agentId);
           void runtime
             .promptAndWait(agentId, {
+              browserSession: "scheduled-wake-" + crypto.createHash("sha256").update(label).digest("hex").slice(0,16),
               message: wakePrompt,
               source: "wake",
             })
@@ -2948,6 +2977,12 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       });
 
       runtime.syncWakeHelpers();
+      upgradeTimer=setInterval(()=>{
+        if(!upgrades.pending.size)return;
+        void upgrades.tick(id=>runtime.isStreaming(id)||activePromptWaiters.has(id)||store.getAgentGroupIds(id).some(g=>groupRuntime.getStatus(g).isRunning),
+          id=>runtime.rebuildContainer(id)).catch(()=>console.error("Could not apply pending browser upgrade"));
+      },15000);
+      upgradeTimer.unref();
 
       if (opts.enableCronLoop !== false) {
         cronTimer = setInterval(runCronTick, 15_000);
@@ -2966,6 +3001,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       return { port: actualPort, host };
     },
     async close(): Promise<void> {
+      clearInterval(upgradeTimer);upgrades.pending.clear();
       if (cronTimer) {
         clearInterval(cronTimer);
         cronTimer = null;

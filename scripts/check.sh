@@ -9,3 +9,4 @@ npm test
 (cd push-relay && bun test)
 (cd "$mobile" && npm run typecheck && npm run lint && npm test)
 node scripts/integration.mjs "$mobile"
+if [[ "${BNK_SKIP_BROWSER:-0}" != 1 ]]; then bash scripts/browser-check.sh "$mobile"; fi

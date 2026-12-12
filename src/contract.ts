@@ -37,3 +37,49 @@ export interface OperationsApi {
   memories: { memories: Memory[] };
   "schedule-preview": { times: string[]; timezone: string };
 }
+
+export interface BrowserControl {
+  action:
+    | "status"
+    | "preview"
+    | "pause"
+    | "release"
+    | "takeover"
+    | "scroll"
+    | "tab_switch"
+    | "tab_close"
+    | "session_close"
+    | "cancel"
+    | "upgrade"
+    | "cancel_upgrade";
+  session?: string;
+  id?: string;
+  view?: string;
+  x?: number;
+  y?: number;
+  index?: number;
+  up?: boolean;
+}
+export interface BrowserReport {
+  compatibility: {
+    state: string;
+    protocol: number;
+    expected: number;
+    outdated: boolean;
+    imageReady: boolean;
+    image: string;
+    target: string;
+  };
+  upgradePending?: boolean;
+  paused?: boolean;
+  sensitive?: boolean;
+  browser?: string;
+  stealth?: { engine: string; headless: boolean; channel: string };
+  sessions?: Record<string, { current: number; tabs: string[]; paused: boolean }>;
+  downloads?: { file?: string; size?: number; id: string; status: string }[];
+  history?: { id: string; action: string; status: string; created: number; position: number }[];
+  image?: string;
+  view?: string;
+  width?: number;
+  height?: number;
+}
