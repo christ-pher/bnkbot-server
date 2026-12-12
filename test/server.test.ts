@@ -1517,7 +1517,7 @@ test("bnk_browser Pi extension executes open, forms, batch, select, and vision l
   const net = await import("node:net");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-browser-ext-test-"));
   const sockPath = path.join(tmpDir, "browse.sock");
-  const receivedReqs: Array<{ argv: string[]; steps?: unknown[] }> = [];
+  const receivedReqs: Array<{ argv: string[]; steps?: unknown[]; session?: string; commandId?: string; params?: unknown }> = [];
   const tinyPng = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
     "base64"
@@ -1614,10 +1614,13 @@ test("bnk_browser Pi extension executes open, forms, batch, select, and vision l
       }>;
     };
     const mod = (await import(`${stubExtPath}?t=${Date.now()}`)) as {
-      default: (pi: { registerTool: (def: unknown) => void }) => void;
+      default: (pi: { registerTool: (def: unknown) => void; on: (event:string,hook:Hook)=>void }) => void;
     };
+    type Hook = (event:{prompt?:string})=>Promise<void>;
+    const hooks:Record<string,Hook>={};
     const registered: ToolDef[] = [];
     mod.default({
+      on(event,hook){ hooks[event]=hook; },
       registerTool(def) {
         registered.push(def as ToolDef);
       },
@@ -1683,6 +1686,22 @@ test("bnk_browser Pi extension executes open, forms, batch, select, and vision l
       steps: [{ action: "drag", target: "e12", dx: 80, dy: 0 }],
     });
     assert.equal(batchDragRes.details.stepsCount, 1);
+
+    const initial = process.env.BNK_BROWSE_SESSION;
+    try {
+      await hooks.before_agent_start({prompt:"#browser-session scheduled-fixture\ncheck the page"});
+      const conditions=[{urlContains:"/done"}];
+      await tool.execute("call-7",{action:"verify",commandId:"step-7",conditions});
+      const request=receivedReqs.at(-1)!;
+      assert.equal(request.session,initial || "scheduled-fixture");
+      assert.equal(request.commandId,"step-7");
+      assert.deepEqual(request.params,{conditions});
+    } finally {
+      await hooks.agent_end({});
+    }
+    await tool.execute("call-8",{action:"result",id:"step-7"});
+    assert.equal(receivedReqs.at(-1)?.session,initial || "default");
+    assert.deepEqual(receivedReqs.at(-1)?.argv,["result","step-7"]);
 
     // 4. humanDrag unit verification: down -> stepped moves -> final exact coord -> up (and release on error)
     const browserLibPath = path.resolve(import.meta.dirname, "../docker/browser-lib.mjs");

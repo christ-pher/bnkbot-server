@@ -434,7 +434,7 @@ function startDaemon(): void {
   const child = spawn(process.execPath, [DAEMON], {
     detached: true,
     stdio: ["ignore", logFd, logFd],
-    env: { ...process.env, NODE_PATH: process.env.NODE_PATH || "/usr/local/lib/node_modules" },
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith("CRED_")&&key!=="BNK_SERVER_TOKEN")), NODE_PATH: process.env.NODE_PATH || "/usr/local/lib/node_modules" },
   });
   child.unref();
   try {
@@ -513,6 +513,17 @@ const BatchStepSchema = Type.Object({
 });
 
 export default function (pi: ExtensionAPI) {
+  const initialSession=process.env.BNK_BROWSE_SESSION;
+  const restore=()=>{
+    if(initialSession)process.env.BNK_BROWSE_SESSION=initialSession;
+    else delete process.env.BNK_BROWSE_SESSION;
+  };
+  pi.on?.("before_agent_start",async event=>{
+    restore();
+    const scheduled=event.prompt?.match(/^#browser-session (scheduled-[a-zA-Z0-9_-]{1,38})$/m);
+    if(scheduled&&!initialSession)process.env.BNK_BROWSE_SESSION=scheduled[1];
+  });
+  pi.on?.("agent_end",async()=>{restore()});
   pi.registerTool({
     name: "bnk_browser",
     label: "Stealth Browser",
@@ -548,13 +559,36 @@ export default function (pi: ExtensionAPI) {
         Type.Literal("eval"),
         Type.Literal("challenge"),
         Type.Literal("status"),
+        Type.Literal("verify"),
+        Type.Literal("checkpoint"),
+        Type.Literal("resume"),
+        Type.Literal("handoff"),
+        Type.Literal("session_list"),
+        Type.Literal("session_close"),
+        Type.Literal("download_list"),
+        Type.Literal("download_wait"),
+        Type.Literal("extract_table"),
+        Type.Literal("extract_schema"),
+        Type.Literal("snapshot_diff"),
+        Type.Literal("history"),
+        Type.Literal("result"),
+        Type.Literal("cancel"),
+        Type.Literal("console_errors"),
+        Type.Literal("pdf"),
+        Type.Literal("accessibility"),
+        Type.Literal("permissions"),
         Type.Literal("stop"),
       ]),
+      commandId: Type.Optional(Type.String({description:"Stable, unique operation ID. Reuse only for deduplication."})),
+      id: Type.Optional(Type.String({description:"Prior command ID for result/cancel or download ID for download_wait"})),
+      step: Type.Optional(Type.String({description:"Short non-sensitive checkpoint label"})),
+      conditions: Type.Optional(Type.Array(Type.Object({textVisible:Type.Optional(Type.String()),urlContains:Type.Optional(Type.String()),target:Type.Optional(Type.String())}))),
+      fields: Type.Optional(Type.Array(Type.Object({name:Type.String(),selector:Type.String(),type:Type.Optional(Type.Union([Type.Literal("text"),Type.Literal("number")]))}))),
       url: Type.Optional(Type.String({ description: "URL for open, read, tab_new, or wait" })),
       target: Type.Optional(Type.String({ description: "Element ref ('e12', 'f1e3'), selector, or scroll direction ('down'|'up'|'top'|'bottom')" })),
       to: Type.Optional(Type.String({ description: "Destination element ref ('e20', 'f1e4') or selector for action='drag'" })),
       text: Type.Optional(Type.String({ description: "Text to type, wait for, or JS code for eval" })),
-      value: Type.Optional(Type.String({ description: "Option value/label for select (works on native <select> AND React/ARIA comboboxes), or 'accept'|'dismiss' for dialogs" })),
+      value: Type.Optional(Type.String({ description: "Option value/label for select (works on native <select> AND React/ARIA comboboxes), or 'accept-once'|'dismiss' for dialogs" })),
       key: Type.Optional(Type.String({ description: "Key for press (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown')" })),
       at: Type.Optional(Type.String({ description: "Viewport coordinates 'x,y' for click or drag start (from look screenshot)" })),
       toAt: Type.Optional(Type.String({ description: "Destination viewport coordinates 'x,y' for action='drag'" })),
@@ -587,11 +621,47 @@ export default function (pi: ExtensionAPI) {
       scrollRounds: Type.Optional(Type.Number()),
       filter: Type.Optional(Type.String()),
       allOrigins: Type.Optional(Type.Boolean()),
-      session: Type.Optional(Type.String({ description: "Named tab session (default 'default'; use a dedicated name in background/cron runs)" })),
+      session: Type.Optional(Type.String({ description: "Plain names share the interactive login. Use isolated-<name> for private cookies. Keep the assigned session for scheduled work." })),
       timeout: Type.Optional(Type.Number({ description: "Action timeout in ms" })),
     }),
-    async execute(_id, params) {
+    async execute(_id, params, signal) {
       const session = params.session || process.env.BNK_BROWSE_SESSION || "default";
+      const commandId = params.commandId || crypto.randomUUID();
+      const invoke=async(payload:Record<string,unknown>)=>{
+        if(signal?.aborted)throw Error("Cancelled before browser execution");
+        const cancel=()=>{void sendSocket({session,argv:["cancel",commandId]},3000).catch(()=>{})};
+        signal?.addEventListener("abort",cancel,{once:true});
+        try {
+          return await daemonCall({...payload,commandId,deadline:Date.now()+90000});
+        }catch(err){
+          throw Error("Unknown outcome. Inspect result for "+commandId+" before repeating. "+String(err));
+        }finally{signal?.removeEventListener("abort",cancel)}
+      };
+      const extraActions = [
+        "verify", "checkpoint", "resume", "handoff", "session_list", "session_close",
+        "download_list", "download_wait", "extract_table", "extract_schema", "snapshot_diff",
+        "history", "result", "cancel", "console_errors", "pdf", "accessibility", "permissions"
+      ];
+      if (extraActions.includes(params.action)) {
+        const {action,id,step,fields,conditions,target,timeout}=params;
+        const argv=[action];
+        if(action==="cancel"||action==="result"){
+          if(!id)throw Error("Prior command ID required");
+          argv.push(id);
+        }
+        if(timeout)argv.push("--timeout",String(timeout));
+        const r=await invoke({argv,session,params:{id,step,fields,conditions,target}});
+        if(r.ok && action==="handoff" && process.env.BNK_AGENT_ID){
+          const agent=encodeURIComponent(process.env.BNK_AGENT_ID);
+          const response=await fetch((process.env.BNK_INTERNAL_URL||"http://127.0.0.1:8787")+"/api/agents/"+agent+"/notify",{
+            method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+process.env.BNK_SERVER_TOKEN},
+            body:JSON.stringify({title:"Browser paused",message:"Review session "+session+" in the agent browser inspector."}),signal:AbortSignal.timeout(5000)
+          }).catch(()=>null);
+          if(!response?.ok)r.text=(r.text||"")+" Push unavailable. Tell the user this session is paused.";
+        }
+        return {content:[{type:"text" as const,text:r.error||r.text||"ok"}],details:r.data||{},isError:!r.ok};
+      }
+      if(params.savePath && !path.resolve(params.savePath).startsWith("/workspace/"))throw Error("Use a screenshot path inside /workspace");
       const wantScreenshot = params.action === "look" || params.screenshot === true;
       const pushCommonFlags = (argv: string[], defaultInteractive: boolean) => {
         const useInteractive = params.interactive ?? defaultInteractive;
@@ -650,14 +720,13 @@ export default function (pi: ExtensionAPI) {
         if (params.includeForms) argv.push("--forms");
         if (params.maxChars) argv.push("--max-chars", String(params.maxChars));
         if (params.timeout) argv.push("--timeout", String(params.timeout));
-        reply = assertOk(
-          await daemonCall({
+        reply = await invoke({
             argv,
             session,
             steps: params.steps,
             includeForms: Boolean(params.includeForms),
-          })
-        );
+          });
+        if(!reply.ok)return {isError:true,content:[{type:"text",text:reply.text||reply.error||"Batch failed"}],details:reply.data||{}};
       } else {
         const argv: string[] = [];
         switch (params.action) {
@@ -792,8 +861,8 @@ export default function (pi: ExtensionAPI) {
             if (params.tabIndex !== undefined) argv.push(String(params.tabIndex));
             break;
           case "dialogs":
-            if (params.value !== "accept" && params.value !== "dismiss") {
-              throw new Error("action='dialogs' requires value='accept' or 'dismiss'");
+            if (params.value !== "accept-once" && params.value !== "dismiss") {
+              throw new Error("action='dialogs' requires value='accept-once' or 'dismiss'");
             }
             argv.push("dialogs", params.value);
             break;
@@ -815,7 +884,7 @@ export default function (pi: ExtensionAPI) {
             argv.push("stop");
             break;
         }
-        reply = assertOk(await daemonCall({ argv, session }));
+        reply = assertOk(await invoke({ argv, session }));
       }
 
       textParts.push(reply.text || "ok");

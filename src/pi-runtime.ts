@@ -867,6 +867,7 @@ class AgentProcess {
     images?: ImageAttachment[];
     files?: FileAttachment[];
     streamingBehavior?: "steer" | "followUp";
+    browserSession?: string;
     source?: "chat" | "cron" | "task" | "wake";
   }): Promise<{ disposition: string }> {
     const source = opts.source ?? "chat";
@@ -900,6 +901,7 @@ class AgentProcess {
     }
 
     let promptMessage = opts.message;
+    if (source !== "chat") promptMessage = "#browser-session " + (opts.browserSession ?? "scheduled-"+source) + "\n" + promptMessage + "\n[Browser isolation: keep the scheduled session specified above for browser and credential calls. Close it when done. Do not use the interactive default session.]";
     if (source === "cron") {
       promptMessage +=
         "\n\n[Scheduler note: Follow this job's reporting instructions. If this is a silent-unless-triggered check and nothing notable came up, reply with exactly [SILENT] and nothing else (your run is still logged in cron history without messaging the user). If this is an always-report job, reply normally.]";
@@ -947,7 +949,7 @@ class AgentProcess {
 
   async promptAndWait(opts: {
     message: string;
-    source: "cron" | "task" | "wake";
+    browserSession?: string; source: "cron" | "task" | "wake";
     timeoutMs?: number;
   }): Promise<string> {
     const defaultTimeout = Number(process.env.BNK_RUN_TIMEOUT_MS) || 2_700_000;
@@ -984,6 +986,7 @@ class AgentProcess {
         const { disposition } = await this.prompt({
           message: opts.message,
           source: opts.source,
+          browserSession: opts.browserSession,
           streamingBehavior: "followUp",
         });
 
@@ -1477,7 +1480,7 @@ export class PiRuntimeManager {
     return this.getOrCreate(agentId).prompt({ ...opts, source: "chat" });
   }
 
-  async promptAndWait(agentId: string, opts: { message: string; source: "cron" | "task" | "wake"; timeoutMs?: number }) {
+  async promptAndWait(agentId: string, opts: { message: string; browserSession?: string; source: "cron" | "task" | "wake"; timeoutMs?: number }) {
     const id=crypto.randomUUID();
     this.journal?.queue(id,agentId,opts.source);
     try {

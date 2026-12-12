@@ -425,6 +425,7 @@ export class GroupRuntimeManager {
         "BNK_WORKSPACE_DIR=/workspace",
         "-e",
         "BNK_SERVER_TOKEN",
+        "-e", "BNK_BROWSE_SESSION=group-"+groupId.slice(0,40),
         containerName,
         "pi",
         "--mode",
@@ -477,6 +478,7 @@ export class GroupRuntimeManager {
         BNK_GROUP_ID: groupId,
         BNK_WORKSPACE_DIR: paths.workspace,
         BNK_SERVER_TOKEN: this.getAgentToken(agent.id),
+        BNK_BROWSE_SESSION:"group-"+groupId.slice(0,40),
       },
     });
   }
