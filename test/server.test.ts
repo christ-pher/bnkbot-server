@@ -404,6 +404,25 @@ test("HTTP API, agent workspace scaffolding, crons, tasks, auth, and live Docker
     assert.equal(wsSched.containerCrontab.length, 1);
     assert.equal(wsSched.containerCrontab[0].schedule, "*/5 * * * *");
     assert.equal(wsSched.containerCrontab[0].command, "/workspace/scripts/health.sh");
+    const schedules = await fetch(base + "/api/crons?includeContainer=1", { headers });
+    const combined = await schedules.json() as {
+      crons: unknown[];
+      containerCrons: Array<{ id: string; agentId: string; command: string; enabled: boolean }>;
+    };
+    assert.equal(combined.crons.length, 1);
+    if (app.store.getAgent(agents[0].id)?.runtime === "docker") {
+      assert.equal(combined.containerCrons.length, 1);
+      const [job] = combined.containerCrons;
+      assert.equal(job.agentId, agents[0].id);
+      assert.equal(job.enabled, true);
+      assert.equal(job.command, "/workspace/scripts/health.sh");
+      const stale = await fetch(base + "/api/agents/" + job.agentId + "/crontab", {
+        headers, method: "PATCH", body: JSON.stringify({ id: "stale", enabled: false }),
+      });
+      assert.equal(stale.status, 409);
+    } else {
+      assert.deepEqual(combined.containerCrons, []);
+    }
     fs.rmSync(crontabPath, { force: true });
 
     // If local inference server is live, test an end-to-end Pi RPC streaming chat + cron tick + overlap serialization!

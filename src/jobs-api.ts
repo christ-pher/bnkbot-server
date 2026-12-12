@@ -1,3 +1,4 @@
+import { publicSchedule } from "./container-cron.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readJsonBody, sendJson } from "./http.ts";
 import type { Store } from "./store.ts";
@@ -18,7 +19,11 @@ export async function jobsApi(
   // --- Crons ---
   if (pathname === "/api/crons" && method === "GET") {
     const agentId = auth.role === "agent" ? auth.agentId : url.searchParams.get("agentId") || undefined;
-    sendJson(res, 200, { crons: store.listCrons(agentId) });
+    const containerCrons = auth.role === "admin" && url.searchParams.get("includeContainer") === "1"
+      ? store.listAgents()
+      .filter((a) => a.runtime === "docker" && (!agentId || a.id === agentId))
+      .flatMap((a) => store.readContainerCrontab(a.id).map(publicSchedule)) : undefined;
+    sendJson(res, 200, { crons: store.listCrons(agentId), containerCrons });
     return;
   }
 

@@ -1,3 +1,4 @@
+import { parseContainerCrons } from "./container-cron.ts";
 import { readJson, writeJsonAtomic } from "./persistence.ts";
 import { detectHostTimezone } from "./docker.ts";
 import crypto from "node:crypto";
@@ -2123,25 +2124,16 @@ export class Store {
     };
   }
 
-  readContainerCrontab(agentId: string): Array<{ schedule: string; command: string; raw: string }> {
-    const paths = this.getAgentPaths(agentId);
-    const file = path.join(paths.agentDir, "crontab.txt");
-    if (!fs.existsSync(file)) return [];
-    const text = fs.readFileSync(file, "utf8");
-    const entries: Array<{ schedule: string; command: string; raw: string }> = [];
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#")) continue;
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(line)) continue;
-      if (line.startsWith("@")) {
-        const m = line.match(/^(@\S+)\s+(.+)$/);
-        if (m) entries.push({ schedule: m[1], command: m[2].trim(), raw: line });
-        continue;
-      }
-      const m = line.match(/^(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+(.+)$/);
-      if (m) entries.push({ schedule: m[1], command: m[2].trim(), raw: line });
+  readContainerCrontab(agentId: string) {
+    const file = path.join(this.getAgentPaths(agentId).agentDir, "crontab.txt");
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size > 1024 * 1024) return [];
+      return parseContainerCrons(agentId, fs.readFileSync(file, "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return [];
     }
-    return entries;
   }
 
   setBuiltInExtensionEnabled(agentId: string, extId: string, enabled: boolean): AgentRecord | undefined {

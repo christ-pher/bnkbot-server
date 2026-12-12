@@ -1,6 +1,7 @@
 import {browserControl,browserCompatibility,BrowserUpgrades,browserProtocol} from "./browser-control.ts";
 import type { BrowserControl } from "./contract.ts";
 import {readJsonBody,sendJson} from "./http.ts";
+import { publicSchedule, toggleScript } from "./container-cron.ts";
 import {jobsApi} from "./jobs-api.ts";
 import { Operations } from "./operations.ts";
 import { execFileSync, spawn } from "node:child_process";
@@ -2499,6 +2500,40 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             runtime: agent.runtime,
             container,
           });
+          return;
+        }
+
+        if (sub === "crontab" && method === "PATCH") {
+          if (auth.role !== "admin" || agent.runtime !== "docker") {
+            sendJson(res, 403, { error: "Container schedules require an administrator and Docker agent." });
+            return;
+          }
+          const { id, enabled } = await readJsonBody(req);
+          if (typeof id !== "string" || typeof enabled !== "boolean") {
+            sendJson(res, 400, { error: "Schedule id and enabled flag required." });
+            return;
+          }
+          const entry = store.readContainerCrontab(agentId).find((row) => row.id === id);
+          if (!entry) {
+            sendJson(res, 409, { error: "Schedule changed. Refresh and try again." });
+            return;
+          }
+          if (entry.enabled !== enabled) {
+            const result = await runtime.execWithEnv(agentId, toggleScript(entry), {}, 15000);
+            if (result.exitCode !== 0) {
+              sendJson(res, result.exitCode === 42 ? 409 : 502, {
+                error: result.exitCode === 42 ? "Schedule changed. Refresh and try again."
+                  : "Could not verify container schedule. Refresh to check its state.",
+              });
+              return;
+            }
+          }
+          const updated = store.readContainerCrontab(agentId).find((row) => row.id === id);
+          if (updated?.enabled !== enabled) {
+            sendJson(res, 409, { error: "Schedule changed. Refresh and try again." });
+            return;
+          }
+          sendJson(res, 200, { job: publicSchedule(updated) });
           return;
         }
 
