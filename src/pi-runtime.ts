@@ -222,9 +222,9 @@ class AgentProcess {
   private idleWaiters: Array<() => void> = [];
   private backgroundQueue: Promise<unknown> = Promise.resolve();
   private currentSource: "chat" | "cron" | "task" | "wake" = "chat";
-  private deferredCronMessages: ChatMessage[] = [];
-  private cronRunHadSilentSentinel = false;
-  private isSilentCapableSource(src = this.currentSource): boolean {
+  private automationReply = "";
+  private pendingChat?: { message: string; prompt: string };
+  private isAutomation(src = this.currentSource): boolean {
     return src === "cron" || src === "wake";
   }
   private deferredReload = false;
@@ -236,6 +236,7 @@ class AgentProcess {
   contextStats?: ContextStats;
 
   private readonly store: Store;
+  private readonly journal?: QueueJournal;
   private readonly usage?: (thread:string,tokens:number)=>void;
   private readonly emit: (event: ServerEvent) => void;
   private readonly hasConnectedClients: () => boolean;
@@ -245,6 +246,7 @@ class AgentProcess {
   constructor(opts: {
     agentId: string;
     store: Store;
+    journal?: QueueJournal;
     usage?: (thread:string,tokens:number)=>void;
     emit: (event: ServerEvent) => void;
     hasConnectedClients: () => boolean;
@@ -254,6 +256,7 @@ class AgentProcess {
     this.agentId = opts.agentId;
     this.store = opts.store;
     this.emit = opts.emit;
+    this.journal = opts.journal;
     this.usage = opts.usage;
     this.hasConnectedClients = opts.hasConnectedClients;
     this.getInternalUrl = opts.getInternalUrl;
@@ -502,6 +505,7 @@ class AgentProcess {
     if (type === "agent_start") {
       this.isStreaming = true;
       this.runOutputs = [];
+      this.automationReply = "";
       this.runTools.clear();
       this.runError = null;
       this.emit({ type: "agent_status", agentId: this.agentId, isStreaming: true, source: this.currentSource });
@@ -534,7 +538,7 @@ class AgentProcess {
       const aborted = rec.aborted === true;
       const errMsg = typeof rec.errorMessage === "string" && rec.errorMessage.trim() ? rec.errorMessage.trim() : "";
       const result = rec.result && typeof rec.result === "object" ? (rec.result as Record<string, unknown>) : null;
-      if (!aborted && !errMsg && (result || type === "auto_compaction_end")) {
+      if (!(this.isStreaming && this.isAutomation()) && !aborted && !errMsg && (result || type === "auto_compaction_end")) {
         const reason = typeof rec.reason === "string" ? rec.reason : type === "auto_compaction_end" ? "threshold" : "manual";
         const isAuto = reason === "threshold" || reason === "overflow" || type === "auto_compaction_end";
         const tokensBefore =
@@ -562,8 +566,25 @@ class AgentProcess {
     }
 
     if (type === "turn_start") {
+      this.automationReply = "";
       this.draft = { text: "", thinking: "", tools: new Map() };
       this.turnUpdatedContext = false;
+      return;
+    }
+
+    // Pi can accept a steering request while a scheduled turn is still producing
+    // output. Keep that turn private until Pi actually consumes the chat input.
+    if (type === "message_start" && this.pendingChat) {
+      const message = rec.message as Record<string, unknown> | undefined;
+      if (
+        message?.role === "user" &&
+        extractTextBlocks(message.content).text.trim() === this.pendingChat.prompt.trim()
+      ) {
+        this.currentSource = "chat";
+        this.lastUserPrompt = this.pendingChat.message;
+        this.pendingChat = undefined;
+        this.automationReply = "";
+      }
       return;
     }
 
@@ -573,12 +594,12 @@ class AgentProcess {
       if (!this.draft) this.draft = { text: "", thinking: "", tools: new Map() };
       if (ev.type === "text_delta" && typeof ev.delta === "string") {
         this.draft.text += ev.delta;
-        if (!(this.isSilentCapableSource() && this.deferredCronMessages.length > 0)) {
+        if (!this.isAutomation()) {
           this.emit({ type: "text_delta", agentId: this.agentId, delta: ev.delta });
         }
       } else if (ev.type === "thinking_delta" && typeof ev.delta === "string") {
         this.draft.thinking += ev.delta;
-        if (!(this.isSilentCapableSource() && this.deferredCronMessages.length > 0)) {
+        if (!this.isAutomation()) {
           this.emit({ type: "thinking_delta", agentId: this.agentId, delta: ev.delta });
         }
       }
@@ -595,7 +616,9 @@ class AgentProcess {
       };
       this.draft.tools.set(toolCall.id, toolCall);
       this.runTools.add(toolCall.name);
-      if (!(this.isSilentCapableSource() && this.deferredCronMessages.length > 0)) {
+      if (this.isAutomation()) {
+        this.journal?.automationTool(this.agentId, toolCall.name);
+      } else {
         this.emit({ type: "tool_start", agentId: this.agentId, toolCall });
       }
       return;
@@ -606,7 +629,7 @@ class AgentProcess {
       const output = extractToolText(rec.partialResult);
       const existing = this.draft?.tools.get(id);
       if (existing) existing.output = output;
-      if (!(this.isSilentCapableSource() && this.deferredCronMessages.length > 0)) {
+      if (!this.isAutomation()) {
         this.emit({ type: "tool_update", agentId: this.agentId, toolCallId: id, output });
       }
       return;
@@ -623,7 +646,7 @@ class AgentProcess {
         existing.output = output;
         existing.durationMs = durationMs;
       }
-      if (!(this.isSilentCapableSource() && this.deferredCronMessages.length > 0)) {
+      if (!this.isAutomation()) {
         this.emit({
           type: "tool_end",
           agentId: this.agentId,
@@ -670,68 +693,46 @@ class AgentProcess {
       const toolCalls = draft ? [...draft.tools.values()] : [];
       const error = draft?.error || (typeof msg?.errorMessage === "string" ? msg.errorMessage : undefined);
 
+      if (this.isAutomation()) {
+        // A turn can be followed by more tools or another text-only turn. Only
+        // publish the last completed answer once Pi settles the entire run.
+        const usedTools =
+          toolCalls.length > 0 ||
+          msg?.stopReason === "toolUse" ||
+          (Array.isArray(msg?.content) && msg.content.some((block) => block?.type === "toolCall"));
+        if (error || msg?.stopReason === "error") {
+          this.runError = error || "Model returned an error";
+        }
+        // A successful Pi retry supersedes a transient provider error.
+        if (!error && msg?.stopReason === "stop") this.runError = null;
+        this.automationReply =
+          usedTools || error || msg?.stopReason === "aborted" || isSilentCronReply(text) ? "" : text;
+        return;
+      }
+
       if (text || toolCalls.length > 0 || error) {
-        // Silent cron/wake runs: buffer the trigger & intermediate tool-call turns (even if
-        // narrated) until the bot emits a real non-silent final message (or error). If it
-        // ends with [SILENT]/HEARTBEAT_OK, drop buffered clutter so chat stays quiet.
-        if (this.isSilentCapableSource() && !error) {
-          if (text && isSilentCronReply(text)) {
-            this.cronRunHadSilentSentinel = true;
-            this.deferredCronMessages = [];
-            return;
-          }
-          if (toolCalls.length > 0 && this.deferredCronMessages.length > 0) {
-            this.deferredCronMessages.push({
-              id: crypto.randomUUID(),
-              role: "assistant",
-              text,
-              thinking: thinking || undefined,
-              toolCalls,
-              timestamp: Date.now(),
-              source: this.currentSource,
-            });
-            return;
-          }
-        }
-
-        if (this.deferredCronMessages.length > 0) {
-          for (const deferred of this.deferredCronMessages.splice(0)) {
-            const stored = this.store.appendMessage(this.agentId, deferred);
-            this.emit({
-              type: deferred.role === "assistant" ? "message_final" : "message_created",
-              agentId: this.agentId,
-              message: stored,
-            });
-          }
-        }
-
         if (text) this.runOutputs.push(text);
-        const finalMessage: ChatMessage = {
-          id: crypto.randomUUID(),
-          role: "assistant",
-          text,
-          thinking: thinking || undefined,
-          toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-          timestamp: Date.now(),
-          source: this.currentSource,
-          error,
-        };
-        this.store.appendMessage(this.agentId, finalMessage);
-        this.emit({ type: "message_final", agentId: this.agentId, message: finalMessage });
-        const updated = this.store.getAgent(this.agentId);
-        if (updated) this.emit({ type: "agent_updated", agent: updated });
+        this.publishReply(text, error, thinking, toolCalls);
       }
       return;
     }
 
     if (type === "agent_settled") {
       const aborted = Boolean(rec.aborted);
-      const wasSilentCron = this.isSilentCapableSource() && this.cronRunHadSilentSentinel;
+      const automation = this.isAutomation();
+      if (automation) {
+        const reply = this.automationReply;
+        this.automationReply = "";
+        if (this.runError) {
+          this.publishReply("", this.runError);
+        } else if (!aborted && reply) {
+          this.runOutputs.push(reply);
+          this.publishReply(reply);
+        }
+      }
       const settledSource = this.currentSource;
       const lastReply = this.runOutputs[this.runOutputs.length - 1]?.trim() || "";
       const finalText = lastReply || (this.runError ? `Error: ${this.runError}` : "");
-      this.deferredCronMessages = [];
-      this.cronRunHadSilentSentinel = false;
       this.isStreaming = false;
       this.statusText = undefined;
       this.emit({ type: "agent_status", agentId: this.agentId, isStreaming: false });
@@ -772,7 +773,7 @@ class AgentProcess {
         } else {
           w.resolve(
             combinedOutput ||
-              (aborted ? "(aborted)" : wasSilentCron ? "" : "(completed with no text output)")
+              (automation ? "" : aborted ? "(aborted)" : "(completed with no text output)")
           );
         }
       }
@@ -792,6 +793,23 @@ class AgentProcess {
         message: `Extension error (${String(rec.extensionPath ?? "")}): ${String(rec.error ?? "")}`,
       });
     }
+  }
+
+  private publishReply(text: string, error?: string, thinking?: string, tools?: ToolCallItem[]): void {
+    const message: ChatMessage = {
+      id: crypto.randomUUID(),
+      role: "assistant",
+      text,
+      ...(thinking ? { thinking } : {}),
+      ...(tools?.length ? { toolCalls: tools } : {}),
+      timestamp: Date.now(),
+      source: this.currentSource,
+      error,
+    };
+    const stored = this.store.appendMessage(this.agentId, message);
+    this.emit({ type: "message_final", agentId: this.agentId, message: stored });
+    const updated = this.store.getAgent(this.agentId);
+    if (updated) this.emit({ type: "agent_updated", agent: updated });
   }
 
   private handleExtensionUiRequest(rec: Record<string, unknown>): void {
@@ -878,8 +896,12 @@ class AgentProcess {
     source?: "chat" | "cron" | "task" | "wake";
   }): Promise<{ disposition: string }> {
     const source = opts.source ?? "chat";
-    this.currentSource = source;
-    this.lastUserPrompt = opts.message;
+    const steeringAutomation = source === "chat" && this.isStreaming && this.isAutomation();
+    if (!steeringAutomation) {
+      this.pendingChat = undefined;
+      this.currentSource = source;
+      this.lastUserPrompt = opts.message;
+    }
 
     const savedFiles =
       opts.files && opts.files.length > 0
@@ -895,12 +917,7 @@ class AgentProcess {
       timestamp: Date.now(),
       source,
     };
-    this.cronRunHadSilentSentinel = false;
-    if (this.isSilentCapableSource(source)) {
-      // Defer writing the trigger event marker until the bot produces a non-silent reply or error.
-      this.deferredCronMessages = [userMsg];
-    } else {
-      this.deferredCronMessages = [];
+    if (!this.isAutomation(source)) {
       const storedUserMsg = this.store.appendMessage(this.agentId, userMsg);
       this.emit({ type: "message_created", agentId: this.agentId, message: storedUserMsg });
       const updated = this.store.getAgent(this.agentId);
@@ -909,6 +926,9 @@ class AgentProcess {
 
     let promptMessage = opts.message;
     if (source !== "chat") promptMessage = "#browser-session " + (opts.browserSession ?? "scheduled-"+source) + "\n" + promptMessage + "\n[Browser isolation: keep the scheduled session specified above for browser and credential calls. Close it when done. Do not use the interactive default session.]";
+    if (this.isAutomation(source)) {
+      promptMessage += "\n[Write only the user-facing result in your final reply. Omit internal reasoning, process narration, and announcements that you will send an alert.]";
+    }
     if (source === "cron") {
       promptMessage +=
         "\n\n[Scheduler note: Follow this job's reporting instructions. If this is a silent-unless-triggered check and nothing notable came up, reply with exactly [SILENT] and nothing else (your run is still logged in cron history without messaging the user). If this is an always-report job, reply normally.]";
@@ -926,6 +946,8 @@ class AgentProcess {
       promptMessage = `${opts.message}\n\n[Attached files saved in your workspace — inspect them with read/bash:]\n${list}`;
     }
 
+    const pendingChat = steeringAutomation ? { message: opts.message, prompt: promptMessage } : undefined;
+    if (pendingChat) this.pendingChat = pendingChat;
     const payload: Record<string, unknown> = {
       type: "prompt",
       message: promptMessage,
@@ -946,6 +968,7 @@ class AgentProcess {
       const data = (await this.sendCommand(payload)) as { disposition?: string } | undefined;
       return { disposition: data?.disposition ?? "started" };
     } catch (err) {
+      if (this.pendingChat === pendingChat) this.pendingChat = undefined;
       if (!wasStreaming) {
         this.isStreaming = false;
         this.flushIdleWaiters();
@@ -979,7 +1002,9 @@ class AgentProcess {
         entry = {
           resolve: (out) => {
             clearTimeout(timer);
-            resolve(out);
+            // A user steer can finish the run as a normal chat reply. Do not
+            // send that reply a second time as the automation notification.
+            resolve(this.isAutomation(opts.source) && this.currentSource === "chat" ? "" : out);
           },
           reject: (err) => {
             clearTimeout(timer);
@@ -1351,6 +1376,7 @@ class AgentProcess {
 }
 
 interface QueueJournal {
+  automationTool: (agentId: string, name: string) => void;
   queue:(id:string,agentId:string,source:string)=>void;
   finishQueued:(id:string,failed:boolean)=>void;
 }
@@ -1388,7 +1414,7 @@ export class PiRuntimeManager {
       proc = new AgentProcess({
         agentId,
         store: this.store,
-        emit: this.emit, usage: this.usage,
+        emit: this.emit, usage: this.usage, journal: this.journal,
         hasConnectedClients: this.hasConnectedClients,
         getInternalUrl: this.getInternalUrl,
         authToken: this.getAgentToken(agentId),

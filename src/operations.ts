@@ -75,12 +75,15 @@ export class Operations {
     else if (e.type === "group_turn_done" && e.settled) finish(e.failed ? "failed" : "completed");
     else if (e.type === "group_status" && !e.isRunning) finish("interrupted");
     else if (e.type === "tool_start" || e.type === "group_tool_start")
-      this.db
-        .prepare("UPDATE runs SET tools=json_insert(tools,'$[#]',?) WHERE thread=? AND status='running'")
-        .run(e.toolCall.name, thread);
+      this.recordTool(thread, e.toolCall.name);
     else if (e.type === "agent_deleted" || e.type === "group_deleted") {
       this.db.prepare("DELETE FROM runs WHERE thread=? OR agentId=?").run(thread, agent ?? "");
     }
+  }
+  recordTool(thread: string, name: string) {
+    this.db
+      .prepare("UPDATE runs SET tools=json_insert(tools,'$[#]',?) WHERE thread=? AND status='running'")
+      .run(name, thread);
   }
   usage(thread: string, tokens: number) {
     if (Number.isSafeInteger(tokens) && tokens > 0)

@@ -1,0 +1,199 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createBnkServer } from "../src/index.ts";
+import type { ServerEvent } from "../src/types.ts";
+import { closeBrain } from "../src/brain.ts";
+
+for (const source of ["cron", "wake"] as const) {
+  test(source + " publishes only the settled alert and keeps tool names in Activity", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-alert-"));
+    const app = createBnkServer({
+      host: "127.0.0.1",
+      port: 0,
+      dataDir: dir,
+      authToken: "fixture",
+      defaultRuntime: "host",
+      enableCronLoop: false,
+    });
+    const { port } = await app.start();
+    const id = app.store.listAgents()[0].id;
+    t.after(async () => {
+      await app.close();
+      closeBrain(app.store.getAgentPaths(id).brainDb);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const proc = (app.runtime as any).getOrCreate(id);
+    const events: ServerEvent[] = [];
+    const broadcast = proc.emit;
+    proc.emit = (event: ServerEvent) => {
+      events.push(event);
+      broadcast(event);
+    };
+    proc.refreshContextStats = async () => {};
+    const send = (type: string, props = {}) => proc.handleLine(JSON.stringify({ type, ...props }));
+    const messages = () => app.store.getMessages(id);
+    const turn = (text: string, extra = {}) => {
+      send("turn_start");
+      send("message_update", { assistantMessageEvent: { type: "text_delta", delta: text } });
+      send("message_update", {
+        assistantMessageEvent: { type: "thinking_delta", delta: "private thoughts" },
+      });
+      const message = {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "private thoughts" },
+          { type: "text", text },
+        ],
+        ...extra,
+      };
+      send("message_end", { message });
+      send("turn_end", { message });
+    };
+    const run = (finish: () => void, aborted = false) => {
+      events.length = 0;
+      const before = messages().length;
+      proc.sendCommand = async () => {
+        send("agent_start");
+        send("turn_start");
+        send("tool_execution_start", {
+          toolName: "read",
+          toolCallId: "demo",
+          args: { path: "private file" },
+        });
+        send("tool_execution_update", {
+          toolCallId: "demo",
+          partialResult: { content: [{ type: "text", text: "internal" }] },
+        });
+        send("tool_execution_end", { toolCallId: "demo", result: "internal" });
+        send("turn_end", { message: { role: "assistant", content: "Checking deals" } });
+        turn("I will alert you");
+        finish();
+        assert.equal(messages().length, before);
+        send("agent_settled", { aborted });
+        return { disposition: "started" };
+      };
+      return app.runtime.promptAndWait(id, {
+        source,
+        message: "[Automation: test] internal trigger",
+        timeoutMs: 2000,
+      });
+    };
+    const activity = async () => {
+      const response = await fetch("http://127.0.0.1:" + port + "/api/activity", {
+        headers: { Authorization: "Bearer fixture" },
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()).runs[0];
+    };
+    const alert = "Deal found for $99";
+    assert.equal(await run(() => turn(alert)), alert);
+    assert.equal(messages().length, 1);
+    const [m] = messages();
+    assert.equal(m.text, alert);
+    assert.equal(m.source, source);
+    assert.equal(m.thinking, undefined);
+    assert.equal(m.toolCalls, undefined);
+    assert.equal(events.filter((e) => e.type === "message_final").length, 1);
+    assert.equal(events.find((e) => e.type === "run_settled")?.finalText, alert);
+    assert.doesNotMatch(
+      JSON.stringify(events),
+      /Checking deals|I will alert|private thoughts|internal|private file/,
+    );
+    const logged = await activity();
+    assert.deepEqual(logged.tools, ["read"]);
+    assert.equal(logged.status, "completed");
+    assert.equal(logged.source, source);
+    for (const text of ["Duplicate. [SILENT]", "HEARTBEAT_OK", ""]) {
+      assert.equal(await run(() => turn(text)), "");
+      assert.equal(messages().length, 1);
+      assert.equal(events.find((e) => e.type === "run_settled")?.finalText, undefined);
+      assert.ok(
+        !events.some((e) =>
+          [
+            "message_final",
+            "message_created",
+            "tool_start",
+            "tool_update",
+            "tool_end",
+            "thinking_delta",
+            "text_delta",
+          ].includes(e.type),
+        ),
+      );
+    }
+    assert.equal(await run(() => turn("Incomplete"), true), "");
+    assert.equal((await activity()).status, "interrupted");
+    assert.equal(await run(() => turn("Calling tool", { stopReason: "toolUse" })), "");
+    assert.equal(messages().length, 1);
+    await assert.rejects(
+      run(() => turn("partial text", { stopReason: "error", errorMessage: "Provider failed" })),
+      /Provider failed/,
+    );
+    assert.equal(messages().length, 2);
+    assert.equal(messages()[1].error, "Provider failed");
+    assert.equal(messages()[1].text, "");
+    assert.equal((await activity()).status, "failed");
+    assert.equal(await run(() => turn("Next alert")), "Next alert");
+    assert.equal(messages().length, 3);
+    assert.equal(
+      await run(() => {
+        turn("Incomplete", { stopReason: "error", errorMessage: "Transient failure" });
+        turn("Recovered", { stopReason: "stop" });
+      }),
+      "Recovered",
+    );
+    assert.equal(messages().length, 4);
+    assert.equal(messages()[3].text, "Recovered");
+    // A chat steer must not expose the tool turn already in flight, nor feed
+    // the subsequent chat answer back into a cron or wake notification.
+    events.length = 0;
+    proc.sendCommand = async (cmd: { streamingBehavior?: string }) => {
+      if (!cmd.streamingBehavior) {
+        send("agent_start");
+        send("turn_start");
+        await app.runtime.prompt(id, { message: "User steer", streamingBehavior: "steer" });
+        send("message_update", { assistantMessageEvent: { type: "text_delta", delta: "private tail" } });
+        send("turn_end", {
+          message: { role: "assistant", content: "private tail", stopReason: "toolUse" },
+        });
+        send("message_start", {
+          message: { role: "user", content: [{ type: "text", text: "User steer" }] },
+        });
+        turn("Chat response");
+        send("agent_settled");
+      }
+      return { disposition: "started" };
+    };
+    assert.equal(
+      await app.runtime.promptAndWait(id, { source, message: "Background check", timeoutMs: 2000 }),
+      "",
+    );
+    assert.doesNotMatch(JSON.stringify(events), /private tail/);
+    assert.deepEqual(
+      messages()
+        .slice(-2)
+        .map((m) => [m.source, m.text]),
+      [
+        ["chat", "User steer"],
+        ["chat", "Chat response"],
+      ],
+    );
+    proc.sendCommand = async () => ({ disposition: "started" });
+    events.length = 0;
+    await app.runtime.prompt(id, { message: "Ordinary chat" });
+    send("agent_start");
+    turn("Normal first answer");
+    turn("Normal follow-up");
+    send("agent_settled");
+    assert.deepEqual(
+      messages()
+        .slice(-3)
+        .map((m) => m.text),
+      ["Ordinary chat", "Normal first answer", "Normal follow-up"],
+    );
+    assert.ok(events.some((e) => e.type === "text_delta"));
+  });
+}

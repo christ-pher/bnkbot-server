@@ -2589,14 +2589,10 @@ test("agent and group reset purge Pi session files without cross-deleting group 
     //    must suppress BOTH buffered chat messages and finalText (no notification/clutter).
     type WakeProc = {
       currentSource: "chat" | "cron" | "task" | "wake";
-      deferredCronMessages: Array<Record<string, unknown>>;
       handleLine(line: string): void;
     };
     const proc = (app.runtime as unknown as { getOrCreate(id: string): WakeProc }).getOrCreate(agent.id);
     proc.currentSource = "wake";
-    proc.deferredCronMessages = [
-      { id: "trig-1", role: "system", text: "[Automation: Deal Monitor] Check changes", timestamp: Date.now(), source: "wake" },
-    ];
     proc.handleLine(JSON.stringify({ type: "agent_start" }));
     proc.handleLine(JSON.stringify({ type: "turn_start" }));
     proc.handleLine(

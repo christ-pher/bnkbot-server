@@ -534,6 +534,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   let upgradeTimer: NodeJS.Timeout | undefined;
   const runtime = new PiRuntimeManager({
     journal:{
+      automationTool: (agentId, name) => track(() => operations.recordTool("agent:" + agentId, name)),
       queue:(id,agentId,source)=>track(()=>operations.queue(id,agentId,source,store)),
       finishQueued:(id,failed)=>track(()=>operations.finishQueued(id,failed))
     },
