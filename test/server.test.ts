@@ -3055,7 +3055,7 @@ rl.on("line", (line) => {
   }
 });
 
-test("GET /api/agents/:id/messages supports cursor pagination with limit and before", async () => {
+test("Agent and group messages support cursor pagination with limit and before", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-msg-page-test-"));
   const app = createBnkServer({
     host: "127.0.0.1",
@@ -3081,6 +3081,24 @@ test("GET /api/agents/:id/messages supports cursor pagination with limit and bef
     }
 
     type PageResp = { messages: Array<{ id: string }>; hasMore: boolean; totalCount: number };
+
+    const group = app.store.createGroup({ name: "Paged group", memberIds: [agent.id] });
+    for (const message of app.store.getMessages(agent.id)) {
+      app.store.appendGroupMessage(group.id, message);
+    }
+    const groupPage = async (query: string) => {
+      const response = await fetch(`${base}/api/groups/${group.id}/messages${query}`, { headers });
+      assert.equal(response.status, 200);
+      return await response.json() as PageResp;
+    };
+    const recent = await groupPage("?limit=3");
+    assert.deepEqual(recent.messages.map(m => m.id), ["m5", "m6", "m7"]);
+    assert.equal(recent.hasMore, true);
+    assert.equal(recent.totalCount, 7);
+    const older = await groupPage("?limit=3&before=m5");
+    assert.deepEqual(older.messages.map(m => m.id), ["m2", "m3", "m4"]);
+    assert.equal((await groupPage("?limit=3&before=m2")).hasMore, false);
+    assert.equal((await groupPage("")).messages.length, 7);
 
     // Page 1: latest 3 (m5, m6, m7)
     const p1 = (await (await fetch(`${base}/api/agents/${agent.id}/messages?limit=3`, { headers })).json()) as PageResp;
