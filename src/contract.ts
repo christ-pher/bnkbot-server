@@ -71,6 +71,9 @@ export interface BrowserReport {
     target: string;
   };
   upgradePending?: boolean;
+  upgradeWait?: string;
+  upgradeStatus?: BrowserUpgradeRow["status"];
+  upgradeError?: string;
   paused?: boolean;
   sensitive?: boolean;
   browser?: string;
@@ -83,3 +86,22 @@ export interface BrowserReport {
   width?: number;
   height?: number;
 }
+
+export interface BrowserUpgradeRow {
+  id: string;
+  name: string;
+  target: string;
+  eligible: boolean;
+  wait?: string;
+  status: "available" | "waiting" | "browserBusy" | "upgrading" | "updated" | "failed" | "current" | "unavailable" | "missing" | "stopped";
+  error?: string;
+}
+
+export interface BrowserUpgradeReport {
+  automatic: boolean;
+  rows: BrowserUpgradeRow[];
+}
+export type BrowserUpgradeChange =
+  | { automatic: boolean }
+  | { targets: { id: string; target: string }[] }
+  | { cancel: string };

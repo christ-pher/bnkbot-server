@@ -532,7 +532,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     return safeSecretEqual(raw, expected) ? candidateId : null;
   }
 
-  const upgrades=new BrowserUpgrades();
+  const upgrades = new BrowserUpgrades(path.join(dataDir, "browser-upgrades.json"));
+  let nextDiscovery = 0;
   let upgradeTimer: NodeJS.Timeout | undefined;
   const runtime = new PiRuntimeManager({
     journal:{
@@ -1033,6 +1034,38 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       }
       if(auth.role==="admin" && method==="POST" && pathname==="/api/preferences")
         return sendJson(res,200,operations.update(await readJsonBody(req),store));
+      if (pathname === "/api/server/browser-upgrades" && (method === "GET" || method === "POST")) {
+        if (auth.role !== "admin" || !authToken) {
+          return sendJson(res, 403, { error: "Browser upgrades require configured admin authentication" });
+        }
+        const body = method === "POST" ? await readJsonBody(req) : null;
+        if (body && typeof body.automatic === "boolean") {
+          await upgrades.setAutomatic(body.automatic);
+        } else if (body && typeof body.cancel === "string") {
+          upgrades.cancel(body.cancel);
+        }
+        const rows = await upgrades.list(store.listAgents());
+        if (body && typeof body.automatic !== "boolean" && typeof body.cancel !== "string") {
+          if (readUpdateStatus()?.running) return sendJson(res, 409, { error: "Server update in progress" });
+          const targets = body.targets;
+          if (!Array.isArray(targets) || !targets.length) throw Error("Choose agents to upgrade");
+          // Only schedule the exact agents and image versions confirmed on the device.
+          const selected = targets.map(item => {
+            const row = rows.find(r => r.id === item?.id && r.target === item?.target);
+            if (!row || !row.eligible || store.getAgent(row.id)?.runtime !== "docker") {
+              throw Error("Available upgrades changed. Refresh and try again.");
+            }
+            return row;
+          });
+          upgrades.scheduleAll(selected);
+          for (const row of selected) {
+            row.status = "waiting";
+            row.eligible = false;
+            delete row.error;
+          }
+        }
+        return sendJson(res, body ? 202 : 200, { rows, automatic: upgrades.automatic });
+      }
       // --- VM Server Self-Update (admin only) ---
       if (pathname === "/api/server/update/status" && method === "GET") {
         sendJson(res, 200, {
@@ -2063,16 +2096,33 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           if(auth.role!=="admin"||!authToken){sendJson(res,403,{error:"Browser supervision requires configured admin authentication"});return;}
           if(agent.runtime!=="docker")throw Error("Browser supervision requires a Docker agent");
           const input=await readJsonBody(req) as unknown as BrowserControl;
+          const upgradeFields = () => ({
+            upgradePending: upgrades.pending(agentId),
+            upgradeWait: upgrades.waitReason(agentId),
+            upgradeStatus: upgrades.status(agentId),
+            upgradeError: upgrades.error(agentId),
+          });
+          if (upgrades.active(agentId) || runtime.isRebuilding(agentId)) {
+            if (input.action === "status") {
+              const compatibility = await browserCompatibility(agentId);
+              sendJson(res, 200, { compatibility, ...upgradeFields(), upgradeStatus: "upgrading" });
+              return;
+            }
+            throw Error("Agent container is currently upgrading. Try again shortly.");
+          }
           if(input.action==="upgrade"||input.action==="cancel_upgrade"){
             const compatibility=await browserCompatibility(agentId);
             if(input.action==="upgrade"){
-              if(!compatibility.imageReady || !compatibility.outdated)throw Error("No compatible upgrade available");
-              upgrades.pending.set(agentId,compatibility.target);
-            }else upgrades.pending.delete(agentId);
-            sendJson(res,200,{compatibility,upgradePending:upgrades.pending.has(agentId)});return;
+              if(!compatibility.imageReady || compatibility.state !== "running" ||
+                  (!compatibility.outdated && upgrades.status(agentId) !== "failed")) {
+                throw Error("No compatible upgrade available");
+              }
+              upgrades.schedule(agentId,compatibility.target);
+            }else upgrades.cancel(agentId);
+            sendJson(res,200,{compatibility,...upgradeFields()});return;
           }
           const report=await browserControl(agentId,input);
-          sendJson(res,200,{...report,upgradePending:upgrades.pending.has(agentId)});
+          sendJson(res,200,{...report,...upgradeFields()});
           return;
         }
         if (!sub && method === "GET") {
@@ -2148,6 +2198,10 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
 
         if (!sub && method === "DELETE") {
+          if (runtime.isRebuilding(agentId) || upgrades.active(agentId)) {
+            sendJson(res, 409, { error: "Agent container is currently upgrading. Wait for it to finish." });
+            return;
+          }
           const affectedGroupIds = store.getAgentGroupIds(agentId);
           for (const gid of affectedGroupIds) {
             if (groupRuntime.getStatus(gid).activeAgentId === agentId) {
@@ -2155,6 +2209,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             }
           }
           await runtime.stopAgent(agentId, true);
+          upgrades.clearJob(agentId);
           store.deleteAgent(agentId);
           for (const gid of affectedGroupIds) {
             const g = store.getGroup(gid);
@@ -2242,6 +2297,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
         if (sub === "rebuild" && method === "POST") {
           await runtime.rebuildContainer(agentId);
+          upgrades.clearJob(agentId);
           sendJson(res, 200, {
             rebuilt: true,
             containerState: getContainerState(agentId),
@@ -2640,13 +2696,24 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         if (!sub && method === "PATCH") {
           const prevMemberIds = [...group.memberIds];
           const body = await readJsonBody(req);
+          const nextMemberIds = Array.isArray(body.memberIds)
+            ? body.memberIds.filter((x): x is string => typeof x === "string")
+            : undefined;
+          if (nextMemberIds) {
+            const touched = new Set([...prevMemberIds, ...nextMemberIds]);
+            for (const aid of touched) {
+              if (prevMemberIds.includes(aid) === nextMemberIds.includes(aid)) continue;
+              if (runtime.isRebuilding(aid) || upgrades.active(aid)) {
+                sendJson(res, 409, { error: "A group member container is currently upgrading. Try again shortly." });
+                return;
+              }
+            }
+          }
           const updated = store.updateGroup(groupId, {
             name: typeof body.name === "string" ? body.name : undefined,
             description: typeof body.description === "string" ? body.description : undefined,
             color: typeof body.color === "string" ? body.color : undefined,
-            memberIds: Array.isArray(body.memberIds)
-              ? body.memberIds.filter((x): x is string => typeof x === "string")
-              : undefined,
+            memberIds: nextMemberIds,
           });
           if (!updated) {
             sendJson(res, 404, { error: `Group not found: ${groupId}` });
@@ -2669,6 +2736,10 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
 
         if (!sub && method === "DELETE") {
+          if (group.memberIds.some((aid) => runtime.isRebuilding(aid) || upgrades.active(aid))) {
+            sendJson(res, 409, { error: "A group member container is currently upgrading. Try again shortly." });
+            return;
+          }
           const prevMemberIds = [...group.memberIds];
           groupRuntime.abort(groupId);
           store.deleteGroup(groupId);
@@ -2802,6 +2873,10 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
 
         if (sub === "compact" && method === "POST") {
+          if (group.memberIds.some((aid) => runtime.isRebuilding(aid) || upgrades.active(aid))) {
+            sendJson(res, 409, { error: "A group member container is currently upgrading. Try again shortly." });
+            return;
+          }
           const result = await groupRuntime.compactGroup(groupId);
           sendJson(res, 200, { ok: true, ...result });
           return;
@@ -2817,6 +2892,10 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
 
         if (sub === "prompt" && method === "POST") {
+          if (group.memberIds.some((aid) => runtime.isRebuilding(aid) || upgrades.active(aid))) {
+            sendJson(res, 409, { error: "A group member container is currently upgrading. Try again shortly." });
+            return;
+          }
           const body = await readJsonBody(req);
           const message = typeof body.message === "string" ? body.message.trim() : "";
           const images = Array.isArray(body.images) ? (body.images as ImageAttachment[]) : undefined;
@@ -3005,9 +3084,25 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
       runtime.syncWakeHelpers();
       upgradeTimer=setInterval(()=>{
-        if(!upgrades.pending.size)return;
-        void upgrades.tick(id=>runtime.isStreaming(id)||activePromptWaiters.has(id)||store.getAgentGroupIds(id).some(g=>groupRuntime.getStatus(g).isRunning),
-          id=>runtime.rebuildContainer(id)).catch(()=>console.error("Could not apply pending browser upgrade"));
+        if (!authToken || (!upgrades.automatic && !upgrades.hasPending()) || readUpdateStatus()?.running) return;
+        if (upgrades.automatic && Date.now() >= nextDiscovery) {
+          nextDiscovery = Date.now() + 60_000;
+          void upgrades.discover(store.listAgents()).catch(() => console.warn("Cannot check for new browser images"));
+        }
+        if (!upgrades.hasPending()) return;
+        void upgrades.tick(
+          id => {
+            if (readUpdateStatus()?.running) return "VM maintenance is running.";
+            if (runtime.isRebuilding(id)) return "Container is currently rebuilding.";
+            if (activePromptWaiters.has(id)) return "A scheduled task or wake prompt is running.";
+            if (runtime.getPendingUiRequests(id).length ||
+                [...pendingCredRequests.values()].some(p => p.request.agentId === id)) return "Agent is waiting for input.";
+            if (runtime.getContextStats(id)?.compacting) return "Agent is compacting its context.";
+            if (runtime.isStreaming(id)) return "Agent is responding.";
+            if (store.getAgentGroupIds(id).some(g => groupRuntime.getStatus(g).isRunning)) return "A group chat is active.";
+          },
+          (id, image) => runtime.rebuildContainer(id, image)
+        ).catch(() => console.error("Could not check pending browser upgrades"));
       },15000);
       upgradeTimer.unref();
 
@@ -3028,7 +3123,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       return { port: actualPort, host };
     },
     async close(): Promise<void> {
-      clearInterval(upgradeTimer);upgrades.pending.clear();
+      clearInterval(upgradeTimer);upgrades.clear();
       for (const waiter of pendingCredRequests.values()) {
         clearTimeout(waiter.timer);
         waiter.resolve({ cancelled: true });

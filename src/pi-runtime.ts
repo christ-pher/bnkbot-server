@@ -1,12 +1,16 @@
+import { agentPackages, restorePackages } from "./agent-packages.ts";
 import {isSilentCronReply,LfLineSplitter,extractTextBlocks,extractToolText} from "./pi-protocol.ts";
 export {isSilentCronReply,LfLineSplitter} from "./pi-protocol.ts";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { recordEpisode } from "./brain.ts";
-import { ensureContainerRunning, removeContainer, restartContainer } from "./docker.ts";
+import { ensureContainerRunning, getContainerName, removeContainer, restartContainer } from "./docker.ts";
+
+const execFileAsync = promisify(execFile);
 import type { Store } from "./store.ts";
 import type {
   ChatMessage,
@@ -1383,6 +1387,7 @@ interface QueueJournal {
 export class PiRuntimeManager {
   private readonly journal?: QueueJournal;
   private processes = new Map<string, AgentProcess>();
+  private rebuilding = new Set<string>();
   private readonly store: Store;
   private readonly usage?: (thread:string,tokens:number)=>void;
   private readonly emit: (event: ServerEvent) => void;
@@ -1408,7 +1413,18 @@ export class PiRuntimeManager {
     this.getAgentToken = opts.getAgentToken;
   }
 
+  isRebuilding(agentId: string): boolean {
+    return this.rebuilding.has(agentId);
+  }
+
+  private assertNotRebuilding(agentId: string): void {
+    if (this.rebuilding.has(agentId)) {
+      throw new Error("Agent container is currently upgrading. Try again shortly.");
+    }
+  }
+
   private getOrCreate(agentId: string): AgentProcess {
+    this.assertNotRebuilding(agentId);
     let proc = this.processes.get(agentId);
     if (!proc) {
       proc = new AgentProcess({
@@ -1575,7 +1591,7 @@ export class PiRuntimeManager {
     }
   }
 
-  async stopAgent(agentId: string, removeDockerContainer = false): Promise<void> {
+  private async stopAgentInternal(agentId: string, removeDockerContainer = false): Promise<void> {
     const proc = this.processes.get(agentId);
     if (proc) {
       this.processes.delete(agentId);
@@ -1586,13 +1602,19 @@ export class PiRuntimeManager {
     }
   }
 
+  async stopAgent(agentId: string, removeDockerContainer = false): Promise<void> {
+    this.assertNotRebuilding(agentId);
+    await this.stopAgentInternal(agentId, removeDockerContainer);
+  }
+
   async restartContainer(agentId: string): Promise<void> {
+    this.assertNotRebuilding(agentId);
     const agent = this.store.getAgent(agentId);
     if (!agent) throw new Error(`Agent not found: ${agentId}`);
     if (agent.runtime !== "docker") {
       throw new Error("Agent is not running in Docker mode");
     }
-    await this.stopAgent(agentId, false);
+    await this.stopAgentInternal(agentId, false);
     const paths = this.store.ensureAgentFilesystem(agent);
     this.store.syncAgentPiConfig(agent);
     writeAgentWakeHelpers({
@@ -1612,28 +1634,43 @@ export class PiRuntimeManager {
     }
   }
 
-  async rebuildContainer(agentId: string): Promise<void> {
+  async rebuildContainer(agentId: string, image?: string): Promise<void> {
+    this.assertNotRebuilding(agentId);
     const agent = this.store.getAgent(agentId);
     if (!agent) throw new Error(`Agent not found: ${agentId}`);
     if (agent.runtime !== "docker") {
       throw new Error("Agent is not running in Docker mode");
     }
-    await this.stopAgent(agentId, true);
-    const paths = this.store.ensureAgentFilesystem(agent);
-    this.store.syncAgentPiConfig(agent);
-    writeAgentWakeHelpers({
-      agentDir: paths.agentDir,
-      internalUrl: this.getInternalUrl(agent.runtime === "docker"),
-      agentId: agent.id,
-      authToken: this.getAgentToken(agent.id),
-    });
-    ensureContainerRunning(
-      agent.id,
-      paths,
-      undefined,
-      this.store.getAgentGroupIds(agent.id),
-      this.store.getUserProfile().timezone
-    );
+    const packages = agentPackages(this.store.getAgentPaths(agentId).root);
+    this.rebuilding.add(agentId);
+    try {
+      await this.stopAgentInternal(agentId, true);
+      const paths = this.store.ensureAgentFilesystem(agent);
+      this.store.syncAgentPiConfig(agent);
+      writeAgentWakeHelpers({
+        agentDir: paths.agentDir,
+        internalUrl: this.getInternalUrl(agent.runtime === "docker"),
+        agentId: agent.id,
+        authToken: this.getAgentToken(agent.id),
+      });
+      ensureContainerRunning(
+        agent.id,
+        paths,
+        image,
+        this.store.getAgentGroupIds(agent.id),
+        this.store.getUserProfile().timezone
+      );
+      await restorePackages(agentId, packages);
+      try {
+        await execFileAsync("docker", ["exec", getContainerName(agentId), "pi", "--version"], { timeout: 10_000 });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message.split("\n")[0] : String(err);
+        console.error(`[pi-runtime] Post-rebuild Pi check failed for ${agentId}: ${detail}`);
+        throw new Error("Container rebuilt, but Pi startup check failed.");
+      }
+    } finally {
+      this.rebuilding.delete(agentId);
+    }
   }
 
   async stopAll(): Promise<void> {

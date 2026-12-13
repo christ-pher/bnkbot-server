@@ -35,6 +35,10 @@ try {
   });
   await assert.rejects(new BnkApi(base).operations("activity"), /Unauthorized/);
   assert.equal((await api.getHealth()).service, "bnk-agentd");
+  const upgrades = await api.browserUpgrades();
+  assert.equal(upgrades.automatic, false);
+  assert.ok(upgrades.rows.every(row => !row.eligible || row.status === "available"));
+  await assert.rejects(new BnkApi(base).browserUpgrades({ automatic: false }), /Unauthorized/);
   assert.equal(discoveries, 0);
   const [models] = await Promise.all([api.getModels(), api.getModels()]);
   assert.equal(discoveries, 1);

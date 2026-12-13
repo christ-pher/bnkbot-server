@@ -1469,6 +1469,15 @@ echo "UPDATE_DONE"
       "content-type": "application/json",
     };
 
+    const upgradesUrl = base + "/api/server/browser-upgrades";
+    for (const method of ["GET", "POST"]) {
+      assert.equal((await fetch(upgradesUrl, { method, headers: agentHeaders })).status, 403);
+    }
+    assert.deepEqual(await (await fetch(upgradesUrl, { headers: adminHeaders })).json(), { automatic: false, rows: [] });
+    assert.equal((await fetch(upgradesUrl, {
+      method: "POST", headers: adminHeaders, body: JSON.stringify({ targets: [{ id: agent.id, target: "stale" }] }),
+    })).status, 400);
+
     // Scoped agent token is BLOCKED (403) from server updates and container restart
     assert.equal((await fetch(`${base}/api/server/update/status`, { headers: agentHeaders })).status, 403);
     assert.equal(

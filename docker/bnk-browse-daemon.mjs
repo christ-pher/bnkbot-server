@@ -31,6 +31,10 @@ process.umask(0o077);
 const sessions=new Map();
 const pageState=new WeakMap();
 let idleTimer;
+let lastInteraction = 0;
+let activeDownloads = 0;
+let activeCommands = 0;
+const passive = new Set(["status", "session_list", "preview", "history", "result"]);
 const sessionRoot="/pi-agent/browser-sessions";
 // Plain tab collections keep their original shared login. Background work and
 // explicitly isolated sessions have independent cookies, secrets and lifecycle.
@@ -133,6 +137,7 @@ function track(page, sessionName) {
   });
   page.on("download", async (dl) => {
     if(!owner)return dl.cancel().catch(()=>{});
+    activeDownloads++;
     const item={id:crypto.randomUUID(),status:"pending"};
     owner.downloads.push(item);
     owner.downloads=owner.downloads.slice(-50);
@@ -146,6 +151,10 @@ function track(page, sessionName) {
       st.events.push(`download saved: ${target}`);
     } catch (err) {
       item.status="failed";st.events.push(`download failed: ${firstLine(err)}`);
+    } finally {
+      activeDownloads--;
+      lastInteraction = Date.now();
+      if (!commands.running) resetIdle();
     }
   });
   page.on("dialog", async (dlg) => {
@@ -1221,11 +1230,11 @@ async function processRequest(req){
 const commands=new CommandQueue(processRequest,closeSession,resetIdle);
 function resetIdle() {
   clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => shutdown(0), IDLE_MS);
+  if (!activeDownloads && !shuttingDown) idleTimer = setTimeout(() => shutdown(0), IDLE_MS);
 }
 
 let shuttingDown = false;
-async function shutdown(code) {
+async function shutdown(code, done) {
   if (shuttingDown) return;
   shuttingDown = true;
   try {
@@ -1235,6 +1244,7 @@ async function shutdown(code) {
     fs.unlinkSync(SOCK);
   } catch {}
   await Promise.race([Promise.all([...sessions.keys()].map(closeSession)),new Promise(r=>setTimeout(r,8000))]);
+  if (done) await done();
   process.exit(code);
 }
 
@@ -1259,8 +1269,35 @@ const server = net.createServer((sock) => {
     }
     req.pos=parseArgs(req.argv).pos;
     req.session ||= "default";
+    if (shuttingDown) {
+      sock.end(JSON.stringify({ ok: false, error: "Browser is closing" }));
+      return;
+    }
+    // Check and start shutdown in the same event-loop turn. A maintenance
+    // probe never creates a profile or resets the normal inactivity timer.
+    if (req.supervisor && req.upgradeProbe && req.pos[0] === "status") {
+      const all = [...sessions.values()];
+      const reason = (activeCommands || commands.running) ? "command" : activeDownloads ? "download"
+        : all.some(s => s.lock?.until > Date.now()) ? "credential"
+        : all.some(s => s.paused) ? "paused" : undefined;
+      const willClose = req.upgradeProbe === "close" && !reason && Date.now() - lastInteraction >= 300_000;
+      const upgradeActivity = { reason, last: lastInteraction, ...(willClose ? { closed: true } : {}) };
+      const reply = JSON.stringify({ ok: true, data: { upgradeActivity } }) + "\n";
+      if (willClose) {
+        void shutdown(0, () => new Promise(resolve => sock.end(reply, resolve)));
+      } else sock.end(reply);
+      return;
+    }
+    const interactive = !passive.has(req.pos[0]);
+    if (interactive) activeCommands++;
     clearTimeout(idleTimer);
-    void commands.submit(req).then(reply=>sock.end(JSON.stringify(reply)+"\n")).catch(()=>sock.end(JSON.stringify({ok:false,error:"Command rejected"}))).finally(()=>{if(!commands.running)resetIdle()});
+    void commands.submit(req).then(reply=>sock.end(JSON.stringify(reply)+"\n")).catch(()=>sock.end(JSON.stringify({ok:false,error:"Command rejected"}))).finally(() => {
+      if (interactive) {
+        activeCommands--;
+        lastInteraction = Date.now();
+      }
+      if (!commands.running) resetIdle();
+    });
   });
   sock.on("error", () => {});
 });

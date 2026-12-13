@@ -101,7 +101,15 @@ main() {
     || echo "$CHANGED_FILES" | grep -qE '^(Dockerfile\.pi|docker/)' \
     || { [[ -n "$DESIRED_DOCKER_HASH" ]] && [[ "$BUILT_DOCKER_HASH" != "$DESIRED_DOCKER_HASH" ]]; }; then
     echo "==> Rebuilding Docker image bnk-pi-agent:latest..."
+    local PREV_IMAGE_ID="" NEW_IMAGE_ID=""
+    PREV_IMAGE_ID="$(docker image inspect -f '{{.Id}}' bnk-pi-agent:latest 2>/dev/null || true)"
     docker build --build-arg "BNK_DOCKER_HASH=${DESIRED_DOCKER_HASH}" -t bnk-pi-agent:latest -f Dockerfile.pi .
+    if [[ -n "$PREV_IMAGE_ID" ]]; then
+      NEW_IMAGE_ID="$(docker image inspect -f '{{.Id}}' bnk-pi-agent:latest 2>/dev/null || true)"
+      if [[ -n "$NEW_IMAGE_ID" && "$NEW_IMAGE_ID" != "$PREV_IMAGE_ID" ]]; then
+        docker tag "$PREV_IMAGE_ID" bnk-pi-agent:previous || true
+      fi
+    fi
     IMAGE_REBUILT=1
   fi
 
