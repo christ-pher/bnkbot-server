@@ -67,7 +67,8 @@ RUN chmod +x /usr/local/lib/bnk-browser/bnk-browse.mjs \
 
 COPY docker/entrypoint.sh /usr/local/bin/bnk-entrypoint.sh
 COPY docker/crontab-wrapper.sh /usr/local/bin/bnk-crontab-wrapper.sh
-RUN chmod +x /usr/local/bin/bnk-entrypoint.sh /usr/local/bin/bnk-crontab-wrapper.sh \
+COPY docker/human_pointer.sh /usr/local/bin/human_pointer.sh
+RUN chmod +x /usr/local/bin/bnk-entrypoint.sh /usr/local/bin/bnk-crontab-wrapper.sh /usr/local/bin/human_pointer.sh \
   && mv /usr/bin/crontab /usr/bin/crontab.real \
   && ln -sf /usr/local/bin/bnk-crontab-wrapper.sh /usr/bin/crontab
 

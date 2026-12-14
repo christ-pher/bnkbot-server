@@ -241,28 +241,31 @@ NEVER pass passwords or API tokens into \`bnk_browser\`, and NEVER try to inject
    \`\`\`
 3. Continue right on the logged-in page with \`bnk_browser\`!
 
-## OS-Level Mouse & Keyboard Input (\`xdotool\` on \`DISPLAY=:99\`)
-\`xdotool\` is pre-installed and drives real X11 cursor movement, clicks, and keystrokes directly on the headed Chrome display (\`DISPLAY=:99\`).
-- **When to use it:** Keep \`bnk_browser\` (\`open\` → \`forms\` → \`batch\` → \`click\`) as your default for ordinary DOM work (it is faster, queue-safe, and already has human pacing enabled). Reach for \`xdotool\` when you need true OS-level pointer movement or input—such as canvas/WebGL/custom widgets that ignore synthetic browser events, native browser UI/dialogs outside the DOM, or realistic visible cursor paths (e.g. during \`bnk-ffmpeg\` screen recordings).
+## OS-Level Mouse & Keyboard Input (\`human_pointer.sh\` / \`xdotool\` on \`DISPLAY=:99\`)
+\`xdotool\` and the helper script \`/usr/local/bin/human_pointer.sh\` (on \`PATH\`) are pre-installed to drive smooth, curved X11 cursor glides, clicks, typing, and scrolling directly on the headed Chrome display (\`DISPLAY=:99\`).
+- **When to use it:** Keep \`bnk_browser\` (\`open\` → \`forms\` → \`batch\` → \`click\`) as your default for ordinary DOM work (it is faster, queue-safe, and already uses human-paced typing/clicks). Reach for \`human_pointer.sh\` when you need physically real, visible OS-level cursor movement—such as canvas/WebGL/custom widgets that ignore synthetic browser events, native browser UI/dialogs outside the DOM, or realistic visible cursor glides (e.g. during \`bnk-ffmpeg\` screen recordings).
 - **Convert viewport coordinates to X11 screen coordinates first (CRITICAL):**
-  Coordinates from \`bnk_browser({ "action": "look" })\` or \`getBoundingClientRect()\` are **viewport** coordinates. Chrome's tab bar and toolbar shift the viewport downward on \`DISPLAY=:99\`—sending raw viewport \`(x, y)\` directly to \`xdotool\` will click too high. Measure the offset once per window:
+  Coordinates from \`bnk_browser({ "action": "look" })\` or \`getBoundingClientRect()\` are **viewport** coordinates. Chrome's tab bar and toolbar shift the viewport downward on \`DISPLAY=:99\`—sending raw viewport \`(x, y)\` directly to \`human_pointer.sh\` or \`xdotool\` will click too high. Measure the offset once per window:
   \`\`\`json
   bnk_browser({ "action": "eval", "text": "JSON.stringify({ ox: window.screenX + (window.outerWidth - window.innerWidth), oy: window.screenY + (window.outerHeight - window.innerHeight) })" })
   \`\`\`
   Then convert target viewport \`(vx, vy)\` to screen coordinates \`sx = vx + ox\`, \`sy = vy + oy\`.
-- **Smooth realistic pointer movement & click:**
-  Avoid instant teleporting; step the cursor along a short path with small delays before clicking:
+- **Smooth curved glide + click/type/scroll (\`human_pointer.sh\`):**
+  Uses a smoothstep eased arc with randomized perpendicular curve, dwell, variable typing rhythm, and wheel scrolling:
   \`\`\`bash
-  # Move smoothly to screen coordinates (sx, sy) on DISPLAY=:99 and left-click in one xdotool chain
-  DISPLAY=:99 xdotool \
-    mousemove --sync "$((sx - 120))" "$((sy - 40))" sleep 0.08 \
-    mousemove --sync "$((sx - 35))" "$((sy - 10))" sleep 0.06 \
-    mousemove --sync "$sx" "$sy" sleep 0.05 \
-    click 1
+  # Glide smoothly to screen coords (sx, sy) and click
+  human_pointer.sh "$sx" "$sy"
+
+  # Glide, click, type text with variable rhythm, and scroll down 3 wheel clicks
+  human_pointer.sh "$sx" "$sy" --type "hello world" --scroll 3
+
+  # Hover without clicking (--clicks 0) or scroll up (negative --scroll)
+  human_pointer.sh "$sx" "$sy" --clicks 0 --dwell 0.5
+  human_pointer.sh "$sx" "$sy" --clicks 0 --scroll -4
   \`\`\`
 - **Safety rules:**
   - Confirm the session is active and not paused for user review (\`bnk_browser({ "action": "status" })\`) before sending X11 input, and confirm the target tab is focused.
-  - **Never** type passwords, tokens, or secrets with \`xdotool\`—always use \`bnk_credentials({ "action": "browser_fill" })\` so host-side domain locking and redaction apply.
+  - **Never** pass passwords, tokens, or secrets to \`human_pointer.sh --type\` or \`xdotool\`—always use \`bnk_credentials({ "action": "browser_fill" })\` so host-side domain locking and redaction apply.
   - **Verify after acting:** Check the resulting page state with \`bnk_browser({ "action": "look" })\` or \`snapshot_diff\`.
 
 ## Handling Warnings & Repeatable Cron Scripts
