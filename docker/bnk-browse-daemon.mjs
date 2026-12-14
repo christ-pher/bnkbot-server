@@ -797,7 +797,7 @@ async function handle(req) {
           .catch(() => "");
         assertSecretDomainAllowed(p.url(), frameUrl, req.allowedDomains, flags.env);
       }
-      await lib.humanType(p, loc, text, { clear: !flags.append, fast: !!flags.fast, timeout });
+      await lib.humanType(p, loc, text, { clear: !flags.append, fast: !!flags.fast, secret: req.secret !== undefined, timeout });
       if (flags.submit) await p.keyboard.press("Enter");
       return afterAction(p, sessionName, flags, `ok: typed ${req.secret !== undefined ? shown : JSON.stringify(shown)} into ${target}${flags.submit ? " and pressed Enter" : ""}`);
     }

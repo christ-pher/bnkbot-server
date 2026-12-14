@@ -176,7 +176,7 @@ Use the first-class **\`bnk_browser\`** tool directly — it talks to the persis
 - Run \`bnk-browse doctor https://example.com\` before bot-sensitive work. It audits \`navigator.webdriver\`, UA/client hints, WebGL1/2, plugins, locale/language, timezone, screen/window, canvas, fonts, and the launch persona. Normal headed mode should report \`warnings: []\`.
 - \`bnk-browse status\` shows engine, headless state, locale/languages, timezone, screen, and proxy.
 - Keep locale/timezone aligned with the proxy/IP region when \`BNK_BROWSER_PROXY\` is set; the browser sends a matching \`Accept-Language\`.
-- Human pacing is on by default for mouse movement, typing, scrolling, navigation dwell, and batch form steps. Set \`BNK_BROWSER_HUMAN_PACE=0\` only for speed-sensitive cron jobs.
+- **Human Mode is ON by default** for every \`bnk_browser\` click, drag, hover, scroll, and typing/fill action: in headed mode (\`DISPLAY=:99\`), \`bnk-browse\` automatically calculates Chrome's screen offset, glides the real OS X11 cursor along a curved arc, and types with variable human cadence via \`xdotool\` (secrets stay in-process and never touch child-process args). Set \`BNK_BROWSER_HUMAN_PACE=0\` (or \`fast: true\`) only for speed-sensitive cron jobs.
 - A headless fallback (no Xvfb) is more detectable. Prefer headed Chrome plus a residential/quality proxy for bot-sensitive sites.
 
 ## Ownership, safety and checks
@@ -242,8 +242,9 @@ NEVER pass passwords or API tokens into \`bnk_browser\`, and NEVER try to inject
 3. Continue right on the logged-in page with \`bnk_browser\`!
 
 ## OS-Level Mouse & Keyboard Input (\`human_pointer.sh\` / \`xdotool\` on \`DISPLAY=:99\`)
-\`xdotool\` and the helper script \`/usr/local/bin/human_pointer.sh\` (on \`PATH\`) are pre-installed to drive smooth, curved X11 cursor glides, clicks, typing, and scrolling directly on the headed Chrome display (\`DISPLAY=:99\`).
-- **When to use it:** Keep \`bnk_browser\` (\`open\` → \`forms\` → \`batch\` → \`click\`) as your default for ordinary DOM work (it is faster, queue-safe, and already uses human-paced typing/clicks). Reach for \`human_pointer.sh\` when you need physically real, visible OS-level cursor movement—such as canvas/WebGL/custom widgets that ignore synthetic browser events, native browser UI/dialogs outside the DOM, or realistic visible cursor glides (e.g. during \`bnk-ffmpeg\` screen recordings).
+\`bnk_browser\` already uses real X11 curved pointer glides, clicks, drags, scrolls, and human-paced typing via \`xdotool\` **by default** whenever running headed on \`DISPLAY=:99\`. You do **not** need to shell out to \`human_pointer.sh\` for normal DOM elements — keep \`bnk_browser\` (\`open\` → \`forms\` → \`batch\` → \`click\` / \`type\`) as your primary loop so you get actionability checks, iframe/shadow-DOM support, and automatic coordinate mapping.
+
+Reach for \`/usr/local/bin/human_pointer.sh\` directly only when you need custom X11 input outside the DOM (e.g. native browser UI/dialogs, custom cursor choreography during \`bnk-ffmpeg\` recordings, or raw coordinate sweeps):
 - **Convert viewport coordinates to X11 screen coordinates first (CRITICAL):**
   Coordinates from \`bnk_browser({ "action": "look" })\` or \`getBoundingClientRect()\` are **viewport** coordinates. Chrome's tab bar and toolbar shift the viewport downward on \`DISPLAY=:99\`—sending raw viewport \`(x, y)\` directly to \`human_pointer.sh\` or \`xdotool\` will click too high. Measure the offset once per window:
   \`\`\`json
@@ -425,7 +426,7 @@ description: Choose and manage recurring jobs, event-driven background watchers/
 Pick the lightest mechanism that fits the job — all are visible to the user on your Agent Details screen:
 - **Event-driven watchers (BEST for frequent monitoring — zero GPU while polling, instant AI review on change):** Run a lightweight shell/Python script on Linux \`cron\` (e.g. every 1–5 min) that checks prices, stock, APIs, RSS, or logs with **no LLM calls**. Only when it detects a real diff/change, call \`/pi-agent/bnk-wake\` to wake yourself immediately to review it.
 - **Lightweight shell checks (no LLM needed at all):** Linux \`cron\` and \`procps\` (\`ps\`, \`pgrep\`, \`free\`) are pre-installed and running automatically inside your container. Put scripts in \`/workspace/scripts/\` and manage entries with \`crontab\` — crontabs automatically persist across container restarts and rebuilds.
-- **Intelligent scheduled runs (LLM + tools needed on a fixed schedule):** Use \`bnk_manage_cron\` (\`list\`, \`create\`, \`toggle\`, \`delete\`) with a 5-field cron expression for periodic digests, briefings, or checks that always need AI reasoning (runs serialize cleanly without colliding with active chat).
+- **Intelligent scheduled runs (LLM + tools needed on a fixed schedule):** Use \`bnk_manage_cron\` (\`list\`, \`create\`, \`toggle\`, \`delete\`) with a 5-field cron expression for periodic digests, briefings, or checks that always need AI reasoning (runs serialize cleanly without colliding with active chat). Crons created during a group chat automatically bind to that group and post/notify back into the group chat instead of your 1-on-1 DM.
 - **Task tracking:** Use \`bnk_manage_tasks\` (\`list\`, \`create\`, \`complete\`) to manage queued or ongoing work items.
 - **Direct phone alerts (rare — mid-run or zero-LLM only):** Every non-silent final reply (chat, cron, task, and \`/wake\`) **already pushes to the user's phone automatically** when your turn finishes — do **not** call \`bnk_notify\` at the end of a turn or you will double-notify the user. Reserve \`bnk_notify({ title, body })\` only for urgent **mid-run** pings during a long multi-minute job, or use \`POST $BNK_INTERNAL_URL/api/agents/$BNK_AGENT_ID/notify\` from zero-LLM shell scripts (e.g. server down / disk full) that don't need AI review.
 

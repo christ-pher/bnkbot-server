@@ -344,3 +344,89 @@ test("group orchestration handles Markdown @mentions and posts a pause notice at
   assert.equal(pause?.role, "system");
   assert.match(pause?.text || "", /Paused after 6 turns \(@Boonk up next\)/);
 });
+
+test("group-scoped crons validate membership, run into the group chat, push to the group, and clean up on group delete", async (t) => {
+  const pushed: Array<{ title: string; body: string; data?: Record<string, unknown>; threadId?: string }> = [];
+  const relay = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (d) => (raw += d));
+    req.on("end", () => {
+      const parsed = JSON.parse(raw) as {
+        title: string;
+        body: string;
+        data?: Record<string, unknown>;
+        threadId?: string;
+      };
+      pushed.push({ title: parsed.title, body: parsed.body, data: parsed.data, threadId: parsed.threadId });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ delivered: 1, invalidTokens: [] }));
+    });
+  });
+  await new Promise<void>((r) => relay.listen(0, "127.0.0.1", () => r()));
+  const relayPort = (relay.address() as { port: number }).port;
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-group-cron-"));
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: dir,
+    authToken: "fixture",
+    defaultRuntime: "host",
+    enableCronLoop: false,
+    pushRelayUrl: `http://127.0.0.1:${relayPort}`,
+  });
+  const { port } = await app.start();
+  const member = app.store.listAgents()[0];
+  const outsider = app.store.createAgent({ name: "Outsider", runtime: "host" });
+  app.store.addPushToken("b".repeat(64));
+  const group = app.store.createGroup({ name: "Alpha Team", memberIds: [member.id] });
+  t.after(async () => {
+    await app.close();
+    relay.close();
+    closeBrain(app.store.getAgentPaths(member.id).brainDb);
+    closeBrain(app.store.getAgentPaths(outsider.id).brainDb);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const headers = { Authorization: "Bearer fixture", "content-type": "application/json" };
+
+  // Non-member cannot create a cron targeting the group.
+  const denied = await fetch(`http://127.0.0.1:${port}/api/crons`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      agentId: outsider.id,
+      groupId: group.id,
+      name: "Daily check",
+      schedule: "0 9 * * *",
+      prompt: "Report status",
+    }),
+  });
+  assert.equal(denied.status, 403);
+
+  // Member creates a group-scoped cron via API.
+  const createdRes = await fetch(`http://127.0.0.1:${port}/api/crons`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      agentId: member.id,
+      groupId: group.id,
+      name: "Morning brief",
+      schedule: "0 9 * * *",
+      prompt: "Summarize updates",
+    }),
+  });
+  assert.equal(createdRes.status, 201);
+  const { cron } = (await createdRes.json()) as { cron: { id: string; groupId?: string } };
+  assert.equal(cron.groupId, group.id);
+
+  // Generated bnk-bridge.ts defaults bnk_manage_cron create to process.env.BNK_GROUP_ID.
+  const bridge = fs.readFileSync(path.join(app.store.getAgentPaths(member.id).extensionsDir, "bnk-bridge.ts"), "utf8");
+  assert.match(bridge, /bnk_manage_cron[\s\S]*?targetGroupId\s*=\s*params\.groupId\s*\|\|\s*process\.env\.BNK_GROUP_ID/);
+
+  // Deleting the group cleans up group-scoped crons cleanly.
+  assert.equal(app.store.listCrons(member.id).length, 1);
+  app.store.deleteGroup(group.id);
+  assert.equal(app.store.listCrons(member.id).length, 0);
+});

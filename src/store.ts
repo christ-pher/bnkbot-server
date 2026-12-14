@@ -186,6 +186,9 @@ export default function (pi: ExtensionAPI) {
       ),
       prompt: Type.Optional(Type.String({ description: "Prompt to execute on schedule" })),
       enabled: Type.Optional(Type.Boolean({ description: "Enable/disable flag" })),
+      groupId: Type.Optional(
+        Type.String({ description: "Optional group chat ID (defaults automatically to the current group chat when created inside a group turn)" })
+      ),
     }),
     async execute(_id, params) {
       if (params.action === "list") {
@@ -193,10 +196,12 @@ export default function (pi: ExtensionAPI) {
         return { content: [{ type: "text", text: JSON.stringify(data.crons, null, 2) }], details: {} };
       }
       if (params.action === "create") {
+        const targetGroupId = params.groupId || process.env.BNK_GROUP_ID || "";
         const data = await apiFetch("/api/crons", {
           method: "POST",
           body: JSON.stringify({
             agentId,
+            ...(targetGroupId ? { groupId: targetGroupId } : {}),
             name: params.name || "Scheduled job",
             schedule: params.schedule,
             prompt: params.prompt,
@@ -2264,6 +2269,7 @@ export class Store {
 
   createCron(input: {
     agentId: string;
+    groupId?: string;
     name: string;
     schedule: string;
     prompt: string;
@@ -2274,6 +2280,7 @@ export class Store {
     const cron: CronJob = {
       id: slugId("cron", input.name),
       agentId: input.agentId,
+      ...(input.groupId ? { groupId: input.groupId } : {}),
       name: input.name.trim(),
       schedule: input.schedule.trim(),
       prompt: input.prompt.trim(),
@@ -2550,6 +2557,9 @@ export class Store {
     const memberIds = [...this.groups[idx].memberIds];
     this.groups.splice(idx, 1);
     this.saveGroups();
+    const beforeCrons = this.crons.length;
+    this.crons = this.crons.filter((c) => c.groupId !== id);
+    if (this.crons.length !== beforeCrons) this.saveCrons();
     closeBrain(path.join(this.getGroupDir(id), "brain.db"));
     this.clearGroupAgentSessions(id, memberIds);
     fs.rmSync(this.getGroupDir(id), { recursive: true, force: true });

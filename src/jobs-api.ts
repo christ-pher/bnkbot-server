@@ -37,6 +37,7 @@ export async function jobsApi(
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const schedule = typeof body.schedule === "string" ? body.schedule.trim() : "";
     const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+    const groupId = typeof body.groupId === "string" ? body.groupId.trim() : "";
     if (!agentId || !store.getAgent(agentId)) {
       sendJson(res, 400, { error: "Valid agentId is required" });
       return;
@@ -45,8 +46,20 @@ export async function jobsApi(
       sendJson(res, 400, { error: "name, schedule, and prompt are required" });
       return;
     }
+    if (groupId) {
+      const grp = store.getGroup(groupId);
+      if (!grp) {
+        sendJson(res, 404, { error: "Group not found" });
+        return;
+      }
+      if (!grp.memberIds.includes(agentId)) {
+        sendJson(res, 403, { error: "Agent is not a member of that group" });
+        return;
+      }
+    }
     const cron = store.createCron({
       agentId,
+      ...(groupId ? { groupId } : {}),
       name,
       schedule,
       prompt,

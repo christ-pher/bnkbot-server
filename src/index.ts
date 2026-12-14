@@ -487,6 +487,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     } else if (
       event.type === "group_message_created" &&
       event.message.role === "assistant" &&
+      event.message.source !== "cron" &&
       event.message.agentId &&
       event.message.text.trim()
     ) {
@@ -777,11 +778,21 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     incPromptWaiter(cron.agentId);
     const startedAt = new Date().toISOString();
     try {
-      const output = await runtime.promptAndWait(cron.agentId, {
-        browserSession: "scheduled-" + cronId.slice(0,38),
-        message: `[Scheduled Cron: ${cron.name}]\n${cron.prompt}`,
-        source: "cron",
-      });
+      const targetGroup = cron.groupId ? store.getGroup(cron.groupId) : undefined;
+      if (cron.groupId && (!targetGroup || !targetGroup.memberIds.includes(agent.id))) {
+        throw new Error("Target group no longer exists or agent is no longer a member");
+      }
+      const output = targetGroup
+        ? await groupRuntime.runScheduledTurn(targetGroup.id, agent, {
+            name: cron.name,
+            prompt: cron.prompt,
+            browserSession: "scheduled-" + cronId.slice(0, 38),
+          })
+        : await runtime.promptAndWait(cron.agentId, {
+            browserSession: "scheduled-" + cronId.slice(0, 38),
+            message: `[Scheduled Cron: ${cron.name}]\n${cron.prompt}`,
+            source: "cron",
+          });
       const silent = !output.trim();
       const updated = store.recordCronRun(cronId, {
         startedAt,
@@ -792,13 +803,23 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       if (updated) {
         broadcast({ type: "cron_updated", cron: updated });
         if (!silent) {
-          void pushToDevices(
-            `${agent.name} · ${cron.name}`,
-            output,
-            { agentId: agent.id, cronId: cron.id },
-            agentSenderMeta(agent.id),
-            `agent:${agent.id}`
-          );
+          if (targetGroup) {
+            void pushToDevices(
+              targetGroup.name,
+              `${agent.name} · ${cron.name}: ${output}`,
+              { groupId: targetGroup.id, cronId: cron.id, type: "group_reply" },
+              groupSenderMeta(targetGroup.id),
+              `group:${targetGroup.id}`
+            );
+          } else {
+            void pushToDevices(
+              `${agent.name} · ${cron.name}`,
+              output,
+              { agentId: agent.id, cronId: cron.id },
+              agentSenderMeta(agent.id),
+              `agent:${agent.id}`
+            );
+          }
         }
       }
     } catch (err) {

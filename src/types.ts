@@ -109,6 +109,7 @@ export interface CronRun {
 export interface CronJob {
   id: string;
   agentId: string;
+  groupId?: string;
   name: string;
   schedule: string;
   prompt: string;

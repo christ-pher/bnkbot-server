@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import { recordEpisode } from "./brain.ts";
 import { ensureContainerRunning } from "./docker.ts";
-import { buildPiToolFlags, LfLineSplitter, resolvePiBinary } from "./pi-runtime.ts";
+import { buildPiToolFlags, isSilentCronReply, LfLineSplitter, resolvePiBinary } from "./pi-runtime.ts";
 import type { Store } from "./store.ts";
 import type {
   AgentRecord,
@@ -422,10 +422,15 @@ export class GroupRuntimeManager {
     }
   }
 
-  private spawnGroupPi(groupId: string, agent: AgentRecord): ChildProcessWithoutNullStreams {
+  private spawnGroupPi(
+    groupId: string,
+    agent: AgentRecord,
+    browserSession?: string
+  ): ChildProcessWithoutNullStreams {
     const paths = this.store.ensureAgentFilesystem(agent);
     this.store.syncAgentPiConfig(agent);
     const sessionId = `group-${groupId}-${agent.id}`;
+    const browseSession = browserSession || "group-" + groupId.slice(0, 40);
 
     if (agent.runtime === "docker") {
       const containerName = ensureContainerRunning(
@@ -452,7 +457,7 @@ export class GroupRuntimeManager {
         "BNK_WORKSPACE_DIR=/workspace",
         "-e",
         "BNK_SERVER_TOKEN",
-        "-e", "BNK_BROWSE_SESSION=group-"+groupId.slice(0,40),
+        "-e", `BNK_BROWSE_SESSION=${browseSession}`,
         containerName,
         "pi",
         "--mode",
@@ -505,9 +510,135 @@ export class GroupRuntimeManager {
         BNK_GROUP_ID: groupId,
         BNK_WORKSPACE_DIR: paths.workspace,
         BNK_SERVER_TOKEN: this.getAgentToken(agent.id),
-        BNK_BROWSE_SESSION:"group-"+groupId.slice(0,40),
+        BNK_BROWSE_SESSION: browseSession,
       },
     });
+  }
+
+  async runScheduledTurn(
+    groupId: string,
+    agent: AgentRecord,
+    opts: { name: string; prompt: string; browserSession: string }
+  ): Promise<string> {
+    const group = this.store.getGroup(groupId);
+    if (!group) throw new Error(`Group not found: ${groupId}`);
+    if (!group.memberIds.includes(agent.id)) {
+      throw new Error(`${agent.name} is no longer a member of group ${group.name}`);
+    }
+    const members = group.memberIds
+      .map((id) => this.store.getAgent(id))
+      .filter((a): a is AgentRecord => Boolean(a));
+    const { promptText: basePrompt, whiteboardHash } = this.buildAgentPrompt(group, agent, members);
+    const promptText = `${basePrompt}\n\n[Scheduled Cron: ${opts.name}]\n${opts.prompt}`;
+
+    const finalText = await new Promise<string>((resolve, reject) => {
+      const child = this.spawnGroupPi(groupId, agent, opts.browserSession);
+      const splitter = new LfLineSplitter();
+      let settled = false;
+      let stderrBuf = "";
+      let lastText = "";
+      let errorMsg: string | undefined;
+
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        try {
+          if (!child.killed && child.exitCode === null) child.kill("SIGTERM");
+        } catch {}
+        if (err) reject(err);
+        else resolve(lastText.trim());
+      };
+
+      const timeout = setTimeout(() => {
+        done(new Error(`${agent.name} scheduled group cron timed out after 5 minutes.`));
+      }, 5 * 60_000);
+
+      const handleLine = (line: string) => {
+        let rec: Record<string, unknown>;
+        try {
+          rec = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const type = String(rec.type ?? "");
+        if (type === "message_end" || type === "turn_end") {
+          const msg = rec.message as Record<string, unknown> | undefined;
+          if (msg?.role === "assistant") {
+            const usage = msg.usage as Record<string, number> | undefined;
+            if (type === "message_end" && usage) {
+              this.usage?.("group:" + groupId, usage.totalTokens ?? ((usage.input || 0) + (usage.output || 0)));
+            }
+            const extracted = extractTextBlocks(msg.content);
+            if (extracted.text.trim()) lastText = extracted.text.trim();
+            if (msg.stopReason === "error" || msg.errorMessage) {
+              errorMsg = String(msg.errorMessage || "Model returned an error");
+            }
+          }
+          return;
+        }
+        if (type === "agent_settled") {
+          done(errorMsg && !lastText ? new Error(errorMsg) : undefined);
+          return;
+        }
+        if (type === "extension_ui_request" && rec.id) {
+          try {
+            child.stdin.write(
+              JSON.stringify({ type: "extension_ui_response", id: String(rec.id), cancelled: true }) + "\n"
+            );
+          } catch {}
+        }
+      };
+
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        for (const line of splitter.push(chunk)) handleLine(line);
+      });
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk: string) => {
+        stderrBuf += chunk;
+        if (stderrBuf.length > 4000) stderrBuf = stderrBuf.slice(-4000);
+      });
+      child.on("error", (err) => done(err));
+      child.on("exit", (code) => {
+        for (const line of splitter.flush()) handleLine(line);
+        if (!settled) {
+          if (code && code !== 0 && !lastText) {
+            done(new Error(`${agent.name} exited (${code}): ${stderrBuf.trim().slice(0, 240) || "process stopped"}`));
+          } else {
+            done();
+          }
+        }
+      });
+
+      child.stdin.write(
+        JSON.stringify({ id: crypto.randomUUID(), type: "prompt", message: promptText }) + "\n"
+      );
+    });
+
+    if (!finalText || /^\[?PASS\]?$/i.test(finalText) || isSilentCronReply(finalText)) {
+      return "";
+    }
+
+    const cronMsg: GroupMessage = {
+      id: crypto.randomUUID(),
+      role: "assistant",
+      text: finalText,
+      timestamp: Date.now(),
+      source: "cron",
+      agentId: agent.id,
+      agentName: agent.name,
+      agentColor: agent.color,
+    };
+    this.store.appendGroupMessage(groupId, cronMsg);
+    this.store.setGroupAgentCursor(groupId, agent.id, {
+      lastTimestamp: cronMsg.timestamp,
+      whiteboardHash,
+    });
+    this.emit({ type: "group_message_created", groupId, message: cronMsg });
+    const updatedGroup = this.store.getGroup(groupId);
+    if (updatedGroup) this.emit({ type: "group_updated", group: updatedGroup });
+    return finalText;
   }
 
   async compactGroup(groupId: string): Promise<{ compacted: number; errors: string[] }> {

@@ -2,17 +2,138 @@
 //
 //   import { launchStealthContext } from "/usr/local/lib/bnk-browser/stealth.mjs";
 //   import { aiSnapshot, humanClick, humanType, extractMarkdown } from "/usr/local/lib/bnk-browser/browser-lib.mjs";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 
+const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rand = (a, b) => a + Math.random() * (b - a);
 
-// Human pacing can be disabled with BNK_BROWSER_HUMAN_PACE=0 for speed-sensitive jobs.
+// Human pacing and OS-level X11 input are ON by default in headed mode.
+// Disable pacing with BNK_BROWSER_HUMAN_PACE=0, or force CDP input with BNK_BROWSER_X11=0.
 const HUMAN_PACE = process.env.BNK_BROWSER_HUMAN_PACE !== "0";
+const X11_ENABLED = HUMAN_PACE && process.env.BNK_BROWSER_X11 !== "0";
 export async function humanPause(min = 100, max = 350) {
   if (!HUMAN_PACE) return;
   await sleep(rand(min, max));
+}
+
+function x11Display() {
+  if (!X11_ENABLED) return null;
+  const display = process.env.DISPLAY;
+  if (!display) return null;
+  const m = /^:(\d+)/.exec(display.trim());
+  if (!m) return null;
+  if (!fs.existsSync(`/tmp/.X11-unix/X${m[1]}`) || !fs.existsSync("/usr/bin/xdotool")) return null;
+  return display.trim();
+}
+
+function x11Button(button) {
+  if (button === "right") return 3;
+  if (button === "middle") return 2;
+  return 1;
+}
+
+function x11Run(display, script) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("xdotool", ["-"], {
+      env: { ...process.env, DISPLAY: display },
+      stdio: ["pipe", "ignore", "pipe"],
+    });
+    let stderr = "";
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      reject(new Error("xdotool timed out"));
+    }, 15_000);
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (d) => { stderr += d; });
+    child.on("error", (err) => { clearTimeout(timer); reject(err); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(stderr.trim() || `xdotool exited ${code}`));
+    });
+    child.stdin.end(script);
+  });
+}
+
+let x11Cursor = null;
+
+async function getX11Cursor(display) {
+  if (x11Cursor) return x11Cursor;
+  try {
+    const { stdout } = await execFileAsync("xdotool", ["getmouselocation", "--shell"], {
+      env: { ...process.env, DISPLAY: display },
+      timeout: 3000,
+    });
+    let x = 960, y = 540;
+    for (const line of stdout.split("\n")) {
+      if (line.startsWith("X=")) x = Number(line.slice(2)) || x;
+      if (line.startsWith("Y=")) y = Number(line.slice(2)) || y;
+    }
+    x11Cursor = { x, y };
+    return x11Cursor;
+  } catch {
+    return { x: Math.round(rand(200, 600)), y: Math.round(rand(200, 450)) };
+  }
+}
+
+async function pageScreenOffset(page) {
+  const display = x11Display();
+  if (!display) return null;
+  await page.bringToFront().catch(() => {});
+  const meta = await page
+    .evaluate(() => ({
+      sx: window.screenX,
+      sy: window.screenY,
+      ow: window.outerWidth,
+      iw: window.innerWidth,
+      oh: window.outerHeight,
+      ih: window.innerHeight,
+    }))
+    .catch(() => null);
+  if (!meta || meta.iw < 1 || meta.ih < 1 || meta.oh < meta.ih) return null;
+  return {
+    display,
+    ox: Math.round(meta.sx + (meta.ow - meta.iw)),
+    oy: Math.round(meta.sy + (meta.oh - meta.ih)),
+    iw: meta.iw,
+    ih: meta.ih,
+  };
+}
+
+function buildCurvedGlide(fromX, fromY, toX, toY) {
+  const dx = toX - fromX;
+  const dy = toY - fromY;
+  const len = Math.hypot(dx, dy);
+  const steps = len < 10 ? 4 : len < 160 ? 14 : 26;
+  const sign = Math.random() < 0.5 ? -1 : 1;
+  const bulge = Math.min(len / 8 + 12, 90) * sign;
+  const lines = [];
+  let lastX = -1, lastY = -1;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const e = t * t * (3 - 2 * t);
+    let px = fromX + dx * e;
+    let py = fromY + dy * e;
+    if (len > 0) {
+      const arc = Math.sin(Math.PI * t) * bulge;
+      px += arc * (-dy / len);
+      py += arc * (dx / len);
+    }
+    const ix = Math.max(0, Math.round(px));
+    const iy = Math.max(0, Math.round(py));
+    if (ix !== lastX || iy !== lastY) {
+      lines.push(`mousemove ${ix} ${iy}`);
+      lastX = ix;
+      lastY = iy;
+    }
+    lines.push(`sleep ${((10 + Math.random() * 14) / 1000).toFixed(3)}`);
+  }
+  lines.push(`mousemove ${toX} ${toY}`);
+  return lines;
 }
 
 // ---------------------------------------------------------------- targets
@@ -38,8 +159,22 @@ export async function settle(page, { timeout = 3000 } = {}) {
 
 const mousePos = new WeakMap();
 
-/** Move the mouse along a curved, eased path (instead of teleporting). */
+/** Move the mouse along a curved, eased path (OS-level X11 cursor in headed mode, CDP fallback). */
 export async function humanMoveTo(page, x, y) {
+  const off = await pageScreenOffset(page);
+  if (off && x >= 0 && y >= 0 && x <= off.iw && y <= off.ih) {
+    const tx = Math.max(0, Math.round(x + off.ox));
+    const ty = Math.max(0, Math.round(y + off.oy));
+    const from = await getX11Cursor(off.display);
+    try {
+      await x11Run(off.display, buildCurvedGlide(from.x, from.y, tx, ty).join("\n") + "\n");
+      x11Cursor = { x: tx, y: ty };
+      mousePos.set(page, { x, y });
+      return;
+    } catch {
+      // Fall back to CDP movement if X11 display disappeared mid-command.
+    }
+  }
   const from = mousePos.get(page) || { x: rand(200, 600), y: rand(150, 400) };
   const dist = Math.hypot(x - from.x, y - from.y);
   const steps = Math.max(6, Math.min(30, Math.round(dist / 40)));
@@ -66,7 +201,34 @@ export async function humanClick(page, locator, { button = "left", clickCount = 
   }
   const ox = box.width * rand(0.3, 0.7);
   const oy = box.height * rand(0.3, 0.7);
-  await humanMoveTo(page, box.x + ox, box.y + oy);
+  const vx = box.x + ox;
+  const vy = box.y + oy;
+  const off = await pageScreenOffset(page);
+  if (off && vx >= 0 && vy >= 0 && vx <= off.iw && vy <= off.ih) {
+    // Run Playwright's full actionability & intercept checks before sending a real X11 click.
+    await locator.click({ position: { x: ox, y: oy }, button, clickCount, trial: true, timeout });
+    const tx = Math.max(0, Math.round(vx + off.ox));
+    const ty = Math.max(0, Math.round(vy + off.oy));
+    const from = await getX11Cursor(off.display);
+    const btn = x11Button(button);
+    const lines = buildCurvedGlide(from.x, from.y, tx, ty);
+    lines.push(`sleep ${(rand(60, 180) / 1000).toFixed(3)}`);
+    for (let c = 0; c < clickCount; c++) {
+      lines.push(`mousedown ${btn}`);
+      lines.push(`sleep ${(rand(35, 95) / 1000).toFixed(3)}`);
+      lines.push(`mouseup ${btn}`);
+      if (c + 1 < clickCount) lines.push(`sleep ${(rand(60, 130) / 1000).toFixed(3)}`);
+    }
+    try {
+      await x11Run(off.display, lines.join("\n") + "\n");
+      x11Cursor = { x: tx, y: ty };
+      mousePos.set(page, { x: vx, y: vy });
+      return;
+    } catch {
+      // Fall through to CDP click on transient X11 error.
+    }
+  }
+  await humanMoveTo(page, vx, vy);
   await humanPause(60, 220);
   // locator.click still performs Playwright's actionability checks (visible, enabled, not covered).
   await locator.click({ position: { x: ox, y: oy }, button, clickCount, delay: rand(40, 110), timeout });
@@ -74,6 +236,27 @@ export async function humanClick(page, locator, { button = "left", clickCount = 
 
 /** Click at viewport coordinates (CSS pixels, as shown on an annotated screenshot). */
 export async function clickAt(page, x, y, { button = "left", clickCount = 1 } = {}) {
+  const off = await pageScreenOffset(page);
+  if (off && x >= 0 && y >= 0 && x <= off.iw && y <= off.ih) {
+    const tx = Math.max(0, Math.round(x + off.ox));
+    const ty = Math.max(0, Math.round(y + off.oy));
+    const from = await getX11Cursor(off.display);
+    const btn = x11Button(button);
+    const lines = buildCurvedGlide(from.x, from.y, tx, ty);
+    lines.push(`sleep ${(rand(60, 180) / 1000).toFixed(3)}`);
+    for (let c = 0; c < clickCount; c++) {
+      lines.push(`mousedown ${btn}`);
+      lines.push(`sleep ${(rand(35, 95) / 1000).toFixed(3)}`);
+      lines.push(`mouseup ${btn}`);
+      if (c + 1 < clickCount) lines.push(`sleep ${(rand(60, 130) / 1000).toFixed(3)}`);
+    }
+    try {
+      await x11Run(off.display, lines.join("\n") + "\n");
+      x11Cursor = { x: tx, y: ty };
+      mousePos.set(page, { x, y });
+      return;
+    } catch {}
+  }
   await humanMoveTo(page, x, y);
   await humanPause(60, 220);
   await page.mouse.click(x, y, { button, clickCount, delay: rand(40, 110) });
@@ -148,6 +331,59 @@ export async function humanDrag(
   const c2y = start.y + (end.y - start.y) * rand(0.62, 0.78) + ny * bow2;
   const jitterAmp = moveSteps >= 4 ? Math.min(1.4, dist * 0.01) : 0;
 
+  const off = await pageScreenOffset(page);
+  if (
+    off &&
+    start.x >= 0 && start.y >= 0 && start.x <= off.iw && start.y <= off.ih &&
+    end.x >= 0 && end.y >= 0 && end.x <= off.iw && end.y <= off.ih
+  ) {
+    const sx = Math.max(0, Math.round(start.x + off.ox));
+    const sy = Math.max(0, Math.round(start.y + off.oy));
+    const ex = Math.max(0, Math.round(end.x + off.ox));
+    const ey = Math.max(0, Math.round(end.y + off.oy));
+    const from = await getX11Cursor(off.display);
+    const btn = x11Button(button);
+    const lines = buildCurvedGlide(from.x, from.y, sx, sy);
+    lines.push(`sleep ${(rand(35, 90) / 1000).toFixed(3)}`);
+    lines.push(`mousedown ${btn}`);
+    lines.push(`sleep ${((clampedHold > 0 ? clampedHold : rand(50, 120)) / 1000).toFixed(3)}`);
+    let lastX = sx, lastY = sy;
+    for (let i = 1; i <= moveSteps; i++) {
+      let px = end.x;
+      let py = end.y;
+      const t = i / moveSteps;
+      if (i < moveSteps && moveSteps >= 3) {
+        const u = 10 * t ** 3 - 15 * t ** 4 + 6 * t ** 5;
+        const m = 1 - u;
+        const env = Math.sin(Math.PI * t);
+        const j = jitterAmp > 0 ? rand(-jitterAmp, jitterAmp) * env : 0;
+        px = m ** 3 * start.x + 3 * m ** 2 * u * c1x + 3 * m * u ** 2 * c2x + u ** 3 * end.x + nx * j;
+        py = m ** 3 * start.y + 3 * m ** 2 * u * c1y + 3 * m * u ** 2 * c2y + u ** 3 * end.y + ny * j;
+      }
+      const ix = Math.max(0, Math.round(px + off.ox));
+      const iy = Math.max(0, Math.round(py + off.oy));
+      if (ix !== lastX || iy !== lastY) {
+        lines.push(`mousemove ${ix} ${iy}`);
+        lastX = ix;
+        lastY = iy;
+      }
+      const pace = 1.35 - 0.65 * Math.sin(Math.PI * t);
+      lines.push(`sleep ${((rand(6, 15) * pace) / 1000).toFixed(3)}`);
+    }
+    lines.push(`mousemove ${ex} ${ey}`);
+    lines.push(`sleep ${(rand(50, 130) / 1000).toFixed(3)}`);
+    lines.push(`mouseup ${btn}`);
+    try {
+      await x11Run(off.display, lines.join("\n") + "\n");
+      x11Cursor = { x: ex, y: ey };
+      mousePos.set(page, { x: end.x, y: end.y });
+      return {
+        from: { x: Math.round(start.x), y: Math.round(start.y) },
+        to: { x: Math.round(end.x), y: Math.round(end.y) },
+      };
+    } catch {}
+  }
+
   await humanMoveTo(page, start.x, start.y);
   await sleep(rand(35, 90));
   await page.mouse.down({ button });
@@ -182,16 +418,45 @@ export async function humanDrag(
   };
 }
 
-/** Focus a field and type with human cadence. `fast` uses fill() instead. */
-export async function humanType(page, locator, text, { clear = true, fast = false, timeout } = {}) {
+/** Focus a field and type with human cadence (real X11 typing in headed mode for non-secret ASCII; CDP fallback). */
+export async function humanType(page, locator, text, { clear = true, fast = false, secret = false, timeout } = {}) {
   if (fast) {
     await locator.fill(clear ? text : (await locator.inputValue({ timeout }).catch(() => "")) + text, { timeout });
     return;
   }
   await humanClick(page, locator, { timeout });
+  await sleep(rand(35, 75));
+  const display = x11Display();
+  const canX11Type = Boolean(display && !secret && /^[\x20-\x7e]*$/.test(text));
   if (clear) {
-    await page.keyboard.press("ControlOrMeta+A");
-    await page.keyboard.press("Backspace");
+    if (display) {
+      await x11Run(display, "key --clearmodifiers ctrl+a BackSpace\n").catch(async () => {
+        await page.keyboard.press("ControlOrMeta+A");
+        await page.keyboard.press("Backspace");
+      });
+    } else {
+      await page.keyboard.press("ControlOrMeta+A");
+      await page.keyboard.press("Backspace");
+    }
+  }
+  if (canX11Type) {
+    // Type in variable-length chunks via execFile argv (never shell, preserves spaces & special chars).
+    // Secrets deliberately bypass child processes so they never appear in /proc/<pid>/cmdline.
+    const perChar = text.length > 120 ? [20, 48] : [40, 95];
+    const pauseRange = text.length > 120 ? [30, 80] : [55, 160];
+    let i = 0;
+    while (i < text.length) {
+      const chunkLen = Math.round(rand(3, 8));
+      const chunk = text.slice(i, i + chunkLen);
+      const delay = Math.round(rand(perChar[0], perChar[1]));
+      await execFileAsync("xdotool", ["type", "--clearmodifiers", "--delay", String(delay), "--", chunk], {
+        env: { ...process.env, DISPLAY: display },
+        timeout: 15_000,
+      });
+      i += chunkLen;
+      if (i < text.length) await sleep(rand(pauseRange[0], pauseRange[1]));
+    }
+    return;
   }
   const perChar = text.length > 120 ? [22, 55] : [35, 140];
   for (const ch of text) {
@@ -208,6 +473,18 @@ export async function humanScroll(page, how = "down", px) {
   if (how === "top" || how === "bottom") {
     await page.evaluate((toTop) => window.scrollTo({ top: toTop ? 0 : document.documentElement.scrollHeight }), how === "top");
     return;
+  }
+  const off = await pageScreenOffset(page);
+  if (off) {
+    const remaining = px || Math.round(size.height * 0.8);
+    const clicks = Math.max(1, Math.round(remaining / 110));
+    const btn = how === "up" ? 4 : 5;
+    const delay = Math.round(rand(75, 140));
+    try {
+      await x11Run(off.display, `click --repeat ${clicks} --delay ${delay} ${btn}\n`);
+      await sleep(250);
+      return;
+    } catch {}
   }
   let remaining = px || Math.round(size.height * 0.8);
   const dir = how === "up" ? -1 : 1;
