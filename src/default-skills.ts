@@ -495,12 +495,13 @@ ffmpeg -y -i /workspace/input.webm -c:v libx264 -preset veryfast -crf 26 -pix_fm
   \`\`\`
 
 ## 6. Record the Agent's Browser Screen (\`DISPLAY=:99\`)
-\`bnk-browse\` runs Chrome on Xvfb \`DISPLAY=:99\` (video only, no audio). Use this to capture a short demo or debug a flaky web flow:
+\`bnk-browse\` runs Chrome on Xvfb \`DISPLAY=:99\` at **\`1920x1080\`** by default (video only, no audio). Use this to capture a short demo or debug a flaky web flow:
+- **Resolution note:** Capture at \`-video_size 1920x1080\` (or match the active \`Xvfb\` screen size) so you don't crop the page. If you want a smaller output file (e.g. 720p), keep \`-video_size 1920x1080\` and downscale with \`-vf scale=1280:-2\`. For any other canvas size (vertical/portrait, 4K, etc.), scale/crop during encode or launch a separate \`Xvfb :98 -screen 0 <W>x<H>x24\`.
 - **Privacy rule (strict):** **Never** record \`DISPLAY=:99\` during logins, vault credential fills (\`bnk_credentials\`), or sensitive/private sessions—screen capture bypasses \`bnk-browse\` preview masking.
 - **Start a bounded recording in the background (always set a max \`-t\` safety cap!):**
   \`\`\`bash
   # Ensure the browser/Xvfb is already running on :99 first (e.g. after opening a page)
-  ffmpeg -y -f x11grab -framerate 10 -video_size 1280x720 -i :99.0 -t 60 -c:v libx264 -preset ultrafast -crf 26 -pix_fmt yuv420p -movflags +faststart /workspace/browser_capture.mp4 </dev/null >/tmp/ffmpeg_rec.log 2>&1 &
+  ffmpeg -y -f x11grab -framerate 10 -video_size 1920x1080 -i :99.0 -t 60 -c:v libx264 -preset ultrafast -crf 26 -pix_fmt yuv420p -movflags +faststart /workspace/browser_capture.mp4 </dev/null >/tmp/ffmpeg_rec.log 2>&1 &
   echo $! > /tmp/ffmpeg_rec.pid
   \`\`\`
 - **Stop cleanly so the MP4 header is finalized (send \`INT\`, never \`KILL\`):**
