@@ -51,7 +51,7 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends cron procps \
+  && apt-get install -y --no-install-recommends cron ffmpeg procps \
   && rm -rf /var/lib/apt/lists/*
 
 COPY docker/parser/package*.json /usr/local/lib/bnk-browser/parser/

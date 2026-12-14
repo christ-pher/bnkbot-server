@@ -439,6 +439,100 @@ Be explicit about whether a cron job should stay quiet or always post, both when
 When creating or modifying any automation or schedule, state the exact mechanism (watcher + \`bnk-wake\` vs. \`bnk_manage_cron\`), cadence, reporting mode (silent-unless-triggered vs. always-report), and where scripts/state/logs live.
 `,
   },
+  {
+    name: "bnk-ffmpeg",
+    content: `---
+name: bnk-ffmpeg
+description: Process, inspect, convert, compress, trim, extract frames/audio from, or record media using pre-installed ffmpeg and ffprobe (including capturing the agent's browser display on DISPLAY=:99). Trigger whenever a task involves audio/video files, voice notes, screen recordings, thumbnails/keyframes, timelapses, or network media streams.
+---
+
+# Media Processing & Recording (\`ffmpeg\` / \`ffprobe\`)
+
+\`ffmpeg\` and \`ffprobe\` are pre-installed in your Docker container. Keep final deliverables in \`/workspace/\` (use \`/tmp/\` for throwaway scratch files), stay comfortably under the **50 MB** \`bnk_send_file\` limit, and prefer modest FPS/bitrates so encoding stays within container CPU/RAM limits.
+
+## 1. Inspect Media First (\`ffprobe\`)
+Always check duration, codecs, resolution, and streams before converting:
+\`\`\`bash
+ffprobe -v error -show_entries format=duration,size,bit_rate -show_entries stream=index,codec_type,codec_name,width,height,r_frame_rate -of json /workspace/input.mp4
+\`\`\`
+
+## 2. Extract Frames / Contact Sheet (Inspect Video Visually)
+- **Sample keyframes (e.g. 1 frame every 5s) to inspect with image tools:**
+  \`\`\`bash
+  mkdir -p /tmp/frames && ffmpeg -y -i /workspace/input.mp4 -vf "fps=1/5,scale='min(1280,iw)':-2" /tmp/frames/frame_%03d.jpg
+  \`\`\`
+- **Single contact-sheet grid (4x3 overview image to send via \`bnk_send_file\`):**
+  \`\`\`bash
+  ffmpeg -y -i /workspace/input.mp4 -vf "fps=1/5,scale=320:-2,tile=4x3" -frames:v 1 /workspace/preview_grid.jpg
+  \`\`\`
+
+## 3. Convert & Compress Video for Mobile (\`bnk_send_file\`)
+H.264 (\`libx264\`) + \`yuv420p\` + AAC + \`+faststart\` plays reliably on both iOS and Android:
+\`\`\`bash
+ffmpeg -y -i /workspace/input.webm -c:v libx264 -preset veryfast -crf 26 -pix_fmt yuv420p -vf "scale='min(1280,iw)':-2" -c:a aac -b:a 128k -movflags +faststart /workspace/output.mp4
+\`\`\`
+- If the file is still near 50 MB, raise \`-crf\` (e.g. \`28\`-\`30\`) or scale down to \`720\`.
+
+## 4. Trim / Clip a Segment
+- **Fast lossless clip (splits on nearest keyframe):**
+  \`\`\`bash
+  ffmpeg -y -ss 00:01:15 -to 00:02:00 -i /workspace/input.mp4 -c copy -movflags +faststart /workspace/clip.mp4
+  \`\`\`
+- **Frame-accurate clip:** replace \`-c copy\` with \`-c:v libx264 -preset veryfast -crf 24 -pix_fmt yuv420p -c:a aac\`.
+
+## 5. Audio Extraction, Voice Notes & Transcription Prep
+- **Extract audio track to M4A:**
+  \`\`\`bash
+  ffmpeg -y -i /workspace/input.mp4 -vn -c:a aac -b:a 128k /workspace/audio.m4a
+  \`\`\`
+- **Prepare 16 kHz mono WAV for speech-to-text APIs:**
+  \`\`\`bash
+  ffmpeg -y -i /workspace/uploads/voice.m4a -ac 1 -ar 16000 -c:a pcm_s16le /tmp/voice_16k.wav
+  \`\`\`
+- **Split long audio into 10-minute chunks:**
+  \`\`\`bash
+  mkdir -p /tmp/chunks && ffmpeg -y -i /workspace/long.mp3 -f segment -segment_time 600 -c copy /tmp/chunks/part_%03d.mp3
+  \`\`\`
+
+## 6. Record the Agent's Browser Screen (\`DISPLAY=:99\`)
+\`bnk-browse\` runs Chrome on Xvfb \`DISPLAY=:99\` (video only, no audio). Use this to capture a short demo or debug a flaky web flow:
+- **Privacy rule (strict):** **Never** record \`DISPLAY=:99\` during logins, vault credential fills (\`bnk_credentials\`), or sensitive/private sessions—screen capture bypasses \`bnk-browse\` preview masking.
+- **Start a bounded recording in the background (always set a max \`-t\` safety cap!):**
+  \`\`\`bash
+  # Ensure the browser/Xvfb is already running on :99 first (e.g. after opening a page)
+  ffmpeg -y -f x11grab -framerate 10 -video_size 1280x720 -i :99.0 -t 60 -c:v libx264 -preset ultrafast -crf 26 -pix_fmt yuv420p -movflags +faststart /workspace/browser_capture.mp4 </dev/null >/tmp/ffmpeg_rec.log 2>&1 &
+  echo $! > /tmp/ffmpeg_rec.pid
+  \`\`\`
+- **Stop cleanly so the MP4 header is finalized (send \`INT\`, never \`KILL\`):**
+  \`\`\`bash
+  if [ -f /tmp/ffmpeg_rec.pid ]; then
+    PID="$(cat /tmp/ffmpeg_rec.pid)"
+    kill -INT "$PID" 2>/dev/null || true
+    wait "$PID" 2>/dev/null || true
+    rm -f /tmp/ffmpeg_rec.pid
+  fi
+  \`\`\`
+
+## 7. Screenshots to Timelapse / Animated GIF & Network Streams
+- **Image sequence to MP4:**
+  \`\`\`bash
+  ffmpeg -y -framerate 4 -pattern_type glob -i '/workspace/screenshots/*.png' -c:v libx264 -preset veryfast -crf 24 -pix_fmt yuv420p -movflags +faststart /workspace/timelapse.mp4
+  \`\`\`
+- **Short clip to crisp GIF (palette-optimized):**
+  \`\`\`bash
+  ffmpeg -y -i /workspace/clip.mp4 -vf "fps=10,scale=640:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" /workspace/clip.gif
+  \`\`\`
+- **Capture a fixed window of a live HLS/RTSP stream (always pass \`-t\`):**
+  \`\`\`bash
+  ffmpeg -y -i "<stream_url>" -t 30 -c copy -movflags +faststart /workspace/stream_clip.mp4
+  \`\`\`
+
+## Delivery Checklist
+1. Confirm the output exists, is non-empty, and is \`< 50 MB\` (\`ls -lh\`).
+2. Clean up any background recorder PID and \`/tmp\` scratch files.
+3. Deliver final clips, audio, or grids to the user via \`bnk_send_file\`.
+`,
+  },
 ];
 
 export function syncDefaultSkills(skillsDir: string, sharedDir?: string): void {

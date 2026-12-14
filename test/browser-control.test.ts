@@ -93,7 +93,7 @@ test("generated skill tool protects managed skills and restores previous version
   });
   const run = async (action: string, extra = {}) =>
     (await tool.execute("id", { action, name: "fixture", ...extra })).content[0].text;
-  for (const name of ["shared-test", "bnk-browser-workflows"]) {
+  for (const name of ["shared-test", "bnk-browser-workflows", "bnk-ffmpeg"]) {
     await run("validate", { name });
     await assert.rejects(run("delete", { name }), /Managed/);
   }
