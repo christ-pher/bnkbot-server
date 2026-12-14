@@ -569,16 +569,20 @@ test("group chats support CRUD, @mention parsing, and member cleanup", async () 
     const a2 = app.store.createAgent({ name: "Coder", description: "Writes code" });
     const a3 = app.store.createAgent({ name: "Ops Bot", description: "Handles infra" });
 
-    // Mention parsing preserves order, handles multi-word names and @all
+    // Mention parsing preserves order, handles multi-word names, Markdown formatting, and @all while ignoring emails
     assert.deepEqual(
       parseMentionedAgents("Hey @Ops Bot and @Coder please check this", [a1, a2, a3]).map((a) => a.id),
       [a3.id, a2.id]
     );
     assert.deepEqual(
-      parseMentionedAgents("@all status?", [a1, a2, a3]).map((a) => a.id),
+      parseMentionedAgents("**@Coder** and `@Ops Bot` — over to you!", [a1, a2, a3]).map((a) => a.id),
+      [a2.id, a3.id]
+    );
+    assert.deepEqual(
+      parseMentionedAgents("**@all** status?", [a1, a2, a3]).map((a) => a.id),
       [a1.id, a2.id, a3.id]
     );
-    assert.deepEqual(parseMentionedAgents("No mentions here", [a1, a2, a3]), []);
+    assert.deepEqual(parseMentionedAgents("Email ops@Coder.io or No mentions here", [a1, a2, a3]), []);
 
     // Create group via REST
     const createRes = await fetch(`${base}/api/groups`, {

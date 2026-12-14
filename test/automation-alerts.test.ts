@@ -5,6 +5,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createBnkServer } from "../src/index.ts";
+import { GroupRuntimeManager } from "../src/group-runtime.ts";
+import { Store } from "../src/store.ts";
 import type { ServerEvent } from "../src/types.ts";
 import { closeBrain } from "../src/brain.ts";
 
@@ -302,4 +304,43 @@ test("group chat sends a single push per settled bot turn instead of every inter
   const bridge = fs.readFileSync(path.join(app.store.getAgentPaths(agent.id).extensionsDir, "bnk-bridge.ts"), "utf8");
   assert.match(bridge, /targetGroupId\s*=\s*params\.groupId\s*\|\|\s*process\.env\.BNK_GROUP_ID/);
   assert.match(bridge, /api\/agents\/\$\{encodeURIComponent\(agentId\)\}\/notify[\s\S]*?groupId/);
+});
+
+test("group orchestration handles Markdown @mentions and posts a pause notice at maxTurns", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-group-cap-"));
+  const store = new Store(dir);
+  const a1 = store.listAgents()[0];
+  const a2 = store.createAgent({ name: "Hermes", runtime: "host" });
+  const group = store.createGroup({ name: "Duo", memberIds: [a1.id, a2.id] });
+  t.after(() => {
+    closeBrain(store.getAgentPaths(a1.id).brainDb);
+    closeBrain(store.getAgentPaths(a2.id).brainDb);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const groupRuntime = new GroupRuntimeManager({
+    store,
+    emit: () => {},
+    getInternalUrl: () => "",
+    getAgentToken: () => "",
+  });
+
+  // Ping-pong with bold Markdown @mentions until the 6-turn cap is reached for 2 members.
+  const speakers: string[] = [];
+  (groupRuntime as any).executeSingleAgentTurn = async (
+    _run: unknown,
+    _gid: string,
+    agent: { id: string; name: string },
+  ) => {
+    speakers.push(agent.name);
+    const other = agent.id === a1.id ? a2.name : a1.name;
+    return { replyText: `Over to **@${other}**!`, toolsUsed: [] };
+  };
+
+  await (groupRuntime as any).runOrchestration(group, [a1, a2], [a1]);
+  assert.equal(speakers.length, 6);
+  const msgs = store.getGroupMessages(group.id);
+  const pause = msgs.at(-1);
+  assert.equal(pause?.role, "system");
+  assert.match(pause?.text || "", /Paused after 6 turns \(@Boonk up next\)/);
 });

@@ -24,7 +24,9 @@ function escapeRegExp(s: string): string {
  */
 export function parseMentionedAgents(text: string, members: AgentRecord[]): AgentRecord[] {
   if (!text || members.length === 0) return [];
-  if (/(?:^|\s)@(?:all|everyone)(?=$|[\s,.:;!?])/i.test(text)) {
+  const before = `(?:^|[\\s(\\[{"'*_\`~>])`;
+  const after = `(?=$|[\\s,.:;!?\\])}"'*_\`~’—\\-/])`;
+  if (new RegExp(`${before}@(?:all|everyone)${after}`, "i").test(text)) {
     return [...members];
   }
   const hits: Array<{ index: number; agent: AgentRecord }> = [];
@@ -34,7 +36,7 @@ export function parseMentionedAgents(text: string, members: AgentRecord[]): Agen
   for (const agent of sorted) {
     const clean = agent.name.trim();
     if (!clean) continue;
-    const pattern = new RegExp(`(?:^|[\\s(\\[{"'])@${escapeRegExp(clean)}(?=$|[\\s,.:;!?\\])}"'])`, "i");
+    const pattern = new RegExp(`${before}@${escapeRegExp(clean)}${after}`, "i");
     const m = pattern.exec(text);
     if (m && !seen.has(agent.id)) {
       seen.add(agent.id);
@@ -186,6 +188,7 @@ export class GroupRuntimeManager {
   }
 
   private formatMessageLine(m: GroupMessage, userName: string): string {
+    if (m.role === "system") return "";
     const who = m.role === "user" ? userName : m.agentName || "Assistant";
     const body = (m.text || "").trim();
     if (m.toolCalls && m.toolCalls.length > 0) {
@@ -302,7 +305,8 @@ export class GroupRuntimeManager {
     this.runs.set(group.id, run);
 
     const queue: AgentRecord[] = [...initialQueue];
-    const maxTurns = Math.min(8, Math.max(4, members.length * 2));
+    const droppedHandoffs: AgentRecord[] = [];
+    const maxTurns = Math.min(12, Math.max(6, members.length * 3));
     let turnsExecuted = 0;
     const roundReplies: string[] = [];
     const roundTools = new Set<string>();
@@ -352,8 +356,31 @@ export class GroupRuntimeManager {
           for (const target of handoffs) {
             if (turnsExecuted + queue.length < maxTurns) {
               queue.push(target);
+            } else if (!droppedHandoffs.some((d) => d.id === target.id)) {
+              droppedHandoffs.push(target);
             }
           }
+        }
+      }
+
+      if (!run.aborted && turnsExecuted >= maxTurns) {
+        const pending = [
+          ...queue,
+          ...droppedHandoffs.filter((d) => !queue.some((q) => q.id === d.id)),
+        ];
+        if (pending.length > 0) {
+          const names = pending.map((a) => `@${a.name}`).join(", ");
+          const pauseMsg: GroupMessage = {
+            id: crypto.randomUUID(),
+            role: "system",
+            text: `Paused after ${maxTurns} turns (${names} up next). Reply (e.g. "continue" or "@${pending[0].name}") to keep going.`,
+            timestamp: Date.now(),
+            source: "chat",
+          };
+          this.store.appendGroupMessage(group.id, pauseMsg);
+          this.emit({ type: "group_message_created", groupId: group.id, message: pauseMsg });
+          const updatedGroup = this.store.getGroup(group.id);
+          if (updatedGroup) this.emit({ type: "group_updated", group: updatedGroup });
         }
       }
 
