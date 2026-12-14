@@ -200,14 +200,19 @@ for (const source of ["cron", "wake"] as const) {
 }
 
 test("group chat sends a single push per settled bot turn instead of every intermediate step", async (t) => {
-  const pushed: Array<{ title: string; body: string }> = [];
+  const pushed: Array<{ title: string; body: string; data?: Record<string, unknown>; threadId?: string }> = [];
   const relay = http.createServer((req, res) => {
     let raw = "";
     req.setEncoding("utf8");
     req.on("data", (d) => (raw += d));
     req.on("end", () => {
-      const parsed = JSON.parse(raw) as { title: string; body: string };
-      pushed.push({ title: parsed.title, body: parsed.body });
+      const parsed = JSON.parse(raw) as {
+        title: string;
+        body: string;
+        data?: Record<string, unknown>;
+        threadId?: string;
+      };
+      pushed.push({ title: parsed.title, body: parsed.body, data: parsed.data, threadId: parsed.threadId });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ delivered: 1, invalidTokens: [] }));
     });
@@ -225,14 +230,16 @@ test("group chat sends a single push per settled bot turn instead of every inter
     enableCronLoop: false,
     pushRelayUrl: `http://127.0.0.1:${relayPort}`,
   });
-  await app.start();
+  const { port } = await app.start();
   const agent = app.store.listAgents()[0];
+  const outsider = app.store.createAgent({ name: "Outsider", runtime: "host" });
   app.store.addPushToken("a".repeat(64));
   const group = app.store.createGroup({ name: "Ops Crew", memberIds: [agent.id] });
   t.after(async () => {
     await app.close();
     relay.close();
     closeBrain(app.store.getAgentPaths(agent.id).brainDb);
+    closeBrain(app.store.getAgentPaths(outsider.id).brainDb);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -269,4 +276,30 @@ test("group chat sends a single push per settled bot turn instead of every inter
   emit({ type: "group_turn_done", groupId: group.id, agentId: agent.id, settled: true, failed: true });
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(pushed.length, 1);
+
+  // Mid-run bnk_notify with groupId routes to the group and blocks non-members.
+  const headers = { Authorization: "Bearer fixture", "content-type": "application/json" };
+  const blocked = await fetch(`http://127.0.0.1:${port}/api/agents/${outsider.id}/notify`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ body: "Sneaky ping", groupId: group.id }),
+  });
+  assert.equal(blocked.status, 403);
+
+  const okNotify = await fetch(`http://127.0.0.1:${port}/api/agents/${agent.id}/notify`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ body: "Mid-run update", groupId: group.id }),
+  });
+  assert.equal(okNotify.status, 200);
+  assert.equal(pushed.length, 2);
+  assert.equal(pushed[1].title, "Ops Crew");
+  assert.equal(pushed[1].body, `${agent.name}: Mid-run update`);
+  assert.equal(pushed[1].data?.groupId, group.id);
+  assert.equal(pushed[1].threadId, `group:${group.id}`);
+
+  // Generated bnk-bridge.ts defaults both bnk_send_file and bnk_notify to process.env.BNK_GROUP_ID.
+  const bridge = fs.readFileSync(path.join(app.store.getAgentPaths(agent.id).extensionsDir, "bnk-bridge.ts"), "utf8");
+  assert.match(bridge, /targetGroupId\s*=\s*params\.groupId\s*\|\|\s*process\.env\.BNK_GROUP_ID/);
+  assert.match(bridge, /api\/agents\/\$\{encodeURIComponent\(agentId\)\}\/notify[\s\S]*?groupId/);
 });

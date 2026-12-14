@@ -2509,12 +2509,36 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         if (sub === "notify" && method === "POST") {
           const body = await readJsonBody(req);
           const message = typeof body.body === "string" ? body.body.trim() : typeof body.message === "string" ? body.message.trim() : "";
-          const title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : agent.name;
+          const rawTitle = typeof body.title === "string" ? body.title.trim() : "";
+          const groupId = typeof body.groupId === "string" ? body.groupId.trim() : "";
           if (!message) {
             sendJson(res, 400, { error: "body is required" });
             return;
           }
           const tokens = store.getPushTokens();
+          if (groupId) {
+            const grp = store.getGroup(groupId);
+            if (!grp) {
+              sendJson(res, 404, { error: "Group not found" });
+              return;
+            }
+            if (!grp.memberIds.includes(agentId)) {
+              sendJson(res, 403, { error: "Agent is not a member of that group" });
+              return;
+            }
+            const title = rawTitle || grp.name;
+            await pushToDevices(
+              title,
+              `${agent.name}: ${message}`,
+              { groupId, type: "group_reply" },
+              groupSenderMeta(groupId),
+              `group:${groupId}`
+            );
+            broadcast({ type: "extension_notify", agentId, message: `${title}: ${agent.name}: ${message}`, notifyType: "info" });
+            sendJson(res, 200, { sent: true, deviceCount: tokens.length, groupId });
+            return;
+          }
+          const title = rawTitle || agent.name;
           await pushToDevices(
             title,
             message,

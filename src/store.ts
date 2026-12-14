@@ -782,9 +782,14 @@ export default function (pi: ExtensionAPI) {
       body: Type.String({ description: "Concise notification body shown on lock screen" }),
     }),
     async execute(_id, params) {
+      const groupId = process.env.BNK_GROUP_ID || "";
       const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/notify\`, {
         method: "POST",
-        body: JSON.stringify({ title: params.title, body: params.body }),
+        body: JSON.stringify({
+          title: params.title,
+          body: params.body,
+          ...(groupId ? { groupId } : {}),
+        }),
       });
       return {
         content: [
@@ -890,17 +895,18 @@ export default function (pi: ExtensionAPI) {
         Type.String({ description: "Optional friendly download filename (defaults to the file's basename)" })
       ),
       groupId: Type.Optional(
-        Type.String({ description: "Optional group chat ID if sending this file into a group chat you belong to" })
+        Type.String({ description: "Optional group chat ID (defaults automatically to the current group chat when inside a group turn)" })
       ),
     }),
     async execute(_id, params) {
+      const targetGroupId = params.groupId || process.env.BNK_GROUP_ID || "";
       const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/files/send\`, {
         method: "POST",
         body: JSON.stringify({
           path: params.path,
           ...(params.caption ? { caption: params.caption } : {}),
           ...(params.filename ? { filename: params.filename } : {}),
-          ...(params.groupId ? { groupId: params.groupId } : {}),
+          ...(targetGroupId ? { groupId: targetGroupId } : {}),
         }),
       });
       const sizeStr =
