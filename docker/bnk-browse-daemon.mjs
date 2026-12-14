@@ -623,7 +623,7 @@ async function handle(req) {
             if (step.text === undefined || step.text === null) throw new Error(`${act} requires text`);
             const val = String(step.text);
             const loc = lib.resolveTarget(p, step.target);
-            await lib.humanType(p, loc, val, { clear: !step.append, fast: !!step.fast || act === "fill", timeout: stepTimeout });
+            await lib.humanType(p, loc, val, { clear: !step.append, fast: !!step.fast, timeout: stepTimeout });
             if (step.submit) await p.keyboard.press("Enter");
             log.push(`✓ ${i + 1}. ${act} ${step.target}${step.submit ? " + Enter" : ""}`);
           } else if (act === "select") {
@@ -797,7 +797,7 @@ async function handle(req) {
           .catch(() => "");
         assertSecretDomainAllowed(p.url(), frameUrl, req.allowedDomains, flags.env);
       }
-      await lib.humanType(p, loc, text, { clear: !flags.append, fast: !!flags.fast || cmd === "fill", timeout });
+      await lib.humanType(p, loc, text, { clear: !flags.append, fast: !!flags.fast, timeout });
       if (flags.submit) await p.keyboard.press("Enter");
       return afterAction(p, sessionName, flags, `ok: typed ${req.secret !== undefined ? shown : JSON.stringify(shown)} into ${target}${flags.submit ? " and pressed Enter" : ""}`);
     }

@@ -201,8 +201,8 @@ Use console_errors and accessibility for authorized diagnostics. The permissions
      "action": "batch",
      "includeForms": true,
      "steps": [
-       { "action": "fill", "target": "e5", "text": "Jane" },
-       { "action": "fill", "target": "e6", "text": "Doe" },
+       { "action": "type", "target": "e5", "text": "Jane" },
+       { "action": "type", "target": "e6", "text": "Doe" },
        { "action": "select", "target": "e9", "value": "United States" },
        { "action": "upload", "target": "e12", "path": "/workspace/resume.pdf" },
        { "action": "check", "target": "e15" }
@@ -240,6 +240,30 @@ NEVER pass passwords or API tokens into \`bnk_browser\`, and NEVER try to inject
    })
    \`\`\`
 3. Continue right on the logged-in page with \`bnk_browser\`!
+
+## OS-Level Mouse & Keyboard Input (\`xdotool\` on \`DISPLAY=:99\`)
+\`xdotool\` is pre-installed and drives real X11 cursor movement, clicks, and keystrokes directly on the headed Chrome display (\`DISPLAY=:99\`).
+- **When to use it:** Keep \`bnk_browser\` (\`open\` → \`forms\` → \`batch\` → \`click\`) as your default for ordinary DOM work (it is faster, queue-safe, and already has human pacing enabled). Reach for \`xdotool\` when you need true OS-level pointer movement or input—such as canvas/WebGL/custom widgets that ignore synthetic browser events, native browser UI/dialogs outside the DOM, or realistic visible cursor paths (e.g. during \`bnk-ffmpeg\` screen recordings).
+- **Convert viewport coordinates to X11 screen coordinates first (CRITICAL):**
+  Coordinates from \`bnk_browser({ "action": "look" })\` or \`getBoundingClientRect()\` are **viewport** coordinates. Chrome's tab bar and toolbar shift the viewport downward on \`DISPLAY=:99\`—sending raw viewport \`(x, y)\` directly to \`xdotool\` will click too high. Measure the offset once per window:
+  \`\`\`json
+  bnk_browser({ "action": "eval", "text": "JSON.stringify({ ox: window.screenX + (window.outerWidth - window.innerWidth), oy: window.screenY + (window.outerHeight - window.innerHeight) })" })
+  \`\`\`
+  Then convert target viewport \`(vx, vy)\` to screen coordinates \`sx = vx + ox\`, \`sy = vy + oy\`.
+- **Smooth realistic pointer movement & click:**
+  Avoid instant teleporting; step the cursor along a short path with small delays before clicking:
+  \`\`\`bash
+  # Move smoothly to screen coordinates (sx, sy) on DISPLAY=:99 and left-click in one xdotool chain
+  DISPLAY=:99 xdotool \
+    mousemove --sync "$((sx - 120))" "$((sy - 40))" sleep 0.08 \
+    mousemove --sync "$((sx - 35))" "$((sy - 10))" sleep 0.06 \
+    mousemove --sync "$sx" "$sy" sleep 0.05 \
+    click 1
+  \`\`\`
+- **Safety rules:**
+  - Confirm the session is active and not paused for user review (\`bnk_browser({ "action": "status" })\`) before sending X11 input, and confirm the target tab is focused.
+  - **Never** type passwords, tokens, or secrets with \`xdotool\`—always use \`bnk_credentials({ "action": "browser_fill" })\` so host-side domain locking and redaction apply.
+  - **Verify after acting:** Check the resulting page state with \`bnk_browser({ "action": "look" })\` or \`snapshot_diff\`.
 
 ## Handling Warnings & Repeatable Cron Scripts
 - \`warning: possible bot challenge / access block\`: first call \`bnk_browser({ "action": "challenge" })\`. It waits for Cloudflare JS clearance, clicks Turnstile/reCAPTCHA/hCaptcha checkboxes, handles press-and-hold/DataDome sliders, and returns a screenshot when an image grid remains. For image grids use \`look\` and \`click --at x,y\`; do not use external captcha-solving APIs or farms.
