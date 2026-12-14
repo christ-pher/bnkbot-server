@@ -267,6 +267,7 @@ NEVER pass passwords or API tokens into \`bnk_browser\`, and NEVER try to inject
   - Confirm the session is active and not paused for user review (\`bnk_browser({ "action": "status" })\`) before sending X11 input, and confirm the target tab is focused.
   - **Never** pass passwords, tokens, or secrets to \`human_pointer.sh --type\` or \`xdotool\`—always use \`bnk_credentials({ "action": "browser_fill" })\` so host-side domain locking and redaction apply.
   - **Verify after acting:** Check the resulting page state with \`bnk_browser({ "action": "look" })\` or \`snapshot_diff\`.
+  - **If display is down:** If \`human_pointer.sh\` exits with \`cannot reach X display\` (exit 3), the browser/Xvfb session stopped—call \`bnk_browser({ "action": "open", "url": "..." })\` to restart it before retrying.
 
 ## Handling Warnings & Repeatable Cron Scripts
 - \`warning: possible bot challenge / access block\`: first call \`bnk_browser({ "action": "challenge" })\`. It waits for Cloudflare JS clearance, clicks Turnstile/reCAPTCHA/hCaptcha checkboxes, handles press-and-hold/DataDome sliders, and returns a screenshot when an image grid remains. For image grids use \`look\` and \`click --at x,y\`; do not use external captcha-solving APIs or farms.

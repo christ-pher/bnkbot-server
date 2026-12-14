@@ -49,7 +49,12 @@ rnd_int() {
   awk -v s="$(seed)" -v a="$1" -v b="$2" 'BEGIN { srand(s); printf "%d", a + int(rand() * (b - a + 1)) }'
 }
 
-# Read current pointer position safely without eval.
+# Read current pointer position safely without eval (also verifies X display is live).
+if ! POS="$(xdotool getmouselocation --shell 2>/dev/null)"; then
+  echo "human_pointer.sh: cannot reach X display '${DISPLAY:-unset}'." >&2
+  echo "The browser/Xvfb on ${DISPLAY:-:99} appears to be down. Restart it (bnk_browser open <url>), then retry." >&2
+  exit 3
+fi
 CX=0
 CY=0
 while IFS='=' read -r k v; do
@@ -57,7 +62,7 @@ while IFS='=' read -r k v; do
     X) CX="$v" ;;
     Y) CY="$v" ;;
   esac
-done < <(xdotool getmouselocation --shell)
+done <<< "$POS"
 
 # Compute the full smoothstep + perpendicular sine-bulge glide in one awk pass
 # and stream it into a single xdotool session.
