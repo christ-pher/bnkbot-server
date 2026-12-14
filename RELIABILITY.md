@@ -40,7 +40,7 @@ The browser inspector needs an admin token, a Docker agent and a protocol 2 imag
 - Plain names share the interactive profile and its login state. Closing one collection leaves tabs in other collections open. Dialog preferences and download lists belong to the collection.
 - Prefix a name with `isolated-` for a separate persistent profile. Scheduled work and groups use the reserved prefixes `scheduled-` and `group-`. Names starting with `research-` and `sensitive-` use temporary profiles removed on close. Up to four profiles can run concurrently.
 - An unnamed standalone script retains the original interactive profile behavior and requires the browser to release it first. Named scripts use a separate directory under `/pi-agent/browser-scripts`. Select one using `--profile-name`.
-- A vault fill disables ordinary screenshots, previews and PDF export for its profile until the associated sessions close. Masking cannot conceal all page text. Use separate agents for different trust boundaries. Browser profiles share the container and operating system account.
+- Screenshots and previews mask form inputs and `[data-private]`/`[data-sensitive]` elements across frames, and vault secrets are redacted from text output. Explicit `sensitive-*` sessions additionally disable screenshots, previews, checkpoints and PDF export. Use separate agents for different trust boundaries. Browser profiles share the container and operating system account.
 - The explicit handoff action pauses the session for user review. A preview tap requires a paused session, a fresh still image and confirmation. Resuming does not replay previous actions.
 
 ### Shared and local skills

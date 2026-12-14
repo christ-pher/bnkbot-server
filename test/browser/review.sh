@@ -51,7 +51,11 @@ b open "$base/" >/dev/null
 BNK_BROWSER_LEASE=fixture BNK_BROWSER_FIRST=1 CRED_TEST=value b type 'input[name=u]' --env CRED_TEST --fast >/dev/null
 if b open "$base/page2.html" >/dev/null;then exit 1;fi
 BNK_BROWSER_LEASE=fixture BNK_BROWSER_LAST=1 CRED_TEST=fixture b type 'input[type=password]' --env CRED_TEST --fast >/dev/null
-if b screenshot /tmp/private.png;then exit 1;fi
+b screenshot /tmp/after-cred.png >/dev/null
+test -s /tmp/after-cred.png
+b open "$base/" --session sensitive-check >/dev/null
+if b screenshot /tmp/private.png --session sensitive-check;then exit 1;fi
 test ! -e /tmp/private.png
+b session_close --session sensitive-check >/dev/null
 b stop
 echo "Browser control checks passed"

@@ -581,7 +581,7 @@ export class GroupRuntimeManager {
         } catch {
           // ignore
         }
-        this.emit({ type: "group_turn_done", groupId, agentId: agent.id, settled:true, failed: failed || failure });
+        this.emit({ type: "group_turn_done", groupId, agentId: agent.id, settled:true, failed: failed || failure || run.aborted });
         resolve({ replyText: finalText, toolsUsed: [...toolsUsed] });
       };
 

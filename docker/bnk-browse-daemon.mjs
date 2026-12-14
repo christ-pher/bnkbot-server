@@ -786,7 +786,7 @@ async function handle(req) {
       let shown = text;
       if (req.secret !== undefined) {
         text = req.secret;
-        secrets.add(text);session.sensitive=true;
+        secrets.add(text);
         shown = `$${flags.env}`;
       }
       if (text === undefined) throw new Error('usage: type <ref> "<text>"  or  type <ref> --env VAR');

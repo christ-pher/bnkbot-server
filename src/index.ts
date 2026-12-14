@@ -400,6 +400,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   >();
 
   const activePromptWaiters = new Map<string, number>();
+  const pendingGroupPush = new Map<string, { agentName: string; text: string }>();
   const incPromptWaiter = (agentId: string) => {
     activePromptWaiters.set(agentId, (activePromptWaiters.get(agentId) || 0) + 1);
   };
@@ -486,17 +487,33 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     } else if (
       event.type === "group_message_created" &&
       event.message.role === "assistant" &&
+      event.message.agentId &&
       event.message.text.trim()
     ) {
-      const group = store.getGroup(event.groupId);
-      const prefix = event.message.agentName ? `${event.message.agentName}: ` : "";
-      void pushToDevices(
-        group?.name || "Group Chat",
-        `${prefix}${event.message.text.trim()}`,
-        { groupId: event.groupId, type: "group_reply" },
-        groupSenderMeta(event.groupId),
-        `group:${event.groupId}`
-      );
+      pendingGroupPush.set(`${event.groupId}:${event.message.agentId}`, {
+        agentName: event.message.agentName || "",
+        text: event.message.text.trim(),
+      });
+    } else if (event.type === "group_turn_done" && event.settled) {
+      const key = `${event.groupId}:${event.agentId}`;
+      const pending = pendingGroupPush.get(key);
+      pendingGroupPush.delete(key);
+      if (!event.failed && pending) {
+        const group = store.getGroup(event.groupId);
+        const prefix = pending.agentName ? `${pending.agentName}: ` : "";
+        void pushToDevices(
+          group?.name || "Group Chat",
+          `${prefix}${pending.text}`,
+          { groupId: event.groupId, type: "group_reply" },
+          groupSenderMeta(event.groupId),
+          `group:${event.groupId}`
+        );
+      }
+    } else if (event.type === "group_deleted") {
+      const prefix = `${event.groupId}:`;
+      for (const k of pendingGroupPush.keys()) {
+        if (k.startsWith(prefix)) pendingGroupPush.delete(k);
+      }
     } else if (event.type === "extension_ui_request") {
       const agent = store.getAgent(event.agentId);
       const body =

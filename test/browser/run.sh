@@ -65,8 +65,12 @@ expect "download saved" "download saved: /workspace/downloads/file.txt" "$out"
 out=$(bnk-browse eval "await new Promise(r => setTimeout(() => r(document.title), 50))" 2>&1); expect "eval with await" '"BNK Test Shop"' "$out"
 out=$(bnk-browse eval "const a = 2; const b = 3; return a * b" 2>&1);                          expect "eval multi-statement" "6" "$out"
 
-out=$(bnk-browse screenshot /workspace/shots/private.png 2>&1)
-expect "credentials disable screenshots" "Private session" "$out"
+out=$(bnk-browse screenshot /workspace/shots/after-cred.png 2>&1)
+expect "masked screenshot works after credentials" "saved: /workspace/shots/after-cred.png" "$out"
+bnk-browse open "$BASE/" --session sensitive-check >/dev/null
+out=$(bnk-browse screenshot /workspace/shots/private.png --session sensitive-check 2>&1)
+expect "sensitive session disables screenshots" "Private session" "$out"
+bnk-browse session_close --session sensitive-check >/dev/null
 bnk-browse session_close >/dev/null
 bnk-browse open "$BASE/" >/dev/null
 out=$(bnk-browse screenshot /workspace/shots/a.png --annotate 2>&1)

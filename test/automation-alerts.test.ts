@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import test from "node:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -197,3 +198,75 @@ for (const source of ["cron", "wake"] as const) {
     assert.ok(events.some((e) => e.type === "text_delta"));
   });
 }
+
+test("group chat sends a single push per settled bot turn instead of every intermediate step", async (t) => {
+  const pushed: Array<{ title: string; body: string }> = [];
+  const relay = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (d) => (raw += d));
+    req.on("end", () => {
+      const parsed = JSON.parse(raw) as { title: string; body: string };
+      pushed.push({ title: parsed.title, body: parsed.body });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ delivered: 1, invalidTokens: [] }));
+    });
+  });
+  await new Promise<void>((r) => relay.listen(0, "127.0.0.1", () => r()));
+  const relayPort = (relay.address() as { port: number }).port;
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-group-push-"));
+  const app = createBnkServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: dir,
+    authToken: "fixture",
+    defaultRuntime: "host",
+    enableCronLoop: false,
+    pushRelayUrl: `http://127.0.0.1:${relayPort}`,
+  });
+  await app.start();
+  const agent = app.store.listAgents()[0];
+  app.store.addPushToken("a".repeat(64));
+  const group = app.store.createGroup({ name: "Ops Crew", memberIds: [agent.id] });
+  t.after(async () => {
+    await app.close();
+    relay.close();
+    closeBrain(app.store.getAgentPaths(agent.id).brainDb);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const emit = (app.runtime as any).emit as (e: ServerEvent) => void;
+  const step = (text: string) =>
+    emit({
+      type: "group_message_created",
+      groupId: group.id,
+      message: {
+        id: crypto.randomUUID(),
+        role: "assistant",
+        agentId: agent.id,
+        agentName: agent.name,
+        text,
+        timestamp: Date.now(),
+      },
+    });
+
+  // Two intermediate steps + final message -> no push until settled, then exactly 1 push with the final text.
+  step("Checking logs...");
+  step("Running diagnostics...");
+  step("All services are healthy.");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(pushed.length, 0);
+
+  emit({ type: "group_turn_done", groupId: group.id, agentId: agent.id, settled: true, failed: false });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(pushed.length, 1);
+  assert.equal(pushed[0].title, "Ops Crew");
+  assert.equal(pushed[0].body, `${agent.name}: All services are healthy.`);
+
+  // Failed/aborted turn sends no push.
+  step("Partial aborted reply");
+  emit({ type: "group_turn_done", groupId: group.id, agentId: agent.id, settled: true, failed: true });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(pushed.length, 1);
+});
