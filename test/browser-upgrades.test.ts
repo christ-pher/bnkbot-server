@@ -80,7 +80,7 @@ test("failed package restore stays retryable even when already on target image, 
   q.scheduleAll([{ id: "ok", target: afterFail.target }]);
   await q.tick(() => undefined, async () => { attempts++; });
   assert.equal(attempts, 2);
-  assert.equal((await q.list(agents)).find(r => r.id === "ok")!.status, "updated");
+  assert.equal((await q.list(agents)).find(r => r.id === "ok")!.status, "current");
 
   // Manual rebuild clears a failed job cleanly.
   q.schedule("broken", target);

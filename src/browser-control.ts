@@ -346,9 +346,7 @@ export class BrowserUpgrades {
       const retryable = job?.status === "failed" && info.imageReady && info.state === "running";
       const eligible = !this.pending(id) && !this.active(id) && info.imageReady && info.state === "running" &&
         (info.outdated || retryable);
-      if (job && (this.pending(id) || this.active(id) ||
-          job.status === "failed" ||
-          (job.target === info.target && info.image === job.target))) {
+      if (job && (this.pending(id) || this.active(id) || job.status === "failed")) {
         rows.push({
           id,
           name,
@@ -413,8 +411,7 @@ export class BrowserUpgrades {
           }
           if (!info.outdated && !job.force) {
             changed = true;
-            delete job.wait;
-            job.status = "updated";
+            this.jobs.delete(id);
             continue;
           }
           const activity = await this.probe(id, false, info.protocol);
@@ -450,8 +447,7 @@ export class BrowserUpgrades {
           if (result.image !== job.target || result.protocol !== browserProtocol || result.state !== "running") {
             throw Error("Could not verify the upgraded container.");
           }
-          delete job.force;
-          job.status = "updated";
+          this.jobs.delete(id);
         } catch (err) {
           changed = true;
           delete job.wait;
