@@ -145,7 +145,7 @@ function sanitizeSender(raw: unknown): ApnsSenderMeta | undefined {
   let members: ApnsSenderMeta["members"];
   if (Array.isArray(rec.members)) {
     const cleaned = rec.members
-      .slice(0, 3)
+      .slice(0, 5)
       .map((m) => {
         if (!m || typeof m !== "object") return null;
         const mr = m as Record<string, unknown>;
@@ -157,7 +157,16 @@ function sanitizeSender(raw: unknown): ApnsSenderMeta | undefined {
       .filter((x) => x !== null);
     if (cleaned.length > 0) members = cleaned;
   }
-  return { name, color, ...(isGroup ? { isGroup: true } : {}), ...(members ? { members } : {}) };
+  const rawCount = typeof rec.memberCount === "number" && Number.isFinite(rec.memberCount)
+    ? Math.min(999, Math.max(1, Math.floor(rec.memberCount)))
+    : undefined;
+  return {
+    name,
+    color,
+    ...(isGroup ? { isGroup: true } : {}),
+    ...(members ? { members } : {}),
+    ...(rawCount ? { memberCount: rawCount } : {}),
+  };
 }
 
 export function createPushRelayServer(opts: RelayOptions = {}) {

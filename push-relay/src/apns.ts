@@ -22,6 +22,7 @@ export interface ApnsSenderMeta {
   color: string;
   isGroup?: boolean;
   members?: ApnsSenderMember[];
+  memberCount?: number;
 }
 
 export interface ApnsPayload {

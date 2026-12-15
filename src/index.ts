@@ -133,6 +133,7 @@ interface PushSenderMeta {
   color: string;
   isGroup?: boolean;
   members?: Array<{ name: string; color: string }>;
+  memberCount?: number;
 }
 
 async function sendPushNotifications(opts: {
@@ -444,19 +445,27 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     return { name: a.name, color: a.color || "#0A84FF" };
   };
 
-  const groupSenderMeta = (groupId: string): PushSenderMeta | undefined => {
+  const groupSenderMeta = (groupId: string, speakerId?: string): PushSenderMeta | undefined => {
     const g = store.getGroup(groupId);
     if (!g) return undefined;
-    const members = g.memberIds
+    const allMembers = g.memberIds
       .map((mid) => store.getAgent(mid))
-      .filter((a): a is NonNullable<typeof a> => Boolean(a))
-      .slice(0, 3)
+      .filter((a): a is NonNullable<typeof a> => Boolean(a));
+    const ordered = speakerId
+      ? [
+          ...allMembers.filter((a) => a.id === speakerId),
+          ...allMembers.filter((a) => a.id !== speakerId),
+        ]
+      : allMembers;
+    const members = ordered
+      .slice(0, 5)
       .map((a) => ({ name: a.name, color: a.color || "#0A84FF" }));
     return {
       name: g.name,
       color: g.color || "#5E5CE6",
       isGroup: true,
       members,
+      memberCount: allMembers.length,
     };
   };
 
@@ -506,7 +515,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           group?.name || "Group Chat",
           `${prefix}${pending.text}`,
           { groupId: event.groupId, type: "group_reply" },
-          groupSenderMeta(event.groupId),
+          groupSenderMeta(event.groupId, event.agentId),
           `group:${event.groupId}`
         );
       }
@@ -808,7 +817,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
               targetGroup.name,
               `${agent.name} · ${cron.name}: ${output}`,
               { groupId: targetGroup.id, cronId: cron.id, type: "group_reply" },
-              groupSenderMeta(targetGroup.id),
+              groupSenderMeta(targetGroup.id, agent.id),
               `group:${targetGroup.id}`
             );
           } else {
@@ -2552,7 +2561,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
               title,
               `${agent.name}: ${message}`,
               { groupId, type: "group_reply" },
-              groupSenderMeta(groupId),
+              groupSenderMeta(groupId, agentId),
               `group:${groupId}`
             );
             broadcast({ type: "extension_notify", agentId, message: `${title}: ${agent.name}: ${message}`, notifyType: "info" });

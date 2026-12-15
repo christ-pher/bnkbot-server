@@ -98,10 +98,14 @@ test("relay enforces auth, token validation, payload sanitization, 410 unregiste
           name: "Homelab Squad",
           color: "#5E5CE6",
           isGroup: true,
+          memberCount: 7,
           members: [
             { name: "Boonk", color: "#0A84FF" },
             { name: "Ops", color: "invalid-color" },
             { name: "Research assistant for infrastructure and networks", color: "#ABCDEF" },
+            { name: "Atlas", color: "#34C759" },
+            { name: "Nova", color: "#FF9F0A" },
+            { name: "ExtraSix", color: "#FF3B30" },
           ],
         },
       }),
@@ -114,10 +118,13 @@ test("relay enforces auth, token validation, payload sanitization, 410 unregiste
       name: "Homelab Squad",
       color: "#5E5CE6",
       isGroup: true,
+      memberCount: 7,
       members: [
         { name: "Boonk", color: "#0A84FF", avatarSeed: 400726324 },
         { name: "Ops", color: "#0A84FF", avatarSeed: 3089275291 },
         { name: "Research assistant for infrastructure an", color: "#ABCDEF", avatarSeed: 280305922 },
+        { name: "Atlas", color: "#34C759", avatarSeed: 3407328204 },
+        { name: "Nova", color: "#FF9F0A", avatarSeed: 2173952735 },
       ],
     });
 
