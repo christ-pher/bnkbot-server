@@ -563,6 +563,161 @@ ffmpeg -y -i /workspace/input.webm -c:v libx264 -preset veryfast -crf 26 -pix_fm
 3. Deliver final clips, audio, or grids to the user via \`bnk_send_file\`.
 `,
   },
+  {
+    name: "bnk-captcha",
+    content: `---
+name: bnk-captcha
+description: MASTER captcha skill — detect, hand off, and solve bot challenges (reCAPTCHA v2/v3, hCaptcha checkbox/grid/drag, Cloudflare Turnstile) with bnk_browser vision + human-like input only. Trigger whenever a captcha/challenge appears, when action="challenge" returns a handoff screenshot, AND on captcha-GATE symptoms with no visible challenge: form submit silently does nothing, HTTP 400 "error verifying your application", a captcha token input stays empty after execute(), or a challenge window closes without yielding a token. ATS apply skills defer to this file for solve mechanics.
+---
+
+# Captcha Challenge Handling (bnk_browser)
+
+Playbook for detecting, handing off, and clearing bot challenges with the
+\`bnk_browser\` tool. Read this whenever a challenge appears, whenever
+\`bnk_browser(action="challenge")\` returns a handoff, or when testing
+challenge-handling capability.
+
+## This is the MASTER captcha skill
+ATS apply skills (ashby-ats-apply, greenhouse-ats-apply, linkedin-easy-apply,
+job-board-sweep's Lever notes) only add platform quirks and defer here for
+detection/solving. If an ATS skill and this file disagree about captcha
+behavior, this file wins for solve mechanics; the ATS file wins for its form's
+field quirks. History: an old "never solve captchas" rule (2026-11-24) was
+reversed 2026-12-10 and is dead; do not resurrect it from old notes.
+
+## Symptom triggers (open this even with NO visible challenge)
+- Form submit click does nothing / no network request fires.
+- Server answers HTTP 400 "error verifying your application" (token rejected
+  or empty) — but read the error text first: field-validation 400s look similar
+  (e.g. Lever's "Please select a location from the dropdown menu" is NOT captcha).
+- \`#hcaptchaResponseInput\` / \`g-recaptcha-response\` stays empty after the
+  site's own execute()/submit attempt.
+- An interactive challenge window opens and closes with no token (timeout, or
+  skipped Verify).
+- \`warning: possible bot challenge / access block\` on any ATS form.
+
+## Diagnostic order before declaring a WALL
+1. Is a challenge window actually open? Confirm with a screenshot, not eval
+   (eval misreads rendered iframes as hidden; \`look\`/crop is truth).
+2. Tiles/answers selected AND **Verify clicked** — Verify renders only after a
+   selection; skipping it = window timeout = no token = fake wall.
+3. Token input populated (> ~1000 chars)?
+4. Server 400 text: captcha vs field validation (commit dropdowns, list
+   \`:invalid\` elements, re-set fields a resume-parse re-render wiped)?
+5. Only after 1-4 fail: declare a wall — and record exactly what was tried.
+
+## Hard boundaries
+- **Never** use third-party captcha-solving APIs/services or captcha farms.
+  Vision (your own eyes) + human-like input only: \`click --at\`, \`drag --at/--toAt\`,
+  \`batch\`, \`eval\`.
+- Apply this playbook to any challenge encountered — demo pages, real sites,
+  and job-application flows alike. Official demo/test pages
+  (google.com/recaptcha/api2/demo, accounts.hcaptcha.com/demo, nowsecure.nl, etc.)
+  are useful for validating capability, but are not a restriction on where the
+  playbook may be used.
+
+## What the tool gives you
+- \`bnk_browser(action="challenge")\` detects the provider (\`recaptcha\`, \`hcaptcha\`,
+  \`cloudflare\`, \`generic\`), clicks checkbox anchors autonomously, and waits for a
+  token. Inline Turnstile (\`.cf-turnstile\` widgets without a provider iframe) is
+  detected too.
+  - Solved → \`solved: true\`.
+  - Not solved → returns \`attempts:\`, a **tight-crop screenshot** of the challenge
+    widget at native resolution (clip = union of the provider iframe boxes, or the
+    \`.cf-turnstile\` container), and a hint. The crop means NO look/crop/zoom turns
+    are needed for vision.
+- The lib guards against re-clicking the anchor while an interactive window is
+  open (that would toggle the puzzle closed). If a puzzle vanishes right after a
+  \`challenge\` call on an older lib build, that was the symptom.
+
+## Turn-latency budget (failure mode #1)
+Challenge windows self-close in ~20–30 s (drag puzzles are the tightest). Each
+agent turn costs seconds. Rules:
+- ≤ 3–4 turns between handoff and the final Verify.
+- Batch everything: all tile selections in one \`batch\`; Verify/Next in the next.
+- No interleaved snapshots/evals between selecting and verifying.
+- If the window closes ("closed due to timeout") with no token: it's latency, not
+  mechanics. Retry the flow, faster.
+
+## Playbooks by type
+### reCAPTCHA v2/v3 checkbox
+Usually cleared autonomously by \`challenge\`. Image grid appearing → handoff loop.
+
+### hCaptcha
+**We solve interactive hCaptcha grids in-container with vision + human-pointer clicks — no solver service; field-proven 2026-12-15 on Lever/Palantir (vehicle grids, "different from its row" silhouette grids, sphere grids).**
+- Checkbox: autonomous.
+- Grids ("select the item related to X", "same number of wheels as the example"):
+  read the tight crop. If the snapshot exposes per-tile \`Challenge Image N\`
+  buttons, click those refs in one batch (preferred over coordinates). Otherwise
+  click \`--at\` coords mapped from the crop.
+- **Verify button is THE trap:** it renders ONLY after a tile selection. Solve
+  tiles but skip Verify and the window times out with no token — indistinguishable
+  from a dead captcha/wall. End every page with a Verify click at the right edge
+  of the modal bar (where Skip sat before selection).
+- Multi-page grids: after Verify the next page renders in place ("page N of M"
+  header); re-run \`challenge\` for an instant crop. Skip rerolls within the theme;
+  it does not advance a verified page.
+- Zoom for ambiguous grids: ffmpeg crop + 3x scale is preinstalled (PIL needs
+  \`pip install --break-system-packages pillow\`).
+- Drag ("drag the robot to X"): identify source + target in ONE crop read, then a
+  single \`batch\`: \`drag --at src --toAt dst\` + click Verify (button label flips to
+  "Verify Answers" after a valid drag). Verify inside the window.
+- A wrong selection resets the grid ("please try again") — re-read, don't panic.
+- Challenge TYPE is chosen server-side by hCaptcha's risk engine; expect repeats
+  of the same type on rerolls. Skip/Refresh rerolls within a theme only.
+
+### Cloudflare Turnstile
+Real widgets usually clear autonomously. Inline TEST-KEY widgets inside
+transformed/animated containers (e.g. nowsecure.nl) may never issue a token —
+demo artifact, not a tool bug. Report and move on.
+
+### Generic / unknown
+Read the crop. Text captcha → read it with your eyes, fill + submit in one batch.
+
+## Handoff vision loop (grids / drags)
+1. \`challenge\` (re-run after each page change) → tight-crop png path.
+2. \`read\` the png (native res; PIL-zoom only if tiles < ~40 px).
+3. Map crop → page coords: \`page = crop + origin\`, where origin = union of the
+   provider iframes' \`getBoundingClientRect()\` minus the 8 px pad. Recompute per
+   roll with an iframe-rect \`eval\` (typical hCaptcha origin ≈ (25, 3)).
+4. ONE \`batch\`: click refs or \`--at\` points (+ short wait).
+5. ONE \`batch\`: Verify/Next (+ wait).
+6. Verify success: \`eval\` token length — \`g-recaptcha-response\`,
+   \`h-captcha-response\`, \`cf-turnstile-response\` — plus success banner text
+   ("You are verified", "Verification Success…").
+
+## "Try again" is normal — budget for it
+hCaptcha's risk engine rolls challenges per session; even a careful human gets
+multiple wrong-set rejections, rerolls, and repeat solves on a single form fill.
+Per Chris 2026-12-15: **several solves in a row is EXPECTED, not a malfunction.**
+A "please try again" shake after Verify means the pipeline is HEALTHY (window
+open, selection registered, server answered) — re-read the crop and re-pick;
+do NOT start debugging plumbing. Budget ~5 challenge attempts per page before
+handing off (Chris's policy); a wrong pick costs one re-read, not one solve.
+Distinguish normal failure from real breakage:
+- Normal: shake/"try again", grid resets or rerolls (same theme repeats — the
+  risk engine sticks to a type), several rolls before a token, window closes
+  after a few rolls.
+- Broken: no window ever opens; Verify never renders despite selections; token
+  input empty after a completed roll; window times out with Verify never clicked.
+
+## Pitfalls
+- \`look --savePath\` / screenshots must live under \`/workspace\` (the daemon and
+  this container share it; \`/tmp\` paths land on the daemon host and 404 here).
+  Save debug shots to \`/workspace/screenshots/\` — purge old shots
+  periodically (manually, or run \`/workspace/scripts/purge_screenshots.sh\`).
+  For non-screenshot scratch work, use \`/tmp\`.
+- Viewport is typically 1919×936; crop size varies with the widget union.
+- GeeTest-style slide puzzles may never launch their puzzle under automation —
+  treat as unsolvable-by-design on demos and report.
+- Don't burn turns diagnosing a closed window; the fix is speed, not debugging.
+
+## Verification checklist
+- Token present, > ~1000 chars.
+- Success banner visible.
+- No third-party solver touched anywhere in the flow.
+`,
+  },
 ];
 
 export function syncDefaultSkills(skillsDir: string, sharedDir?: string): void {
