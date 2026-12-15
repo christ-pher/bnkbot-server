@@ -181,15 +181,47 @@ export const DEFAULT_WEBGL = {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function clampDim(val, min, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return undefined;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
 function parseScreen(raw, fallback = DEFAULT_SCREEN) {
   if (raw && typeof raw === "object") {
-    const width = Number(raw.width);
-    const height = Number(raw.height);
-    if (Number.isFinite(width) && Number.isFinite(height)) {
-      return {
-        width: Math.max(320, Math.min(3840, Math.round(width))),
-        height: Math.max(480, Math.min(2160, Math.round(height))),
-      };
+    const out = {};
+    const w = clampDim(raw.width, 320, 3840);
+    const h = clampDim(raw.height, 480, 2160);
+    if (w !== undefined) out.width = w;
+    if (h !== undefined) out.height = h;
+    for (const [k, min, max] of [
+      ["availWidth", 320, 3840],
+      ["availHeight", 320, 2160],
+      ["innerWidth", 320, 3840],
+      ["innerHeight", 200, 2160],
+      ["outerWidth", 320, 3840],
+      ["outerHeight", 200, 2160],
+    ]) {
+      if (raw[k] !== undefined && raw[k] !== null) {
+        const v = clampDim(raw[k], min, max);
+        if (v !== undefined) out[k] = v;
+      }
+    }
+    if (raw.visualViewport && typeof raw.visualViewport === "object") {
+      const vv = {};
+      const vw = clampDim(raw.visualViewport.width, 200, 3840);
+      const vh = clampDim(raw.visualViewport.height, 200, 2160);
+      const vs = Number(raw.visualViewport.scale);
+      if (vw !== undefined) vv.width = vw;
+      if (vh !== undefined) vv.height = vh;
+      if (Number.isFinite(vs) && vs >= 0.25 && vs <= 5) vv.scale = vs;
+      if (Object.keys(vv).length > 0) out.visualViewport = vv;
+    }
+    if (Object.keys(out).length > 0) {
+      if (fallback && (out.width === undefined || out.height === undefined)) {
+        return { width: fallback.width, height: fallback.height, ...out };
+      }
+      return out;
     }
   }
   const m = /^(\d+)\s*[xX]\s*(\d+)$/.exec(String(raw || "").trim());
@@ -198,6 +230,62 @@ function parseScreen(raw, fallback = DEFAULT_SCREEN) {
     width: Math.max(320, Math.min(3840, Number(m[1]))),
     height: Math.max(480, Math.min(2160, Number(m[2]))),
   };
+}
+
+function sanitizeWebgl(raw) {
+  if (raw === null || raw === false) return raw;
+  if (!raw || typeof raw !== "object") return undefined;
+  const out = {};
+  if (typeof raw.vendor === "string" && raw.vendor.trim()) out.vendor = raw.vendor.trim();
+  if (typeof raw.renderer === "string" && raw.renderer.trim()) out.renderer = raw.renderer.trim();
+  if (Array.isArray(raw.extensions)) {
+    out.extensions = raw.extensions.map((s) => String(s).trim()).filter(Boolean);
+  }
+  for (const key of [
+    "maxTextureSize",
+    "maxRenderbufferSize",
+    "maxSamples",
+    "maxVertexUniformVectors",
+    "maxFragmentUniformVectors",
+    "maxVaryingVectors",
+    "maxCombinedTextureImageUnits",
+    "maxTextureImageUnits",
+    "maxVertexTextureImageUnits",
+    "maxVertexAttribs",
+    "maxCubeMapTextureSize",
+  ]) {
+    if (raw[key] !== undefined && raw[key] !== null) {
+      const n = Number(raw[key]);
+      if (Number.isFinite(n) && n >= 0) out[key] = Math.round(n);
+    }
+  }
+  if (Array.isArray(raw.maxViewportDims) && raw.maxViewportDims.length === 2) {
+    const a = Number(raw.maxViewportDims[0]);
+    const b = Number(raw.maxViewportDims[1]);
+    if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) {
+      out.maxViewportDims = [Math.round(a), Math.round(b)];
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeMediaDevices(raw) {
+  if (raw === null) return null;
+  if (!Array.isArray(raw)) return undefined;
+  const validKinds = new Set(["audioinput", "audiooutput", "videoinput"]);
+  const cleaned = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const kind = typeof item.kind === "string" ? item.kind.trim() : "";
+    if (!validKinds.has(kind)) continue;
+    cleaned.push({
+      kind,
+      label: typeof item.label === "string" ? item.label : "",
+      deviceId: typeof item.deviceId === "string" ? item.deviceId : "",
+      groupId: typeof item.groupId === "string" ? item.groupId : "",
+    });
+  }
+  return cleaned;
 }
 
 function sanitizeProxy(raw) {
@@ -282,15 +370,8 @@ export function sanitizePersonaPatch(input) {
       : null;
   }
   if (input.webgl !== undefined) {
-    if (input.webgl === null || input.webgl === false) {
-      out.webgl = input.webgl;
-    } else if (typeof input.webgl === "object") {
-      const vendor = typeof input.webgl.vendor === "string" ? input.webgl.vendor.trim() : "";
-      const renderer = typeof input.webgl.renderer === "string" ? input.webgl.renderer.trim() : "";
-      if (vendor || renderer) {
-        out.webgl = { ...(vendor ? { vendor } : {}), ...(renderer ? { renderer } : {}) };
-      }
-    }
+    const wgl = sanitizeWebgl(input.webgl);
+    if (wgl !== undefined) out.webgl = wgl;
   }
   if (input.hardwareConcurrency !== undefined) {
     if (input.hardwareConcurrency === null) out.hardwareConcurrency = null;
@@ -308,6 +389,40 @@ export function sanitizePersonaPatch(input) {
   }
   if (input.ensurePlugins !== undefined) out.ensurePlugins = Boolean(input.ensurePlugins);
   if (input.proxy !== undefined) out.proxy = sanitizeProxy(input.proxy);
+  if (input.brave !== undefined) out.brave = input.brave === null ? null : Boolean(input.brave);
+  if (input.darkMode !== undefined) out.darkMode = input.darkMode === null ? null : Boolean(input.darkMode);
+  if (input.reducedMotion !== undefined) out.reducedMotion = input.reducedMotion === null ? null : Boolean(input.reducedMotion);
+  if (input.notifications !== undefined) {
+    if (input.notifications === null) {
+      out.notifications = null;
+    } else {
+      const n = String(input.notifications).trim().toLowerCase();
+      if (!["granted", "denied", "prompt"].includes(n)) {
+        throw new Error(`Invalid notifications value '${input.notifications}'. Expected granted, denied, or prompt`);
+      }
+      out.notifications = n;
+    }
+  }
+  if (input.hideConnection !== undefined) out.hideConnection = input.hideConnection === null ? null : Boolean(input.hideConnection);
+  if (input.fileSystemAccess !== undefined) out.fileSystemAccess = input.fileSystemAccess === null ? null : Boolean(input.fileSystemAccess);
+  if (input.bluetooth !== undefined) out.bluetooth = input.bluetooth === null ? null : Boolean(input.bluetooth);
+  if (input.mediaDevices !== undefined) {
+    const md = sanitizeMediaDevices(input.mediaDevices);
+    if (md !== undefined) out.mediaDevices = md;
+  }
+  if (input.hevc !== undefined) {
+    if (input.hevc === null) {
+      out.hevc = null;
+    } else if (typeof input.hevc === "boolean") {
+      out.hevc = input.hevc;
+    } else {
+      const h = String(input.hevc).trim().toLowerCase();
+      if (!["probably", "maybe", ""].includes(h)) {
+        throw new Error(`Invalid hevc value '${input.hevc}'. Expected boolean, 'probably', or 'maybe'`);
+      }
+      out.hevc = h;
+    }
+  }
   return out;
 }
 
@@ -366,7 +481,19 @@ export function resolveEffectivePersona(opts = {}) {
     resolveLanguages(locale);
   const timezoneId =
     opts.timezoneId || merged.timezoneId || process.env.BNK_BROWSER_TIMEZONE || process.env.TZ || undefined;
-  const screen = parseScreen(opts.screen || merged.screen || process.env.BNK_BROWSER_SCREEN, DEFAULT_SCREEN);
+  const rawScreen = opts.screen || merged.screen || process.env.BNK_BROWSER_SCREEN;
+  const screen = parseScreen(rawScreen, DEFAULT_SCREEN);
+  const hasCustomScreenGeometry = Boolean(
+    rawScreen &&
+      typeof rawScreen === "object" &&
+      (rawScreen.availWidth !== undefined ||
+        rawScreen.availHeight !== undefined ||
+        rawScreen.innerWidth !== undefined ||
+        rawScreen.innerHeight !== undefined ||
+        rawScreen.outerWidth !== undefined ||
+        rawScreen.outerHeight !== undefined ||
+        rawScreen.visualViewport !== undefined)
+  );
   const viewport =
     opts.viewport !== undefined
       ? opts.viewport
@@ -391,9 +518,15 @@ export function resolveEffectivePersona(opts = {}) {
       : undefined;
   const customWebgl = Boolean(opts.webgl || merged.webgl);
   const webgl =
-    opts.webgl === false || merged.webgl === false
+    opts.webgl === false || merged.webgl === false || opts.webgl === null || merged.webgl === null
       ? null
-      : { ...DEFAULT_WEBGL, ...(merged.webgl || {}), ...(opts.webgl || {}) };
+      : {
+          ...DEFAULT_WEBGL,
+          ...(preset.webgl || {}),
+          ...(saved.webgl && typeof saved.webgl === "object" ? saved.webgl : {}),
+          ...(opts.persona?.webgl && typeof opts.persona.webgl === "object" ? opts.persona.webgl : {}),
+          ...(opts.webgl && typeof opts.webgl === "object" ? opts.webgl : {}),
+        };
   const hardwareConcurrency =
     opts.hardwareConcurrency ??
     (typeof merged.hardwareConcurrency === "number" ? merged.hardwareConcurrency : undefined);
@@ -417,12 +550,29 @@ export function resolveEffectivePersona(opts = {}) {
       ? undefined
       : resolveProxy(merged.proxy);
 
+  const brave = opts.brave !== undefined ? opts.brave : merged.brave === null ? undefined : merged.brave;
+  const darkMode = opts.darkMode !== undefined ? opts.darkMode : merged.darkMode === null ? undefined : merged.darkMode;
+  const reducedMotion =
+    opts.reducedMotion !== undefined ? opts.reducedMotion : merged.reducedMotion === null ? undefined : merged.reducedMotion;
+  const notifications =
+    opts.notifications !== undefined ? opts.notifications : merged.notifications === null ? undefined : merged.notifications;
+  const hideConnection =
+    opts.hideConnection !== undefined ? opts.hideConnection : merged.hideConnection === null ? undefined : merged.hideConnection;
+  const fileSystemAccess =
+    opts.fileSystemAccess !== undefined ? opts.fileSystemAccess : merged.fileSystemAccess === null ? undefined : merged.fileSystemAccess;
+  const bluetooth =
+    opts.bluetooth !== undefined ? opts.bluetooth : merged.bluetooth === null ? undefined : merged.bluetooth;
+  const mediaDevices =
+    opts.mediaDevices !== undefined ? opts.mediaDevices : merged.mediaDevices === null ? undefined : merged.mediaDevices;
+  const hevc = opts.hevc !== undefined ? opts.hevc : merged.hevc === null ? undefined : merged.hevc;
+
   return {
     preset: PERSONA_PRESETS[presetName] ? presetName : "default",
     locale,
     languages,
     timezoneId,
     screen,
+    hasCustomScreenGeometry,
     viewport,
     deviceScaleFactor,
     isMobile,
@@ -437,6 +587,15 @@ export function resolveEffectivePersona(opts = {}) {
     deviceMemory,
     ensurePlugins,
     proxy,
+    brave,
+    darkMode,
+    reducedMotion,
+    notifications,
+    hideConnection,
+    fileSystemAccess,
+    bluetooth,
+    mediaDevices,
+    hevc,
   };
 }
 
@@ -602,7 +761,7 @@ function resolveProxy(optProxy, rawOverride) {
 }
 
 // Runs in every page/frame before site scripts. Must be self-contained.
-const FINGERPRINT_PATCH = ({
+export const FINGERPRINT_PATCH = ({
   webgl,
   forceWebgl,
   languages,
@@ -613,10 +772,18 @@ const FINGERPRINT_PATCH = ({
   hideDeviceMemory,
   platform,
   maxTouchPoints,
-  screenOverride,
+  screenConfig,
+  patchScreenSize,
   deviceScaleFactor,
   hideWindowChrome,
   ensurePlugins,
+  brave,
+  notifications,
+  hideConnection,
+  fileSystemAccess,
+  bluetooth,
+  mediaDevices,
+  hevc,
 }) => {
   const UNMASKED_VENDOR = 0x9245;
   const UNMASKED_RENDERER = 0x9246;
@@ -625,8 +792,10 @@ const FINGERPRINT_PATCH = ({
   // Make patched functions stringify like the natives they replace.
   const nativeToString = Function.prototype.toString;
   const disguise = new WeakMap();
+  const disguiseStr = new WeakMap();
   const toStringProxy = new Proxy(nativeToString, {
     apply(target, thisArg, args) {
+      if (disguiseStr.has(thisArg)) return disguiseStr.get(thisArg);
       return Reflect.apply(target, disguise.get(thisArg) || thisArg, args);
     },
   });
@@ -636,10 +805,15 @@ const FINGERPRINT_PATCH = ({
     Object.defineProperty(Function.prototype, "toString", { ...toStringDesc, value: toStringProxy });
   }
 
+  const markNative = (fn, name) => {
+    disguiseStr.set(fn, `function ${name}() { [native code] }`);
+    return fn;
+  };
+
   const patchGetter = (proto, prop, transform) => {
-    if (!proto) return;
+    if (!proto) return false;
     const desc = Object.getOwnPropertyDescriptor(proto, prop);
-    if (!desc || typeof desc.get !== "function") return;
+    if (!desc || typeof desc.get !== "function") return false;
     const original = desc.get;
     const patched = new Proxy(original, {
       apply(target, thisArg, args) {
@@ -648,6 +822,22 @@ const FINGERPRINT_PATCH = ({
     });
     disguise.set(patched, original);
     Object.defineProperty(proto, prop, { ...desc, get: patched });
+    return true;
+  };
+
+  const defineGetter = (target, prop, valueFn) => {
+    if (!target) return;
+    if (patchGetter(target, prop, valueFn)) return;
+    const getter = markNative(function () {
+      return valueFn();
+    }, `get ${prop}`);
+    try {
+      Object.defineProperty(target, prop, {
+        get: getter,
+        enumerable: true,
+        configurable: true,
+      });
+    } catch {}
   };
 
   // Patch only when the real value would look container-specific.
@@ -685,17 +875,180 @@ const FINGERPRINT_PATCH = ({
     );
   }
 
-  if (screenOverride && self.Screen) {
-    patchGetter(Screen.prototype, "width", () => screenOverride.width);
-    patchGetter(Screen.prototype, "height", () => screenOverride.height);
-    patchGetter(Screen.prototype, "availWidth", () => screenOverride.width);
-    patchGetter(Screen.prototype, "availHeight", () => screenOverride.height);
+  // Screen & window geometry (avail/inner/outer/visualViewport work on desktop and mobile alike).
+  if (screenConfig) {
+    if (self.Screen) {
+      if (patchScreenSize && typeof screenConfig.width === "number") {
+        patchGetter(Screen.prototype, "width", () => screenConfig.width);
+      }
+      if (patchScreenSize && typeof screenConfig.height === "number") {
+        patchGetter(Screen.prototype, "height", () => screenConfig.height);
+      }
+      const availW =
+        typeof screenConfig.availWidth === "number"
+          ? screenConfig.availWidth
+          : patchScreenSize && typeof screenConfig.width === "number"
+          ? screenConfig.width
+          : undefined;
+      const availH =
+        typeof screenConfig.availHeight === "number"
+          ? screenConfig.availHeight
+          : patchScreenSize && typeof screenConfig.height === "number"
+          ? screenConfig.height
+          : undefined;
+      if (availW !== undefined) patchGetter(Screen.prototype, "availWidth", () => availW);
+      if (availH !== undefined) patchGetter(Screen.prototype, "availHeight", () => availH);
+    }
+    if (typeof screenConfig.innerWidth === "number") {
+      defineGetter(self, "innerWidth", () => screenConfig.innerWidth);
+    }
+    if (typeof screenConfig.innerHeight === "number") {
+      defineGetter(self, "innerHeight", () => screenConfig.innerHeight);
+    }
+    if (typeof screenConfig.outerWidth === "number") {
+      defineGetter(self, "outerWidth", () => screenConfig.outerWidth);
+    }
+    if (typeof screenConfig.outerHeight === "number") {
+      defineGetter(self, "outerHeight", () => screenConfig.outerHeight);
+    }
+    if (self.VisualViewport) {
+      const vvW = screenConfig.visualViewport?.width ?? screenConfig.innerWidth;
+      const vvH = screenConfig.visualViewport?.height ?? screenConfig.innerHeight;
+      const vvS = screenConfig.visualViewport?.scale;
+      if (typeof vvW === "number") patchGetter(VisualViewport.prototype, "width", () => vvW);
+      if (typeof vvH === "number") patchGetter(VisualViewport.prototype, "height", () => vvH);
+      if (typeof vvS === "number") patchGetter(VisualViewport.prototype, "scale", () => vvS);
+    }
   }
 
   if (typeof deviceScaleFactor === "number" && deviceScaleFactor > 0 && self.devicePixelRatio !== deviceScaleFactor) {
-    try {
-      Object.defineProperty(self, "devicePixelRatio", { get: () => deviceScaleFactor, configurable: true });
-    } catch {}
+    defineGetter(self, "devicePixelRatio", () => deviceScaleFactor);
+  }
+
+  if (brave === true) {
+    const braveApi = {
+      isBrave: markNative(() => Promise.resolve(true), "isBrave"),
+      runtime: {},
+    };
+    defineGetter(Navigator.prototype, "brave", () => braveApi);
+  } else if (brave === false) {
+    patchGetter(Navigator.prototype, "brave", () => undefined);
+  }
+
+  if (hideConnection === true) {
+    defineGetter(Navigator.prototype, "connection", () => undefined);
+  }
+
+  if (fileSystemAccess === false) {
+    for (const fnName of ["showOpenFilePicker", "showSaveFilePicker", "showDirectoryPicker", "getDirectoryPicker"]) {
+      try {
+        delete self[fnName];
+      } catch {
+        try {
+          Object.defineProperty(self, fnName, { value: undefined, configurable: true, writable: true });
+        } catch {}
+      }
+    }
+  }
+
+  if (bluetooth === true) {
+    const btApi = {
+      getAvailability: markNative(() => Promise.resolve(true), "getAvailability"),
+      requestDevice: markNative(() => Promise.resolve([]), "requestDevice"),
+      getDevices: markNative(() => Promise.resolve([]), "getDevices"),
+    };
+    defineGetter(Navigator.prototype, "bluetooth", () => btApi);
+  } else if (bluetooth === false) {
+    patchGetter(Navigator.prototype, "bluetooth", () => undefined);
+  }
+
+  if (Array.isArray(mediaDevices)) {
+    const buildDeviceList = () =>
+      mediaDevices.map((d) => {
+        const info = self.MediaDeviceInfo ? Object.create(MediaDeviceInfo.prototype) : {};
+        const plain = {
+          deviceId: d.deviceId || "",
+          kind: d.kind,
+          label: d.label || "",
+          groupId: d.groupId || "",
+        };
+        Object.defineProperties(info, {
+          deviceId: { value: plain.deviceId, enumerable: true },
+          kind: { value: plain.kind, enumerable: true },
+          label: { value: plain.label, enumerable: true },
+          groupId: { value: plain.groupId, enumerable: true },
+          toJSON: { value: markNative(() => ({ ...plain }), "toJSON"), enumerable: false },
+        });
+        return info;
+      });
+    const enumFn = markNative(() => Promise.resolve(buildDeviceList()), "enumerateDevices");
+    if (self.MediaDevices && MediaDevices.prototype) {
+      const desc = Object.getOwnPropertyDescriptor(MediaDevices.prototype, "enumerateDevices");
+      if (desc && typeof desc.value === "function") {
+        const patched = new Proxy(desc.value, { apply: () => Promise.resolve(buildDeviceList()) });
+        disguise.set(patched, desc.value);
+        Object.defineProperty(MediaDevices.prototype, "enumerateDevices", { ...desc, value: patched });
+      } else {
+        Object.defineProperty(MediaDevices.prototype, "enumerateDevices", {
+          value: enumFn,
+          configurable: true,
+          writable: true,
+        });
+      }
+    } else {
+      defineGetter(Navigator.prototype, "mediaDevices", () => ({ enumerateDevices: enumFn }));
+    }
+  }
+
+  if (notifications) {
+    if (self.Permissions && Permissions.prototype) {
+      const desc = Object.getOwnPropertyDescriptor(Permissions.prototype, "query");
+      if (desc && typeof desc.value === "function") {
+        const original = desc.value;
+        const patched = new Proxy(original, {
+          apply(target, thisArg, args) {
+            const q = args[0];
+            if (q && q.name === "notifications") {
+              const status = self.PermissionStatus ? Object.create(PermissionStatus.prototype) : {};
+              Object.defineProperties(status, {
+                name: { value: "notifications", enumerable: true },
+                state: { value: notifications, enumerable: true },
+                onchange: { value: null, writable: true, enumerable: true },
+                addEventListener: { value: markNative(() => {}, "addEventListener") },
+                removeEventListener: { value: markNative(() => {}, "removeEventListener") },
+                dispatchEvent: { value: markNative(() => false, "dispatchEvent") },
+              });
+              return Promise.resolve(status);
+            }
+            return Reflect.apply(target, thisArg, args);
+          },
+        });
+        disguise.set(patched, original);
+        Object.defineProperty(Permissions.prototype, "query", { ...desc, value: patched });
+      }
+    }
+    if (self.Notification) {
+      defineGetter(self.Notification, "permission", () =>
+        notifications === "prompt" ? "default" : notifications
+      );
+    }
+  }
+
+  if (hevc !== undefined && self.HTMLMediaElement && HTMLMediaElement.prototype) {
+    const hevcResult = hevc === true ? "probably" : hevc === false ? "" : String(hevc);
+    const desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "canPlayType");
+    if (desc && typeof desc.value === "function") {
+      const original = desc.value;
+      const patched = new Proxy(original, {
+        apply(target, thisArg, args) {
+          const type = String(args[0] || "");
+          if (/\b(?:hvc1|hev1|hevc)\b/i.test(type)) return hevcResult;
+          return Reflect.apply(target, thisArg, args);
+        },
+      });
+      disguise.set(patched, original);
+      Object.defineProperty(HTMLMediaElement.prototype, "canPlayType", { ...desc, value: patched });
+    }
   }
 
   // Headless fallback can expose zero plugins/MIME types. Give it the real Chrome PDF
@@ -782,40 +1135,86 @@ const FINGERPRINT_PATCH = ({
   }
 
   if (webgl) {
+    const GL_LIMITS = [
+      [3379, "maxTextureSize"],
+      [34021, "maxRenderbufferSize"],
+      [36063, "maxSamples"],
+      [36347, "maxVertexUniformVectors"],
+      [36349, "maxFragmentUniformVectors"],
+      [36348, "maxVaryingVectors"],
+      [35661, "maxCombinedTextureImageUnits"],
+      [34930, "maxTextureImageUnits"],
+      [35660, "maxVertexTextureImageUnits"],
+      [34921, "maxVertexAttribs"],
+      [34076, "maxCubeMapTextureSize"],
+    ];
     for (const Ctx of [self.WebGLRenderingContext, self.WebGL2RenderingContext]) {
       if (!Ctx) continue;
       const desc = Object.getOwnPropertyDescriptor(Ctx.prototype, "getParameter");
-      if (!desc || typeof desc.value !== "function") continue;
-      const original = desc.value;
-      const patched = new Proxy(original, {
-        apply(target, thisArg, args) {
-          const param = args[0];
-          if (param === UNMASKED_VENDOR || param === UNMASKED_RENDERER) {
-            const realRenderer = Reflect.apply(target, thisArg, [UNMASKED_RENDERER]);
-            if (forceWebgl || (typeof realRenderer === "string" && SOFTWARE_RE.test(realRenderer))) {
-              return param === UNMASKED_VENDOR ? webgl.vendor : webgl.renderer;
+      if (desc && typeof desc.value === "function") {
+        const original = desc.value;
+        const patched = new Proxy(original, {
+          apply(target, thisArg, args) {
+            const param = args[0];
+            if (param === UNMASKED_VENDOR || param === UNMASKED_RENDERER) {
+              const realRenderer = Reflect.apply(target, thisArg, [UNMASKED_RENDERER]);
+              if (forceWebgl || (typeof realRenderer === "string" && SOFTWARE_RE.test(realRenderer))) {
+                return param === UNMASKED_VENDOR ? webgl.vendor : webgl.renderer;
+              }
             }
-          }
-          return Reflect.apply(target, thisArg, args);
-        },
-      });
-      disguise.set(patched, original);
-      Object.defineProperty(Ctx.prototype, "getParameter", { ...desc, value: patched });
+            if (param === 3386 && Array.isArray(webgl.maxViewportDims) && webgl.maxViewportDims.length === 2) {
+              return new Int32Array(webgl.maxViewportDims);
+            }
+            for (const [pname, key] of GL_LIMITS) {
+              if (param === pname && typeof webgl[key] === "number") return webgl[key];
+            }
+            return Reflect.apply(target, thisArg, args);
+          },
+        });
+        disguise.set(patched, original);
+        Object.defineProperty(Ctx.prototype, "getParameter", { ...desc, value: patched });
+      }
+      if (Array.isArray(webgl.extensions)) {
+        const extDesc = Object.getOwnPropertyDescriptor(Ctx.prototype, "getSupportedExtensions");
+        if (extDesc && typeof extDesc.value === "function") {
+          const origExt = extDesc.value;
+          const patchedExt = new Proxy(origExt, {
+            apply() {
+              return webgl.extensions.slice();
+            },
+          });
+          disguise.set(patchedExt, origExt);
+          Object.defineProperty(Ctx.prototype, "getSupportedExtensions", { ...extDesc, value: patchedExt });
+        }
+      }
     }
   }
 };
 
 async function applyCdpPersona(page, persona) {
-  if (!persona.userAgent && !persona.userAgentMetadata && !persona.platform) return;
+  const needsUa = Boolean(persona.userAgent || persona.userAgentMetadata || persona.platform);
+  const mediaFeatures = [];
+  if (persona.darkMode !== undefined) {
+    mediaFeatures.push({ name: "prefers-color-scheme", value: persona.darkMode ? "dark" : "light" });
+  }
+  if (persona.reducedMotion !== undefined) {
+    mediaFeatures.push({ name: "prefers-reduced-motion", value: persona.reducedMotion ? "reduce" : "no-preference" });
+  }
+  if (!needsUa && mediaFeatures.length === 0) return;
   try {
     const cdp = await page.context().newCDPSession(page);
-    const payload = {
-      userAgent: persona.userAgent || (await page.evaluate(() => navigator.userAgent)),
-      acceptLanguage: acceptLanguageHeader(persona.languages),
-      ...(persona.platform ? { platform: persona.platform } : {}),
-      ...(persona.userAgentMetadata ? { userAgentMetadata: persona.userAgentMetadata } : {}),
-    };
-    await cdp.send("Emulation.setUserAgentOverride", payload);
+    if (needsUa) {
+      const payload = {
+        userAgent: persona.userAgent || (await page.evaluate(() => navigator.userAgent)),
+        acceptLanguage: acceptLanguageHeader(persona.languages),
+        ...(persona.platform ? { platform: persona.platform } : {}),
+        ...(persona.userAgentMetadata ? { userAgentMetadata: persona.userAgentMetadata } : {}),
+      };
+      await cdp.send("Emulation.setUserAgentOverride", payload);
+    }
+    if (mediaFeatures.length > 0) {
+      await cdp.send("Emulation.setEmulatedMedia", { features: mediaFeatures });
+    }
   } catch {
     // Non-fatal on closed/non-CDP pages
   }
@@ -855,6 +1254,7 @@ export async function launchStealthContext(opts = {}) {
     languages,
     timezoneId,
     screen,
+    hasCustomScreenGeometry,
     deviceScaleFactor,
     isMobile,
     hasTouch,
@@ -868,6 +1268,15 @@ export async function launchStealthContext(opts = {}) {
     deviceMemory,
     ensurePlugins,
     proxy,
+    brave,
+    darkMode,
+    reducedMotion,
+    notifications,
+    hideConnection,
+    fileSystemAccess,
+    bluetooth,
+    mediaDevices,
+    hevc,
   } = persona;
 
   const requestedChannel = opts.channel || process.env.BNK_BROWSER_CHANNEL;
@@ -935,11 +1344,13 @@ export async function launchStealthContext(opts = {}) {
           headless,
           timeout: 45_000,
           viewport: effectiveViewport,
-          ...(effectiveViewport ? { screen } : {}),
+          ...(effectiveViewport ? { screen: { width: screen.width, height: screen.height } } : {}),
           ...(effectiveViewport && deviceScaleFactor !== 1 ? { deviceScaleFactor } : {}),
           ...(isMobile ? { isMobile: true } : {}),
           ...(hasTouch ? { hasTouch: true } : {}),
           ...(userAgent ? { userAgent } : {}),
+          ...(darkMode !== undefined ? { colorScheme: darkMode ? "dark" : "light" } : {}),
+          ...(reducedMotion !== undefined ? { reducedMotion: reducedMotion ? "reduce" : "no-preference" } : {}),
           locale,
           ...(timezoneId ? { timezoneId } : {}),
           ...(timezoneId ? { env: { ...process.env, TZ: timezoneId } } : {}),
@@ -961,13 +1372,27 @@ export async function launchStealthContext(opts = {}) {
           hideDeviceMemory: deviceMemory === null,
           platform,
           maxTouchPoints,
-          screenOverride: effectiveViewport ? screen : null,
+          screenConfig: effectiveViewport || hasCustomScreenGeometry ? screen : null,
+          patchScreenSize: Boolean(effectiveViewport || hasCustomScreenGeometry),
           deviceScaleFactor,
           hideWindowChrome: Boolean(isMobile && platform === "iPhone"),
           ensurePlugins,
+          brave,
+          notifications,
+          hideConnection,
+          fileSystemAccess,
+          bluetooth,
+          mediaDevices,
+          hevc,
         });
 
-        if (userAgent || userAgentMetadata || platform) {
+        if (
+          userAgent ||
+          userAgentMetadata ||
+          platform ||
+          darkMode !== undefined ||
+          reducedMotion !== undefined
+        ) {
           context.on("page", (p) => {
             void applyCdpPersona(p, persona);
           });
@@ -983,15 +1408,24 @@ export async function launchStealthContext(opts = {}) {
             locale,
             languages,
             timezoneId: timezoneId || null,
-            screen: { width: screen.width, height: screen.height },
+            screen,
             viewport: effectiveViewport,
             deviceScaleFactor,
             isMobile,
             hasTouch,
             platform: platform || null,
             userAgent: userAgent || null,
-            webgl: webgl ? { vendor: webgl.vendor, renderer: webgl.renderer } : null,
+            webgl: webgl ? { ...webgl } : null,
             proxy: proxy ? { server: proxy.server, username: proxy.username || null } : null,
+            ...(brave !== undefined ? { brave } : {}),
+            ...(darkMode !== undefined ? { darkMode } : {}),
+            ...(reducedMotion !== undefined ? { reducedMotion } : {}),
+            ...(notifications !== undefined ? { notifications } : {}),
+            ...(hideConnection !== undefined ? { hideConnection } : {}),
+            ...(fileSystemAccess !== undefined ? { fileSystemAccess } : {}),
+            ...(bluetooth !== undefined ? { bluetooth } : {}),
+            ...(mediaDevices !== undefined ? { mediaDevices } : {}),
+            ...(hevc !== undefined ? { hevc } : {}),
           },
           enumerable: false,
         });

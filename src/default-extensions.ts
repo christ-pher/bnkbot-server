@@ -607,25 +607,109 @@ export default function (pi: ExtensionAPI) {
           locale: Type.Optional(Type.String({ description: "BCP-47 locale (e.g. 'en-US', 'en-GB')" })),
           languages: Type.Optional(Type.Array(Type.String())),
           timezoneId: Type.Optional(Type.String({ description: "IANA timezone (e.g. 'America/New_York', 'Europe/London')" })),
-          screen: Type.Optional(Type.String({ description: "Screen dimensions 'WxH' (e.g. '1440x900', '390x844')" })),
-          viewport: Type.Optional(Type.Union([Type.String({ description: "Viewport 'WxH'" }), Type.Null()])),
+          screen: Type.Optional(
+            Type.Union([
+              Type.String({ description: "Screen dimensions 'WxH' (e.g. '1440x900', '390x844')" }),
+              Type.Object({
+                width: Type.Optional(Type.Number()),
+                height: Type.Optional(Type.Number()),
+                availWidth: Type.Optional(Type.Number()),
+                availHeight: Type.Optional(Type.Number()),
+                innerWidth: Type.Optional(Type.Number()),
+                innerHeight: Type.Optional(Type.Number()),
+                outerWidth: Type.Optional(Type.Number()),
+                outerHeight: Type.Optional(Type.Number()),
+                visualViewport: Type.Optional(
+                  Type.Object({
+                    width: Type.Optional(Type.Number()),
+                    height: Type.Optional(Type.Number()),
+                    scale: Type.Optional(Type.Number()),
+                  })
+                ),
+              }),
+              Type.Null(),
+            ])
+          ),
+          viewport: Type.Optional(
+            Type.Union([
+              Type.String({ description: "Viewport 'WxH'" }),
+              Type.Object({ width: Type.Number(), height: Type.Number() }),
+              Type.Null(),
+            ])
+          ),
           deviceScaleFactor: Type.Optional(Type.Number({ description: "Pixel ratio (e.g. 1, 2, 3)" })),
           isMobile: Type.Optional(Type.Boolean()),
           hasTouch: Type.Optional(Type.Boolean()),
           maxTouchPoints: Type.Optional(Type.Number()),
           userAgent: Type.Optional(Type.Union([Type.String(), Type.Null()])),
           platform: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+          userAgentMetadata: Type.Optional(
+            Type.Union([
+              Type.Object({
+                brands: Type.Optional(Type.Array(Type.Object({ brand: Type.String(), version: Type.String() }))),
+                fullVersionList: Type.Optional(Type.Array(Type.Object({ brand: Type.String(), version: Type.String() }))),
+                fullVersion: Type.Optional(Type.String()),
+                platform: Type.Optional(Type.String()),
+                platformVersion: Type.Optional(Type.String()),
+                architecture: Type.Optional(Type.String()),
+                model: Type.Optional(Type.String()),
+                mobile: Type.Optional(Type.Boolean()),
+                bitness: Type.Optional(Type.String()),
+                wow64: Type.Optional(Type.Boolean()),
+                formFactors: Type.Optional(Type.Array(Type.String())),
+              }),
+              Type.Null(),
+            ])
+          ),
           webgl: Type.Optional(
             Type.Union([
               Type.Object({
                 vendor: Type.Optional(Type.String()),
                 renderer: Type.Optional(Type.String()),
+                extensions: Type.Optional(Type.Array(Type.String())),
+                maxTextureSize: Type.Optional(Type.Number()),
+                maxViewportDims: Type.Optional(Type.Array(Type.Number(), { minItems: 2, maxItems: 2 })),
+                maxRenderbufferSize: Type.Optional(Type.Number()),
+                maxSamples: Type.Optional(Type.Number()),
+                maxVertexUniformVectors: Type.Optional(Type.Number()),
+                maxFragmentUniformVectors: Type.Optional(Type.Number()),
+                maxVaryingVectors: Type.Optional(Type.Number()),
+                maxCombinedTextureImageUnits: Type.Optional(Type.Number()),
+                maxTextureImageUnits: Type.Optional(Type.Number()),
+                maxVertexTextureImageUnits: Type.Optional(Type.Number()),
+                maxVertexAttribs: Type.Optional(Type.Number()),
+                maxCubeMapTextureSize: Type.Optional(Type.Number()),
               }),
               Type.Null(),
             ])
           ),
           hardwareConcurrency: Type.Optional(Type.Union([Type.Number(), Type.Null()])),
           deviceMemory: Type.Optional(Type.Union([Type.Number(), Type.Null()])),
+          brave: Type.Optional(Type.Union([Type.Boolean(), Type.Null()])),
+          darkMode: Type.Optional(Type.Union([Type.Boolean(), Type.Null()])),
+          reducedMotion: Type.Optional(Type.Union([Type.Boolean(), Type.Null()])),
+          notifications: Type.Optional(
+            Type.Union([Type.Literal("granted"), Type.Literal("denied"), Type.Literal("prompt"), Type.Null()])
+          ),
+          hideConnection: Type.Optional(Type.Union([Type.Boolean(), Type.Null()])),
+          fileSystemAccess: Type.Optional(Type.Union([Type.Boolean(), Type.Null()])),
+          bluetooth: Type.Optional(Type.Union([Type.Boolean(), Type.Null()])),
+          mediaDevices: Type.Optional(
+            Type.Union([
+              Type.Array(
+                Type.Object({
+                  kind: Type.Union([Type.Literal("audioinput"), Type.Literal("audiooutput"), Type.Literal("videoinput")]),
+                  label: Type.Optional(Type.String()),
+                  deviceId: Type.Optional(Type.String()),
+                  groupId: Type.Optional(Type.String()),
+                })
+              ),
+              Type.Null(),
+            ])
+          ),
+          hevc: Type.Optional(
+            Type.Union([Type.Boolean(), Type.Literal("probably"), Type.Literal("maybe"), Type.Null()])
+          ),
           proxy: Type.Optional(
             Type.Union([
               Type.String({ description: "Proxy URL (e.g. 'http://user:pass@host:port')" }),

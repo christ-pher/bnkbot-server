@@ -194,3 +194,241 @@ test("browser persona presets, partial overrides, persistence, validation, and r
   assert.ok(!fs.existsSync(file));
   assert.equal(stealth.resolveEffectivePersona({ personaFile: file }).preset, "default");
 });
+
+test("extended persona config and FINGERPRINT_PATCH apply all Brave/Win detail signals and leave unset fields native", async (t) => {
+  const vm = await import("node:vm");
+  const stealthPath: string = "../docker/stealth.mjs";
+  const stealth = await import(stealthPath);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-persona-ext-"));
+  const file = path.join(dir, ".browser-persona.json");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const extensions = [
+    "EXT_clip_control", "EXT_color_buffer_float", "EXT_color_buffer_half_float",
+    "EXT_conservative_depth", "EXT_depth_clamp", "EXT_disjoint_timer_query_webgl2",
+    "EXT_float_blend", "EXT_polygon_offset_clamp", "EXT_render_snorm",
+    "EXT_texture_compression_bptc", "EXT_texture_compression_rgtc",
+    "EXT_texture_filter_anisotropic", "EXT_texture_mirror_clamp_to_edge", "EXT_texture_norm16",
+    "KHR_parallel_shader_compile", "NV_shader_noperspective_interpolation",
+    "OES_draw_buffers_indexed", "OES_sample_variables", "OES_shader_multisample_interpolation",
+    "OES_texture_float_linear", "OVR_multiview2", "WEBGL_blend_func_extended",
+    "WEBGL_clip_cull_distance", "WEBGL_compressed_texture_s3tc", "WEBGL_compressed_texture_s3tc_srgb",
+    "WEBGL_debug_renderer_info", "WEBGL_debug_shaders", "WEBGL_lose_context", "WEBGL_multi_draw",
+    "WEBGL_polygon_mode", "WEBGL_provoking_vertex", "WEBGL_shader_pixel_local_storage",
+    "WEBGL_stencil_texturing",
+  ];
+
+  const fixture = {
+    preset: "desktop-windows",
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+    userAgentMetadata: {
+      brands: [
+        { brand: "Brave", version: "159" },
+        { brand: "Not/A)Brand", version: "8" },
+        { brand: "Chromium", version: "159" },
+      ],
+      fullVersionList: [
+        { brand: "Brave", version: "159.0.0.0" },
+        { brand: "Not/A)Brand", version: "8.0.0.0" },
+        { brand: "Chromium", version: "159.0.0.0" },
+      ],
+      fullVersion: "159.0.0.0",
+      platform: "Windows",
+      platformVersion: "19.0.0",
+      architecture: "x86",
+      model: "",
+      mobile: false,
+      bitness: "64",
+      wow64: false,
+      formFactors: ["Desktop"],
+    },
+    platform: "Win32",
+    webgl: {
+      vendor: "Google Inc. (NVIDIA)",
+      renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 (0x00002484) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      maxTextureSize: 16384,
+      maxViewportDims: [32767, 32767],
+      maxRenderbufferSize: 16384,
+      extensions,
+    },
+    hardwareConcurrency: 16,
+    deviceMemory: 32,
+    screen: {
+      width: 1920,
+      height: 1080,
+      availWidth: 1920,
+      availHeight: 1032,
+      innerWidth: 1920,
+      innerHeight: 917,
+      outerWidth: 1920,
+      outerHeight: 1032,
+    },
+    brave: true,
+    darkMode: true,
+    reducedMotion: true,
+    notifications: "denied",
+    hideConnection: true,
+    fileSystemAccess: false,
+    bluetooth: true,
+    mediaDevices: [{ kind: "videoinput" }, { kind: "audiooutput" }],
+    hevc: "probably",
+  };
+
+  stealth.savePersonaConfig(file, fixture);
+  const eff = stealth.resolveEffectivePersona({ personaFile: file });
+  assert.equal(eff.brave, true);
+  assert.equal(eff.darkMode, true);
+  assert.equal(eff.reducedMotion, true);
+  assert.equal(eff.notifications, "denied");
+  assert.equal(eff.hideConnection, true);
+  assert.equal(eff.fileSystemAccess, false);
+  assert.equal(eff.bluetooth, true);
+  assert.equal(eff.hevc, "probably");
+  assert.equal(eff.hasCustomScreenGeometry, true);
+  assert.equal(eff.screen.availHeight, 1032);
+  assert.equal(eff.screen.innerHeight, 917);
+  assert.deepEqual(eff.webgl.extensions, extensions);
+  assert.equal(eff.webgl.maxTextureSize, 16384);
+  assert.deepEqual(eff.webgl.maxViewportDims, [32767, 32767]);
+  assert.equal(eff.webgl.maxRenderbufferSize, 16384);
+
+  const makeSandbox = () => {
+    const sandbox: Record<string, any> = {};
+    sandbox.self = sandbox;
+    sandbox.window = sandbox;
+    sandbox.Navigator = function Navigator() {};
+    Object.defineProperties(sandbox.Navigator.prototype, {
+      webdriver: { get: () => true, configurable: true },
+      languages: { get: () => ["en-US"], configurable: true },
+      platform: { get: () => "Linux x86_64", configurable: true },
+      maxTouchPoints: { get: () => 0, configurable: true },
+      hardwareConcurrency: { get: () => 4, configurable: true },
+      deviceMemory: { get: () => 8, configurable: true },
+      plugins: { get: () => ({ length: 5 }), configurable: true },
+      connection: { get: () => ({ effectiveType: "4g" }), configurable: true },
+    });
+    sandbox.navigator = Object.create(sandbox.Navigator.prototype);
+    sandbox.Screen = function Screen() {};
+    Object.defineProperties(sandbox.Screen.prototype, {
+      width: { get: () => 1920, configurable: true },
+      height: { get: () => 1080, configurable: true },
+      availWidth: { get: () => 1920, configurable: true },
+      availHeight: { get: () => 1080, configurable: true },
+    });
+    sandbox.screen = Object.create(sandbox.Screen.prototype);
+    Object.defineProperties(sandbox, {
+      innerWidth: { get: () => 1280, configurable: true },
+      innerHeight: { get: () => 720, configurable: true },
+      outerWidth: { get: () => 1280, configurable: true },
+      outerHeight: { get: () => 720, configurable: true },
+      devicePixelRatio: { get: () => 1, configurable: true },
+    });
+    sandbox.VisualViewport = function VisualViewport() {};
+    Object.defineProperties(sandbox.VisualViewport.prototype, {
+      width: { get: () => 1280, configurable: true },
+      height: { get: () => 720, configurable: true },
+      scale: { get: () => 1, configurable: true },
+    });
+    sandbox.visualViewport = Object.create(sandbox.VisualViewport.prototype);
+    sandbox.showOpenFilePicker = () => {};
+    sandbox.showSaveFilePicker = () => {};
+    sandbox.showDirectoryPicker = () => {};
+    sandbox.getDirectoryPicker = () => {};
+    sandbox.chrome = { runtime: {} };
+    sandbox.PermissionStatus = function PermissionStatus() {};
+    sandbox.Permissions = function Permissions() {};
+    sandbox.Permissions.prototype.query = async (q: { name: string }) => ({ name: q.name, state: "prompt" });
+    sandbox.navigator.permissions = Object.create(sandbox.Permissions.prototype);
+    sandbox.Notification = {};
+    Object.defineProperty(sandbox.Notification, "permission", { get: () => "default", configurable: true });
+    sandbox.MediaDeviceInfo = function MediaDeviceInfo() {};
+    sandbox.MediaDevices = function MediaDevices() {};
+    sandbox.MediaDevices.prototype.enumerateDevices = async () => [];
+    sandbox.navigator.mediaDevices = Object.create(sandbox.MediaDevices.prototype);
+    sandbox.HTMLMediaElement = function HTMLMediaElement() {};
+    sandbox.HTMLMediaElement.prototype.canPlayType = (t: string) => (t.includes("avc1") ? "probably" : "");
+    sandbox.WebGLRenderingContext = function WebGLRenderingContext() {};
+    sandbox.WebGLRenderingContext.prototype.getParameter = (p: number) =>
+      p === 0x9246 ? "ANGLE (Google, Vulkan 1.3.0 (SwiftShader))" : p === 3379 ? 8192 : p === 3386 ? new Int32Array([8192, 8192]) : 8192;
+    sandbox.WebGLRenderingContext.prototype.getSupportedExtensions = () => ["WEBGL_debug_renderer_info"];
+    sandbox.WebGL2RenderingContext = function WebGL2RenderingContext() {};
+    sandbox.WebGL2RenderingContext.prototype.getParameter = sandbox.WebGLRenderingContext.prototype.getParameter;
+    sandbox.WebGL2RenderingContext.prototype.getSupportedExtensions = sandbox.WebGLRenderingContext.prototype.getSupportedExtensions;
+    return sandbox;
+  };
+
+  // 1. Apply full Brave/Win persona inside vm sandbox.
+  const ctx = vm.createContext(makeSandbox());
+  vm.runInContext(`(${stealth.FINGERPRINT_PATCH.toString()})`, ctx)({
+    webgl: eff.webgl,
+    forceWebgl: eff.customWebgl,
+    languages: eff.languages,
+    maxHardwareConcurrency: 16,
+    exactHardwareConcurrency: eff.hardwareConcurrency,
+    maxDeviceMemory: 16,
+    exactDeviceMemory: eff.deviceMemory,
+    hideDeviceMemory: false,
+    platform: eff.platform,
+    maxTouchPoints: eff.maxTouchPoints,
+    screenConfig: eff.screen,
+    patchScreenSize: true,
+    deviceScaleFactor: eff.deviceScaleFactor,
+    hideWindowChrome: false,
+    ensurePlugins: eff.ensurePlugins,
+    brave: eff.brave,
+    notifications: eff.notifications,
+    hideConnection: eff.hideConnection,
+    fileSystemAccess: eff.fileSystemAccess,
+    bluetooth: eff.bluetooth,
+    mediaDevices: eff.mediaDevices,
+    hevc: eff.hevc,
+  });
+
+  assert.equal(await ctx.navigator.brave.isBrave(), true);
+  assert.equal(ctx.navigator.connection, undefined);
+  assert.equal(ctx.showOpenFilePicker, undefined);
+  assert.equal(ctx.showSaveFilePicker, undefined);
+  assert.equal(ctx.showDirectoryPicker, undefined);
+  assert.equal(await ctx.navigator.bluetooth.getAvailability(), true);
+  assert.deepEqual(
+    (await ctx.navigator.mediaDevices.enumerateDevices()).map((d: any) => d.kind),
+    ["videoinput", "audiooutput"]
+  );
+  assert.equal((await ctx.navigator.permissions.query({ name: "notifications" })).state, "denied");
+  assert.equal((await ctx.navigator.permissions.query({ name: "geolocation" })).state, "prompt");
+  assert.equal(ctx.Notification.permission, "denied");
+  assert.equal(ctx.HTMLMediaElement.prototype.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"'), "probably");
+  assert.equal(ctx.HTMLMediaElement.prototype.canPlayType('video/mp4; codecs="avc1.42E01E"'), "probably");
+  assert.equal(ctx.HTMLMediaElement.prototype.canPlayType("video/ogg"), "");
+  assert.equal(ctx.screen.availHeight, 1032);
+  assert.equal(ctx.innerWidth, 1920);
+  assert.equal(ctx.innerHeight, 917);
+  assert.equal(ctx.outerWidth, 1920);
+  assert.equal(ctx.outerHeight, 1032);
+  assert.equal(ctx.visualViewport.width, 1920);
+  assert.equal(ctx.visualViewport.height, 917);
+  const gl = Object.create(ctx.WebGL2RenderingContext.prototype);
+  assert.equal(gl.getParameter(3379), 16384);
+  assert.deepEqual(Array.from(gl.getParameter(3386)), [32767, 32767]);
+  assert.equal(gl.getParameter(34021), 16384);
+  assert.deepEqual(gl.getSupportedExtensions(), extensions);
+
+  // 2. Unset fields remain native (no regressions for default/minimal persona).
+  const nativeCtx = vm.createContext(makeSandbox());
+  vm.runInContext(`(${stealth.FINGERPRINT_PATCH.toString()})`, nativeCtx)({
+    webgl: stealth.DEFAULT_WEBGL,
+    forceWebgl: false,
+    languages: ["en-US"],
+    maxHardwareConcurrency: 16,
+    maxDeviceMemory: 16,
+    ensurePlugins: true,
+  });
+  assert.equal(nativeCtx.navigator.brave, undefined);
+  assert.equal(nativeCtx.navigator.connection.effectiveType, "4g");
+  assert.equal(typeof nativeCtx.showOpenFilePicker, "function");
+  assert.equal(nativeCtx.navigator.bluetooth, undefined);
+  assert.equal((await nativeCtx.navigator.permissions.query({ name: "notifications" })).state, "prompt");
+  assert.equal(nativeCtx.screen.availHeight, 1080);
+  assert.equal(nativeCtx.innerHeight, 720);
+  assert.equal(nativeCtx.HTMLMediaElement.prototype.canPlayType('video/mp4; codecs="hvc1"'), "");
+});
