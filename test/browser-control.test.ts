@@ -138,3 +138,59 @@ test("workspace skills survive new built-in names, shared publication and remova
     assert.equal(managed[name], undefined);
   }
 });
+
+test("browser persona presets, partial overrides, persistence, validation, and reset", async (t) => {
+  const stealthPath: string = "../docker/stealth.mjs";
+  const stealth = await import(stealthPath);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-persona-"));
+  const file = path.join(dir, ".browser-persona.json");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Default persona resolves cleanly with no saved file.
+  const base = stealth.resolveEffectivePersona({ personaFile: file });
+  assert.equal(base.preset, "default");
+  assert.equal(base.isMobile, false);
+
+  // Applying a macOS preset persists and merges custom locale/timezone overrides.
+  stealth.savePersonaConfig(file, {
+    preset: "desktop-mac",
+    locale: "en-GB",
+    timezoneId: "Europe/London",
+    proxy: "http://user:pass@proxy.example:8080",
+  });
+  const mac = stealth.resolveEffectivePersona({ personaFile: file });
+  assert.equal(mac.preset, "desktop-mac");
+  assert.equal(mac.platform, "MacIntel");
+  assert.equal(mac.deviceScaleFactor, 2);
+  assert.equal(mac.locale, "en-GB");
+  assert.equal(mac.timezoneId, "Europe/London");
+  assert.equal(mac.proxy?.server, "http://proxy.example:8080");
+  assert.equal(mac.proxy?.username, "user");
+
+  // Partial update preserves active preset while updating fields and clearing proxy.
+  stealth.savePersonaConfig(file, { timezoneId: "America/New_York", proxy: null });
+  const updated = stealth.resolveEffectivePersona({ personaFile: file });
+  assert.equal(updated.preset, "desktop-mac");
+  assert.equal(updated.locale, "en-GB");
+  assert.equal(updated.timezoneId, "America/New_York");
+  assert.equal(updated.proxy, undefined);
+
+  // Mobile iPhone preset keeps mobile 390x844 screen dimensions without clamping up to 800x600.
+  stealth.savePersonaConfig(file, { preset: "mobile-iphone" });
+  const iphone = stealth.resolveEffectivePersona({ personaFile: file });
+  assert.equal(iphone.preset, "mobile-iphone");
+  assert.deepEqual(iphone.screen, { width: 390, height: 844 });
+  assert.equal(iphone.isMobile, true);
+  assert.equal(iphone.hasTouch, true);
+  assert.equal(iphone.platform, "iPhone");
+  assert.equal(iphone.deviceMemory, null);
+
+  // Invalid preset and timezone throw clear errors.
+  assert.throws(() => stealth.savePersonaConfig(file, { preset: "nonexistent" }), /Unknown persona preset/);
+  assert.throws(() => stealth.savePersonaConfig(file, { timezoneId: "Mars/Olympus" }), /Invalid timezoneId/);
+
+  // Reset removes the file and restores default.
+  stealth.savePersonaConfig(file, { reset: true });
+  assert.ok(!fs.existsSync(file));
+  assert.equal(stealth.resolveEffectivePersona({ personaFile: file }).preset, "default");
+});

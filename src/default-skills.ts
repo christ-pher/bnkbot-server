@@ -173,9 +173,18 @@ description: Drive the live stealth Chrome browser directly via the first-class 
 Use the first-class **\`bnk_browser\`** tool directly — it talks to the persistent headed stealth Google Chrome (Patchright on Xvfb, optional authenticated proxy) with **zero shell escaping** and keeps the live page open across turns. Cookies persist in \`/workspace/.browser-profile\`.
 
 ## Stealth Persona & Health Check
-- Run \`bnk-browse doctor https://example.com\` before bot-sensitive work. It audits \`navigator.webdriver\`, UA/client hints, WebGL1/2, plugins, locale/language, timezone, screen/window, canvas, fonts, and the launch persona. Normal headed mode should report \`warnings: []\`.
-- \`bnk-browse status\` shows engine, headless state, locale/languages, timezone, screen, and proxy.
-- Keep locale/timezone aligned with the proxy/IP region when \`BNK_BROWSER_PROXY\` is set; the browser sends a matching \`Accept-Language\`.
+- **Inspect or change your browser persona dynamically** with \`bnk_browser({ "action": "persona", ... })\` (persisted in \`/workspace/.browser-persona.json\` and applied immediately by relaunching Chrome):
+  - Inspect current persona & presets: \`bnk_browser({ "action": "persona" })\`
+  - Built-in presets: \`default\`, \`desktop-linux\`, \`desktop-mac\`, \`desktop-windows\`, \`mobile-iphone\`, \`mobile-android\`.
+  - Switch preset + custom fields (and optionally wipe cookies for a fresh identity):
+    \`\`\`json
+    bnk_browser({ "action": "persona", "persona": { "preset": "desktop-mac", "locale": "en-GB", "timezoneId": "Europe/London", "resetProfile": true } })
+    \`\`\`
+  - Custom overrides work on top of any preset or standalone: \`locale\`, \`languages\`, \`timezoneId\`, \`screen\` (\`"WxH"\`), \`viewport\`, \`deviceScaleFactor\`, \`isMobile\`, \`hasTouch\`, \`maxTouchPoints\`, \`userAgent\`, \`platform\`, \`webgl: { vendor, renderer }\`, \`hardwareConcurrency\`, \`deviceMemory\`, \`proxy\` (\`null\` to clear).
+  - Reset back to stock desktop Chrome: \`bnk_browser({ "action": "persona", "persona": { "reset": true } })\`
+- Run \`bnk_browser({ "action": "doctor" })\` (or \`bnk-browse doctor https://example.com\`) after changing persona or before bot-sensitive work. It audits \`navigator.webdriver\`, UA/client hints, WebGL1/2, plugins, locale/language, timezone, screen/window, canvas, fonts, and the active launch persona. Normal headed mode should report \`warnings: []\`.
+- \`bnk_browser({ "action": "status" })\` shows engine, headless state, active persona preset, locale/languages, timezone, screen, and proxy.
+- Keep locale/timezone aligned with the proxy/IP region when a proxy is set; the browser sends a matching \`Accept-Language\`.
 - **Human Mode is ON by default** for every \`bnk_browser\` click, drag, hover, scroll, and typing/fill action: in headed mode (\`DISPLAY=:99\`), \`bnk-browse\` automatically calculates Chrome's screen offset, glides the real OS X11 cursor along a curved arc, and types with variable human cadence via \`xdotool\` (secrets stay in-process and never touch child-process args). Set \`BNK_BROWSER_HUMAN_PACE=0\` (or \`fast: true\`) only for speed-sensitive cron jobs.
 - A headless fallback (no Xvfb) is more detectable. Prefer headed Chrome plus a residential/quality proxy for bot-sensitive sites.
 

@@ -588,8 +588,61 @@ export default function (pi: ExtensionAPI) {
         Type.Literal("pdf"),
         Type.Literal("accessibility"),
         Type.Literal("permissions"),
+        Type.Literal("persona"),
+        Type.Literal("doctor"),
         Type.Literal("stop"),
       ]),
+      persona: Type.Optional(
+        Type.Object({
+          preset: Type.Optional(
+            Type.Union([
+              Type.Literal("default"),
+              Type.Literal("desktop-linux"),
+              Type.Literal("desktop-mac"),
+              Type.Literal("desktop-windows"),
+              Type.Literal("mobile-iphone"),
+              Type.Literal("mobile-android"),
+            ])
+          ),
+          locale: Type.Optional(Type.String({ description: "BCP-47 locale (e.g. 'en-US', 'en-GB')" })),
+          languages: Type.Optional(Type.Array(Type.String())),
+          timezoneId: Type.Optional(Type.String({ description: "IANA timezone (e.g. 'America/New_York', 'Europe/London')" })),
+          screen: Type.Optional(Type.String({ description: "Screen dimensions 'WxH' (e.g. '1440x900', '390x844')" })),
+          viewport: Type.Optional(Type.Union([Type.String({ description: "Viewport 'WxH'" }), Type.Null()])),
+          deviceScaleFactor: Type.Optional(Type.Number({ description: "Pixel ratio (e.g. 1, 2, 3)" })),
+          isMobile: Type.Optional(Type.Boolean()),
+          hasTouch: Type.Optional(Type.Boolean()),
+          maxTouchPoints: Type.Optional(Type.Number()),
+          userAgent: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+          platform: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+          webgl: Type.Optional(
+            Type.Union([
+              Type.Object({
+                vendor: Type.Optional(Type.String()),
+                renderer: Type.Optional(Type.String()),
+              }),
+              Type.Null(),
+            ])
+          ),
+          hardwareConcurrency: Type.Optional(Type.Union([Type.Number(), Type.Null()])),
+          deviceMemory: Type.Optional(Type.Union([Type.Number(), Type.Null()])),
+          proxy: Type.Optional(
+            Type.Union([
+              Type.String({ description: "Proxy URL (e.g. 'http://user:pass@host:port')" }),
+              Type.Object({
+                server: Type.String(),
+                username: Type.Optional(Type.String()),
+                password: Type.Optional(Type.String()),
+                bypass: Type.Optional(Type.String()),
+              }),
+              Type.Null(),
+            ])
+          ),
+          reset: Type.Optional(Type.Boolean({ description: "Reset persona back to default stock desktop Chrome" })),
+          resetProfile: Type.Optional(Type.Boolean({ description: "Also wipe cookies/browser profile for a clean identity" })),
+          apply: Type.Optional(Type.Boolean({ description: "Immediately relaunch browser with the new persona (default true)" })),
+        }, { description: "Persona settings for action='persona'. Omit to inspect the active persona and available presets." })
+      ),
       commandId: Type.Optional(Type.String({description:"Stable, unique operation ID. Reuse only for deduplication."})),
       id: Type.Optional(Type.String({description:"Prior command ID for result/cancel or download ID for download_wait"})),
       step: Type.Optional(Type.String({description:"Short non-sensitive checkpoint label"})),
@@ -652,7 +705,8 @@ export default function (pi: ExtensionAPI) {
       const extraActions = [
         "verify", "checkpoint", "resume", "handoff", "session_list", "session_close",
         "download_list", "download_wait", "extract_table", "extract_schema", "parse_html", "snapshot_diff",
-        "history", "result", "cancel", "console_errors", "pdf", "accessibility", "permissions"
+        "history", "result", "cancel", "console_errors", "pdf", "accessibility", "permissions",
+        "persona", "doctor"
       ];
       if (extraActions.includes(params.action)) {
         const {action,id,step,fields,conditions,target,timeout,file,emptySelector}=params;

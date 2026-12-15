@@ -11,7 +11,15 @@ import {CommandQueue} from "./command-queue.mjs";
 import {extraAction,mask,protocol,result,publicUrl} from "./browser-tools.mjs";
 import net from "node:net";
 import path from "node:path";
-import { launchStealthContext } from "./stealth.mjs";
+import {
+  DEFAULT_PERSONA_FILE,
+  DEFAULT_PROFILE_DIR,
+  PERSONA_PRESETS,
+  launchStealthContext,
+  loadPersonaConfig,
+  resolveEffectivePersona,
+  savePersonaConfig,
+} from "./stealth.mjs";
 import * as lib from "./browser-lib.mjs";
 
 export const SOCK = process.env.BNK_BROWSE_SOCK || "/tmp/bnk-browse.sock";
@@ -25,6 +33,7 @@ const SNAPSHOT_AFTER_ACTION_CHARS = 5000;
 const BOOL_FLAGS = new Set([
   "full", "json", "submit", "full-page", "annotate", "interactive", "all-origins", "fast", "append",
   "no-snapshot", "double", "right", "new-tab", "boxes", "forms",
+  "reset", "reset-profile", "mobile", "touch", "apply", "no-apply",
 ]);
 
 process.umask(0o077);
@@ -90,13 +99,24 @@ async function closeSession(name) {
   if (s.ephemeral) fs.rmSync(s.dir, {recursive:true,force:true});
 }
 
+function personaFileFor(s) {
+  return s.profile.key === "default" ? DEFAULT_PERSONA_FILE : path.join(s.dir, "persona.json");
+}
+
+function profileDirFor(s) {
+  return s.profile.key === "default" ? DEFAULT_PROFILE_DIR : path.join(s.dir, "profile");
+}
+
 async function ensureContext(name) {
   const s = getSession(name);
   const {profile} = s;
   if (profile.context) return profile.context;
   if ([...profiles.values()].filter(x => x.context).length >= 4)
     throw Error("Four active browser profiles. Close an idle session.");
-  const options = profile.key === "default" ? {} : {profileDir:path.join(s.dir,"profile")};
+  const options =
+    profile.key === "default"
+      ? { personaFile: personaFileFor(s) }
+      : { profileDir: profileDirFor(s), personaFile: personaFileFor(s) };
   const ctx = await launchStealthContext({fromDaemon:true, ...options});
   if (s.closing) {await ctx.close(); throw Error("Session closed")}
   ctx.on("close", () => {
@@ -1043,20 +1063,140 @@ async function handle(req) {
       };
     }
 
+    case "persona": {
+      const personaFile = personaFileFor(session);
+      const input = params.persona && typeof params.persona === "object" ? { ...params.persona } : {};
+      // Allow CLI flags or top-level params as well as params.persona object.
+      if (flags.preset !== undefined) input.preset = flags.preset;
+      if (flags.locale !== undefined) input.locale = flags.locale;
+      if (flags.languages !== undefined) input.languages = flags.languages;
+      if (flags.timezone !== undefined) input.timezoneId = flags.timezone;
+      if (flags["timezone-id"] !== undefined) input.timezoneId = flags["timezone-id"];
+      if (flags.screen !== undefined) input.screen = flags.screen;
+      if (flags.viewport !== undefined) input.viewport = flags.viewport;
+      if (flags["device-scale-factor"] !== undefined) input.deviceScaleFactor = Number(flags["device-scale-factor"]);
+      if (flags.mobile !== undefined) input.isMobile = Boolean(flags.mobile);
+      if (flags.touch !== undefined) input.hasTouch = Boolean(flags.touch);
+      if (flags["max-touch-points"] !== undefined) input.maxTouchPoints = Number(flags["max-touch-points"]);
+      if (flags["user-agent"] !== undefined) input.userAgent = flags["user-agent"];
+      if (flags.platform !== undefined) input.platform = flags.platform;
+      if (flags["webgl-vendor"] !== undefined || flags["webgl-renderer"] !== undefined) {
+        input.webgl = {
+          ...(flags["webgl-vendor"] ? { vendor: flags["webgl-vendor"] } : {}),
+          ...(flags["webgl-renderer"] ? { renderer: flags["webgl-renderer"] } : {}),
+        };
+      }
+      if (flags.cores !== undefined) input.hardwareConcurrency = Number(flags.cores);
+      if (flags.memory !== undefined) input.deviceMemory = Number(flags.memory);
+      if (flags.proxy !== undefined) input.proxy = flags.proxy === "none" ? null : flags.proxy;
+      if (flags.reset === true) input.reset = true;
+      if (flags["reset-profile"] === true) input.resetProfile = true;
+      if (pos[0] && input.preset === undefined && !input.reset) {
+        if (pos[0] === "reset") input.reset = true;
+        else if (pos[0] !== "show" && pos[0] !== "get") input.preset = pos[0];
+      }
+
+      const resetProfile = Boolean(input.resetProfile);
+      const shouldApply = flags["no-apply"] ? false : input.apply !== false;
+      const mutationKeys = Object.keys(input).filter((k) => k !== "apply" && k !== "resetProfile");
+
+      if (mutationKeys.length === 0 && !resetProfile) {
+        const saved = loadPersonaConfig(personaFile);
+        const effective = resolveEffectivePersona({ personaFile });
+        const data = {
+          persona: {
+            preset: effective.preset,
+            locale: effective.locale,
+            languages: effective.languages,
+            timezoneId: effective.timezoneId || null,
+            screen: effective.screen,
+            viewport: effective.viewport,
+            deviceScaleFactor: effective.deviceScaleFactor,
+            isMobile: effective.isMobile,
+            hasTouch: effective.hasTouch,
+            maxTouchPoints: effective.maxTouchPoints ?? null,
+            platform: effective.platform || null,
+            userAgent: effective.userAgent || null,
+            webgl: effective.webgl,
+            hardwareConcurrency: effective.hardwareConcurrency ?? null,
+            deviceMemory: effective.deviceMemory ?? null,
+            proxy: effective.proxy ? { server: effective.proxy.server, username: effective.proxy.username || null } : null,
+          },
+          saved,
+          personaFile,
+          presets: Object.keys(PERSONA_PRESETS),
+          browserRunning: Boolean(session.profile.context),
+          activeStealth: session.profile.context?.bnkStealth || null,
+        };
+        return { text: JSON.stringify(data, null, 2), data };
+      }
+
+      const saved = mutationKeys.length > 0 ? savePersonaConfig(personaFile, input) : loadPersonaConfig(personaFile);
+
+      // Tear down the active browser context so the new persona takes effect cleanly.
+      const prevCtx = session.profile.context;
+      if (prevCtx) {
+        session.profile.context = null;
+        for (const other of sessions.values()) {
+          if (other.profile === session.profile) {
+            other.pages = [];
+            other.current = 0;
+            other.view = null;
+          }
+        }
+        await prevCtx.close().catch(() => {});
+      }
+
+      if (resetProfile) {
+        fs.rmSync(profileDirFor(session), { recursive: true, force: true });
+      }
+
+      let stealth = null;
+      if (shouldApply) {
+        const nextCtx = await ensureContext(sessionName);
+        stealth = nextCtx?.bnkStealth || null;
+      }
+      const effective = resolveEffectivePersona({ personaFile });
+      const data = {
+        applied: shouldApply,
+        profileReset: resetProfile,
+        saved,
+        persona: {
+          preset: effective.preset,
+          locale: effective.locale,
+          languages: effective.languages,
+          timezoneId: effective.timezoneId || null,
+          screen: effective.screen,
+          viewport: effective.viewport,
+          deviceScaleFactor: effective.deviceScaleFactor,
+          isMobile: effective.isMobile,
+          hasTouch: effective.hasTouch,
+          platform: effective.platform || null,
+          userAgent: effective.userAgent || null,
+          webgl: effective.webgl,
+          proxy: effective.proxy ? { server: effective.proxy.server, username: effective.proxy.username || null } : null,
+        },
+        stealth,
+        presets: Object.keys(PERSONA_PRESETS),
+      };
+      return { text: JSON.stringify(data, null, 2), data };
+    }
+
     case "doctor": {
-      const url = pos[0] || "https://example.com";
+      const url = params.url || pos[0] || "https://example.com";
       return withTempPage(sessionName,url, flags, async (p) => {
         const seen = await p.evaluate(DOCTOR_PROBE, undefined, undefined, false);
         const launch = session.context?.bnkStealth ?? null;
         const warnings = [];
+        const isMobilePersona = Boolean(launch?.isMobile);
         if (seen.webdriver) warnings.push("navigator.webdriver is true");
         if (/Headless/i.test(seen.userAgent) || (seen.uaBrands || []).some((b) => /Headless/i.test(b))) warnings.push("UA / client hints mention Headless");
         if (/swiftshader|llvmpipe|softpipe|software/i.test(seen.webglRenderer || "")) warnings.push("WebGL exposes a software renderer");
         if (!seen.webglRenderer) warnings.push("WebGL unavailable");
-        if (seen.plugins === 0) warnings.push("navigator.plugins is empty");
+        if (!isMobilePersona && seen.plugins === 0) warnings.push("navigator.plugins is empty");
         if (!/\[native code\]/.test(seen.getParameterToString || "[native code]")) warnings.push("getParameter override is visible");
-        if (!seen.windowChrome) warnings.push("window.chrome missing");
-        if (seen.pdfViewerEnabled === false) warnings.push("navigator.pdfViewerEnabled is false");
+        if (!isMobilePersona && !seen.windowChrome) warnings.push("window.chrome missing");
+        if (!isMobilePersona && seen.pdfViewerEnabled === false) warnings.push("navigator.pdfViewerEnabled is false");
         if (!Array.isArray(seen.languages) || seen.languages.length === 0) warnings.push("navigator.languages is empty");
         if (seen.hardwareConcurrency > 32) warnings.push("hardwareConcurrency is unusually high (>32)");
         if (seen.deviceMemory != null && seen.deviceMemory > 32) warnings.push("deviceMemory is unusually high (>32 GB)");
