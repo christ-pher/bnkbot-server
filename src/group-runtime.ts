@@ -164,12 +164,19 @@ export class GroupRuntimeManager {
     }
 
     const cleanMessage = opts.message.trim();
+    const savedFiles =
+      opts.files && opts.files.length > 0
+        ? this.store.saveGroupFiles(
+            members.map((m) => m.id),
+            opts.files
+          )
+        : [];
     const userMessage: GroupMessage = {
       id: crypto.randomUUID(),
       role: "user",
       text: cleanMessage,
       images: opts.images && opts.images.length > 0 ? opts.images : undefined,
-      files: opts.files && opts.files.length > 0 ? opts.files : undefined,
+      files: savedFiles.length > 0 ? savedFiles : undefined,
       timestamp: Date.now(),
       source: "chat",
     };
@@ -191,9 +198,23 @@ export class GroupRuntimeManager {
     if (m.role === "system") return "";
     const who = m.role === "user" ? userName : m.agentName || "Assistant";
     const body = (m.text || "").trim();
+    const fileNote =
+      m.files && m.files.length > 0
+        ? `[Attached files saved in your workspace — inspect with read/bash: ${m.files
+            .map((f) => {
+              const kb = f.size ? `, ${Math.max(1, Math.round(f.size / 1024))} KB` : "";
+              return `${f.path || f.name} (${f.name}${f.mimeType ? `, ${f.mimeType}` : ""}${kb})`;
+            })
+            .join("; ")}]`
+        : "";
+    const imageNote =
+      !body && !fileNote && m.images && m.images.length > 0
+        ? `[Attached ${m.images.length} image${m.images.length === 1 ? "" : "s"}]`
+        : "";
+    const content = [body, fileNote, imageNote].filter(Boolean).join("\n");
     if (m.toolCalls && m.toolCalls.length > 0) {
       const toolSummary = `[Used tools: ${m.toolCalls.map((t) => t.name).join(", ")}]`;
-      if (body) return `${who}: ${toolSummary} ${body}`;
+      if (content) return `${who}: ${toolSummary} ${content}`;
       // Include a compact snippet of tool output when a bot ran a tool without writing text
       const snippet = m.toolCalls
         .map((t) => (t.output || "").trim())
@@ -203,7 +224,7 @@ export class GroupRuntimeManager {
         .slice(0, 360);
       return snippet ? `${who}: ${toolSummary} -> ${snippet}` : `${who}: ${toolSummary}`;
     }
-    return body ? `${who}: ${body}` : "";
+    return content ? `${who}: ${content}` : "";
   }
 
   private buildAgentPrompt(
@@ -306,6 +327,7 @@ export class GroupRuntimeManager {
 
     const queue: AgentRecord[] = [...initialQueue];
     const droppedHandoffs: AgentRecord[] = [];
+    const seenImages = new Set<string>();
     const maxTurns = Math.min(12, Math.max(6, members.length * 3));
     let turnsExecuted = 0;
     const roundReplies: string[] = [];
@@ -328,12 +350,15 @@ export class GroupRuntimeManager {
         });
 
         const { promptText, whiteboardHash } = this.buildAgentPrompt(group, agent, members);
+        const turnImages =
+          userImages && userImages.length > 0 && !seenImages.has(agent.id) ? userImages : undefined;
+        if (turnImages) seenImages.add(agent.id);
         const turnResult = await this.executeSingleAgentTurn(
           run,
           group.id,
           agent,
           promptText,
-          turnsExecuted === 1 ? userImages : undefined
+          turnImages
         );
 
         if (run.aborted) break;

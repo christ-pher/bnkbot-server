@@ -430,3 +430,65 @@ test("group-scoped crons validate membership, run into the group chat, push to t
   app.store.deleteGroup(group.id);
   assert.equal(app.store.listCrons(member.id).length, 0);
 });
+
+test("group chat saves attached files to every member workspace and delivers user images to every speaking member once", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-group-attach-"));
+  const store = new Store(dir, { defaultRuntime: "host" });
+  const a1 = store.listAgents()[0];
+  const a2 = store.createAgent({ name: "Scout", runtime: "host" });
+  const group = store.createGroup({ name: "Squad", memberIds: [a1.id, a2.id] });
+  t.after(() => {
+    closeBrain(store.getGroupBrainPath(group.id));
+    closeBrain(store.getAgentPaths(a1.id).brainDb);
+    closeBrain(store.getAgentPaths(a2.id).brainDb);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const groupRuntime = new GroupRuntimeManager({
+    store,
+    emit: () => {},
+    getInternalUrl: () => "http://127.0.0.1:1",
+    getAgentToken: () => "tok",
+  });
+
+  const seenByAgent: Array<{ id: string; prompt: string; imageCount: number }> = [];
+  (groupRuntime as any).executeSingleAgentTurn = async (
+    _run: unknown,
+    _gid: string,
+    agent: { id: string },
+    promptText: string,
+    images?: Array<{ data?: string }>
+  ) => {
+    seenByAgent.push({ id: agent.id, prompt: promptText, imageCount: images?.length ?? 0 });
+    return { replyText: "ok", toolsUsed: [] };
+  };
+
+  const payloadB64 = Buffer.from("hello group").toString("base64");
+  const { userMessage } = groupRuntime.sendPrompt(group.id, {
+    message: "",
+    images: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }],
+    files: [{ name: "notes.txt", mimeType: "text/plain", data: payloadB64 }],
+  });
+
+  // Base64 stripped from stored file metadata; file written to both member workspaces.
+  assert.equal(userMessage.files?.length, 1);
+  assert.equal(userMessage.files?.[0].data, undefined);
+  assert.equal(
+    fs.readFileSync(path.join(store.getAgentPaths(a1.id).workspace, "uploads", "notes.txt"), "utf8"),
+    "hello group"
+  );
+  assert.equal(
+    fs.readFileSync(path.join(store.getAgentPaths(a2.id).workspace, "uploads", "notes.txt"), "utf8"),
+    "hello group"
+  );
+
+  // Wait briefly for the async orchestration loop to finish both member turns.
+  for (let i = 0; i < 40 && seenByAgent.length < 2; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(seenByAgent.length, 2);
+  assert.equal(seenByAgent[0].imageCount, 1);
+  assert.equal(seenByAgent[1].imageCount, 1);
+  assert.match(seenByAgent[0].prompt, /notes\.txt/);
+  assert.match(seenByAgent[1].prompt, /notes\.txt/);
+});

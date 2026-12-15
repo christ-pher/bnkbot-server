@@ -1861,6 +1861,38 @@ export class Store {
       });
   }
 
+  saveGroupFiles(memberIds: string[], files: FileAttachment[]): FileAttachment[] {
+    const validMembers = memberIds
+      .map((id) => ({ id, agent: this.getAgent(id), dir: path.join(this.getAgentPaths(id).workspace, "uploads") }))
+      .filter((m) => Boolean(m.agent));
+    if (validMembers.length === 0) return [];
+    for (const m of validMembers) fs.mkdirSync(m.dir, { recursive: true });
+    const allDocker = validMembers.every((m) => (m.agent?.runtime ?? this.defaultRuntime) === "docker");
+
+    return files
+      .filter((f) => f && typeof f.name === "string" && typeof f.data === "string" && f.data.length > 0)
+      .map((f) => {
+        const rawBase = path.basename(f.name).replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+/, "");
+        const base = rawBase || `file-${crypto.randomBytes(3).toString("hex")}`;
+        const ext = path.extname(base);
+        const stem = ext ? base.slice(0, -ext.length) : base;
+        let finalName = base;
+        if (validMembers.some((m) => fs.existsSync(path.join(m.dir, finalName)))) {
+          finalName = `${stem}-${crypto.randomBytes(2).toString("hex")}${ext}`;
+        }
+        const buf = Buffer.from(f.data!, "base64");
+        for (const m of validMembers) {
+          fs.writeFileSync(path.join(m.dir, finalName), buf);
+        }
+        return {
+          name: f.name,
+          mimeType: f.mimeType || "application/octet-stream",
+          size: buf.length,
+          path: allDocker ? `/workspace/uploads/${finalName}` : path.join(validMembers[0].dir, finalName),
+        };
+      });
+  }
+
   getMessages(agentId: string): ChatMessage[] {
     const paths = this.getAgentPaths(agentId);
     const messages = readJson<ChatMessage[]>(paths.messagesFile, []);
@@ -2579,7 +2611,8 @@ export class Store {
     const previewBody =
       msg.text?.trim() ||
       (msg.toolCalls && msg.toolCalls.length > 0 ? `Used ${msg.toolCalls[0].name}` : "") ||
-      (msg.images?.length ? "[Image]" : "");
+      (msg.images?.length ? "[Image]" : "") ||
+      (msg.files?.length ? `[File: ${msg.files[0].name}]` : "");
     if (previewBody) {
       this.updateGroup(groupId, {
         lastMessagePreview: `${senderPrefix}${previewBody}`.slice(0, 140),
