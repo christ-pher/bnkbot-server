@@ -249,6 +249,9 @@ test("extended persona config and FINGERPRINT_PATCH apply all Brave/Win detail s
       maxTextureSize: 16384,
       maxViewportDims: [32767, 32767],
       maxRenderbufferSize: 16384,
+      maxSamples: 8,
+      maxVaryingVectors: 30,
+      maxVaryingComponents: 120,
       extensions,
     },
     hardwareConcurrency: 16,
@@ -347,11 +350,26 @@ test("extended persona config and FINGERPRINT_PATCH apply all Brave/Win detail s
     sandbox.navigator.mediaDevices = Object.create(sandbox.MediaDevices.prototype);
     sandbox.HTMLMediaElement = function HTMLMediaElement() {};
     sandbox.HTMLMediaElement.prototype.canPlayType = (t: string) => (t.includes("avc1") ? "probably" : "");
-    sandbox.WebGLRenderingContext = function WebGLRenderingContext() {};
+    const GL_CONSTS = {
+      MAX_TEXTURE_SIZE: 0x0d33,
+      MAX_VIEWPORT_DIMS: 0x0d3a,
+      MAX_RENDERBUFFER_SIZE: 0x84e8,
+      MAX_CUBE_MAP_TEXTURE_SIZE: 0x851c,
+      MAX_VERTEX_ATTRIBS: 0x8869,
+      MAX_TEXTURE_IMAGE_UNITS: 0x8872,
+      MAX_VARYING_COMPONENTS: 0x8b4b,
+      MAX_VERTEX_TEXTURE_IMAGE_UNITS: 0x8b4c,
+      MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8b4d,
+      MAX_SAMPLES: 0x8d57,
+      MAX_VERTEX_UNIFORM_VECTORS: 0x8dfb,
+      MAX_VARYING_VECTORS: 0x8dfc,
+      MAX_FRAGMENT_UNIFORM_VECTORS: 0x8dfd,
+    };
+    sandbox.WebGLRenderingContext = Object.assign(function WebGLRenderingContext() {}, GL_CONSTS);
     sandbox.WebGLRenderingContext.prototype.getParameter = (p: number) =>
-      p === 0x9246 ? "ANGLE (Google, Vulkan 1.3.0 (SwiftShader))" : p === 3379 ? 8192 : p === 3386 ? new Int32Array([8192, 8192]) : 8192;
+      p === 0x9246 ? "ANGLE (Google, Vulkan 1.3.0 (SwiftShader))" : p === 0x0d3a ? new Int32Array([8192, 8192]) : 8192;
     sandbox.WebGLRenderingContext.prototype.getSupportedExtensions = () => ["WEBGL_debug_renderer_info"];
-    sandbox.WebGL2RenderingContext = function WebGL2RenderingContext() {};
+    sandbox.WebGL2RenderingContext = Object.assign(function WebGL2RenderingContext() {}, GL_CONSTS);
     sandbox.WebGL2RenderingContext.prototype.getParameter = sandbox.WebGLRenderingContext.prototype.getParameter;
     sandbox.WebGL2RenderingContext.prototype.getSupportedExtensions = sandbox.WebGLRenderingContext.prototype.getSupportedExtensions;
     return sandbox;
@@ -408,9 +426,12 @@ test("extended persona config and FINGERPRINT_PATCH apply all Brave/Win detail s
   assert.equal(ctx.visualViewport.width, 1920);
   assert.equal(ctx.visualViewport.height, 917);
   const gl = Object.create(ctx.WebGL2RenderingContext.prototype);
-  assert.equal(gl.getParameter(3379), 16384);
-  assert.deepEqual(Array.from(gl.getParameter(3386)), [32767, 32767]);
-  assert.equal(gl.getParameter(34021), 16384);
+  assert.equal(gl.getParameter(ctx.WebGL2RenderingContext.MAX_TEXTURE_SIZE), 16384);
+  assert.deepEqual(Array.from(gl.getParameter(ctx.WebGL2RenderingContext.MAX_VIEWPORT_DIMS)), [32767, 32767]);
+  assert.equal(gl.getParameter(ctx.WebGL2RenderingContext.MAX_RENDERBUFFER_SIZE), 16384);
+  assert.equal(gl.getParameter(ctx.WebGL2RenderingContext.MAX_SAMPLES), 8);
+  assert.equal(gl.getParameter(ctx.WebGL2RenderingContext.MAX_VARYING_VECTORS), 30);
+  assert.equal(gl.getParameter(ctx.WebGL2RenderingContext.MAX_VARYING_COMPONENTS), 120);
   assert.deepEqual(gl.getSupportedExtensions(), extensions);
 
   // 2. Unset fields remain native (no regressions for default/minimal persona).

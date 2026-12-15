@@ -674,6 +674,7 @@ export default function (pi: ExtensionAPI) {
                 maxVertexUniformVectors: Type.Optional(Type.Number()),
                 maxFragmentUniformVectors: Type.Optional(Type.Number()),
                 maxVaryingVectors: Type.Optional(Type.Number()),
+                maxVaryingComponents: Type.Optional(Type.Number()),
                 maxCombinedTextureImageUnits: Type.Optional(Type.Number()),
                 maxTextureImageUnits: Type.Optional(Type.Number()),
                 maxVertexTextureImageUnits: Type.Optional(Type.Number()),

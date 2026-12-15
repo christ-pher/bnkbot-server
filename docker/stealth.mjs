@@ -248,6 +248,7 @@ function sanitizeWebgl(raw) {
     "maxVertexUniformVectors",
     "maxFragmentUniformVectors",
     "maxVaryingVectors",
+    "maxVaryingComponents",
     "maxCombinedTextureImageUnits",
     "maxTextureImageUnits",
     "maxVertexTextureImageUnits",
@@ -1135,21 +1136,29 @@ export const FINGERPRINT_PATCH = ({
   }
 
   if (webgl) {
+    // Resolve each WebGL limit pname from the browser's own WebGL constructor constants
+    // (falling back to Khronos WebGL 1/2 spec hex values only if absent).
     const GL_LIMITS = [
-      [3379, "maxTextureSize"],
-      [34021, "maxRenderbufferSize"],
-      [36063, "maxSamples"],
-      [36347, "maxVertexUniformVectors"],
-      [36349, "maxFragmentUniformVectors"],
-      [36348, "maxVaryingVectors"],
-      [35661, "maxCombinedTextureImageUnits"],
-      [34930, "maxTextureImageUnits"],
-      [35660, "maxVertexTextureImageUnits"],
-      [34921, "maxVertexAttribs"],
-      [34076, "maxCubeMapTextureSize"],
+      ["MAX_TEXTURE_SIZE", 0x0d33, "maxTextureSize"],
+      ["MAX_RENDERBUFFER_SIZE", 0x84e8, "maxRenderbufferSize"],
+      ["MAX_SAMPLES", 0x8d57, "maxSamples"],
+      ["MAX_VERTEX_UNIFORM_VECTORS", 0x8dfb, "maxVertexUniformVectors"],
+      ["MAX_FRAGMENT_UNIFORM_VECTORS", 0x8dfd, "maxFragmentUniformVectors"],
+      ["MAX_VARYING_VECTORS", 0x8dfc, "maxVaryingVectors"],
+      ["MAX_VARYING_COMPONENTS", 0x8b4b, "maxVaryingComponents"],
+      ["MAX_COMBINED_TEXTURE_IMAGE_UNITS", 0x8b4d, "maxCombinedTextureImageUnits"],
+      ["MAX_TEXTURE_IMAGE_UNITS", 0x8872, "maxTextureImageUnits"],
+      ["MAX_VERTEX_TEXTURE_IMAGE_UNITS", 0x8b4c, "maxVertexTextureImageUnits"],
+      ["MAX_VERTEX_ATTRIBS", 0x8869, "maxVertexAttribs"],
+      ["MAX_CUBE_MAP_TEXTURE_SIZE", 0x851c, "maxCubeMapTextureSize"],
     ];
     for (const Ctx of [self.WebGLRenderingContext, self.WebGL2RenderingContext]) {
       if (!Ctx) continue;
+      const viewportDimsPname = typeof Ctx.MAX_VIEWPORT_DIMS === "number" ? Ctx.MAX_VIEWPORT_DIMS : 0x0d3a;
+      const resolvedLimits = GL_LIMITS.map(([constName, fallback, key]) => [
+        typeof Ctx[constName] === "number" ? Ctx[constName] : fallback,
+        key,
+      ]);
       const desc = Object.getOwnPropertyDescriptor(Ctx.prototype, "getParameter");
       if (desc && typeof desc.value === "function") {
         const original = desc.value;
@@ -1162,10 +1171,10 @@ export const FINGERPRINT_PATCH = ({
                 return param === UNMASKED_VENDOR ? webgl.vendor : webgl.renderer;
               }
             }
-            if (param === 3386 && Array.isArray(webgl.maxViewportDims) && webgl.maxViewportDims.length === 2) {
+            if (param === viewportDimsPname && Array.isArray(webgl.maxViewportDims) && webgl.maxViewportDims.length === 2) {
               return new Int32Array(webgl.maxViewportDims);
             }
-            for (const [pname, key] of GL_LIMITS) {
+            for (const [pname, key] of resolvedLimits) {
               if (param === pname && typeof webgl[key] === "number") return webgl[key];
             }
             return Reflect.apply(target, thisArg, args);
