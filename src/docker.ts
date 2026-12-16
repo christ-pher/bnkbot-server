@@ -475,6 +475,26 @@ export async function getContainerResources(
   return refresh();
 }
 
+export function containerNeedsRecreate(
+  agentId: string,
+  groupIds: string[] = [],
+  preferredTimezone?: string
+): boolean {
+  const state = getContainerState(agentId);
+  if (state === "missing") return false;
+  const name = getContainerName(agentId);
+  const desiredLabel = [...new Set(groupIds)].sort().join(",");
+  const effectiveTz = detectHostTimezone({ preferred: preferredTimezone });
+  const existingLabel = getContainerGroupLabel(name);
+  const existingTz = getContainerTimezoneLabel(name);
+  const hasInit = getContainerHasInit(name);
+  return (
+    (existingLabel !== null && existingLabel !== desiredLabel) ||
+    (existingTz !== null && existingTz !== effectiveTz) ||
+    hasInit === false
+  );
+}
+
 export function ensureContainerRunning(
   agentId: string,
   paths: AgentPaths,

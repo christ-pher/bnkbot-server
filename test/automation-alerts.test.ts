@@ -492,3 +492,47 @@ test("group chat saves attached files to every member workspace and delivers use
   assert.match(seenByAgent[0].prompt, /notes\.txt/);
   assert.match(seenByAgent[1].prompt, /notes\.txt/);
 });
+
+test("adding a busy agent to a group defers stop until turn settles, and forced stop emits run_settled", async (t) => {
+  const { PiRuntimeManager } = await import("../src/pi-runtime.ts");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bnk-defer-stop-"));
+  const store = new Store(dir, { defaultRuntime: "host" });
+  const agent = store.listAgents()[0];
+  const events: Array<{ type: string; isStreaming?: boolean; aborted?: boolean }> = [];
+  t.after(() => {
+    closeBrain(store.getAgentPaths(agent.id).brainDb);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const runtime = new PiRuntimeManager({
+    store,
+    emit: (ev) => events.push(ev as any),
+    hasConnectedClients: () => true,
+    getInternalUrl: () => "http://127.0.0.1:1",
+    getAgentToken: () => "tok",
+  });
+
+  // 1. Defer stop when agent is actively streaming (simulating adding a busy cron agent to a group).
+  const proc = (runtime as any).getOrCreate(agent.id);
+  proc.isStreaming = true;
+  await runtime.stopAgent(agent.id, false, { deferIfBusy: true });
+  // Must STILL be streaming and registered while turn is in flight.
+  assert.equal(runtime.isStreaming(agent.id), true);
+  assert.equal((runtime as any).processes.has(agent.id), true);
+
+  // When agent_settled arrives, turn settles cleanly and THEN the deferred stop removes the process.
+  const idlePromise = runtime.waitForIdle(agent.id, 5000);
+  (proc as any).handleLine(JSON.stringify({ type: "agent_settled" }));
+  await idlePromise;
+  assert.equal(runtime.isStreaming(agent.id), false);
+  assert.equal((runtime as any).processes.has(agent.id), false);
+
+  // 2. Forced stop() while streaming must emit agent_status(false) and run_settled(aborted:true).
+  events.length = 0;
+  const proc2 = (runtime as any).getOrCreate(agent.id);
+  proc2.isStreaming = true;
+  await runtime.stopAgent(agent.id, false);
+  assert.equal(runtime.isStreaming(agent.id), false);
+  assert.ok(events.some((e) => e.type === "agent_status" && e.isStreaming === false));
+  assert.ok(events.some((e) => e.type === "run_settled" && e.aborted === true));
+});

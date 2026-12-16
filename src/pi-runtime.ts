@@ -232,6 +232,7 @@ class AgentProcess {
     return src === "cron" || src === "wake";
   }
   private deferredReload = false;
+  private deferredAfterStop: Array<() => void> = [];
   private turnUpdatedContext = false;
   private uiTimeouts = new Map<string, NodeJS.Timeout>();
   pendingUi = new Map<string, PendingUiRequest>();
@@ -427,7 +428,7 @@ class AgentProcess {
     for (const fn of waiters) fn();
   }
 
-  private waitUntilIdle(timeoutMs: number): Promise<void> {
+  waitUntilIdle(timeoutMs: number): Promise<void> {
     if (!this.isStreaming) return Promise.resolve();
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -784,9 +785,20 @@ class AgentProcess {
 
       if (this.deferredReload) {
         this.deferredReload = false;
-        void this.stop();
+        const afterStop = this.deferredAfterStop.splice(0);
+        void this.stop(true).finally(() => {
+          for (const fn of afterStop) {
+            try {
+              fn();
+            } catch {
+              // ignore
+            }
+          }
+          this.flushIdleWaiters();
+        });
+      } else {
+        this.flushIdleWaiters();
       }
-      this.flushIdleWaiters();
       return;
     }
 
@@ -1343,20 +1355,35 @@ class AgentProcess {
     await this.sendCommand({ type: "set_thinking_level", level });
   }
 
-  scheduleReload(): void {
+  scheduleReload(afterStop?: () => void): void {
     if (this.isStreaming) {
       this.deferredReload = true;
+      if (afterStop) this.deferredAfterStop.push(afterStop);
     } else {
-      void this.stop();
+      void this.stop().finally(() => {
+        try {
+          afterStop?.();
+        } catch {
+          // ignore
+        }
+      });
     }
   }
 
-  async stop(): Promise<void> {
+  async stop(deferIdleFlush = false): Promise<void> {
     const child = this.proc;
-    if (!child) return;
+    const wasStreaming = this.isStreaming;
     this.proc = null;
     this.isStreaming = false;
     this.clearUiRequests();
+    if (wasStreaming) {
+      this.failAllPending(new Error("Agent process stopped"));
+      this.emit({ type: "agent_status", agentId: this.agentId, isStreaming: false });
+      this.emit({ type: "run_settled", agentId: this.agentId, aborted: true });
+    } else if (!deferIdleFlush) {
+      this.flushIdleWaiters();
+    }
+    if (!child) return;
     try {
       child.stdin.end();
     } catch {
@@ -1602,8 +1629,30 @@ export class PiRuntimeManager {
     }
   }
 
-  async stopAgent(agentId: string, removeDockerContainer = false): Promise<void> {
+  waitForIdle(agentId: string, timeoutMs = 120_000): Promise<void> {
+    const proc = this.processes.get(agentId);
+    if (!proc || !proc.isStreaming) return Promise.resolve();
+    return proc.waitUntilIdle(timeoutMs);
+  }
+
+  async stopAgent(
+    agentId: string,
+    removeDockerContainer = false,
+    opts?: { deferIfBusy?: boolean }
+  ): Promise<void> {
     this.assertNotRebuilding(agentId);
+    const proc = this.processes.get(agentId);
+    if (opts?.deferIfBusy && proc?.isStreaming) {
+      proc.scheduleReload(() => {
+        if (this.processes.get(agentId) === proc) {
+          this.processes.delete(agentId);
+        }
+        if (removeDockerContainer) {
+          removeContainer(agentId);
+        }
+      });
+      return;
+    }
     await this.stopAgentInternal(agentId, removeDockerContainer);
   }
 

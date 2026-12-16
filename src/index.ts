@@ -588,6 +588,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         ? `http://host.docker.internal:${actualPort}`
         : `http://127.0.0.1:${actualPort}`,
     getAgentToken: mintAgentToken,
+    waitAgentIdle: (aid) => runtime.waitForIdle(aid),
   });
 
   type AuthContext =
@@ -2221,7 +2222,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
                 await runtime.reloadAgent(agentId, runtime.isStreaming(agentId));
               } else {
                 if (typeof body.model === "string") {
-                  await runtime.setModel(agentId, body.model).catch(() => runtime.reloadAgent(agentId));
+                  await runtime.setModel(agentId, body.model).catch(() => runtime.reloadAgent(agentId, runtime.isStreaming(agentId)));
                 }
                 if (typeof body.thinkingLevel === "string") {
                   await runtime
@@ -2741,7 +2742,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           memberIds,
         });
         for (const aid of group.memberIds) {
-          void runtime.stopAgent(aid, true).catch(() => {});
+          void runtime.stopAgent(aid, true, { deferIfBusy: true }).catch(() => {});
         }
         broadcast({ type: "group_updated", group });
         sendJson(res, 201, { group });
@@ -2799,7 +2800,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             if (!prevMemberIds.includes(id)) changedMembers.add(id);
           }
           for (const aid of changedMembers) {
-            void runtime.stopAgent(aid, true).catch(() => {});
+            void runtime.stopAgent(aid, true, { deferIfBusy: true }).catch(() => {});
           }
           broadcast({ type: "group_updated", group: updated });
           sendJson(res, 200, { group: updated });

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import { recordEpisode } from "./brain.ts";
-import { ensureContainerRunning } from "./docker.ts";
+import { containerNeedsRecreate, ensureContainerRunning } from "./docker.ts";
 import { buildPiToolFlags, isSilentCronReply, LfLineSplitter, resolvePiBinary } from "./pi-runtime.ts";
 import type { Store } from "./store.ts";
 import type {
@@ -98,6 +98,7 @@ export class GroupRuntimeManager {
   private readonly emit: (event: ServerEvent) => void;
   private readonly getInternalUrl: (forDocker: boolean) => string;
   private readonly getAgentToken: (agentId: string) => string;
+  private readonly waitAgentIdle?: (agentId: string) => Promise<void>;
 
   constructor(opts: {
     store: Store;
@@ -105,12 +106,14 @@ export class GroupRuntimeManager {
     emit: (event: ServerEvent) => void;
     getInternalUrl: (forDocker: boolean) => string;
     getAgentToken: (agentId: string) => string;
+    waitAgentIdle?: (agentId: string) => Promise<void>;
   }) {
     this.store = opts.store;
     this.emit = opts.emit;
     this.usage = opts.usage;
     this.getInternalUrl = opts.getInternalUrl;
     this.getAgentToken = opts.getAgentToken;
+    this.waitAgentIdle = opts.waitAgentIdle;
   }
 
   getStatus(groupId: string): { isRunning: boolean; activeAgentId?: string; activeAgentName?: string } {
@@ -734,13 +737,23 @@ export class GroupRuntimeManager {
     return { compacted, errors };
   }
 
-  private executeSingleAgentTurn(
+  private async executeSingleAgentTurn(
     run: ActiveGroupRun,
     groupId: string,
     agent: AgentRecord,
     promptText: string,
     images?: ImageAttachment[]
   ): Promise<{ replyText: string; toolsUsed: string[] }> {
+    // If joining this group requires recreating the agent's Docker container for new volume mounts,
+    // wait for any active 1-on-1/cron turn to settle instead of killing it mid-flight.
+    if (
+      agent.runtime === "docker" &&
+      this.waitAgentIdle &&
+      containerNeedsRecreate(agent.id, this.store.getAgentGroupIds(agent.id), this.store.getUserProfile().timezone)
+    ) {
+      await this.waitAgentIdle(agent.id).catch(() => {});
+      if (run.aborted) return { replyText: "", toolsUsed: [] };
+    }
     const child = this.spawnGroupPi(groupId, agent);
     run.proc = child;
     const splitter = new LfLineSplitter();
