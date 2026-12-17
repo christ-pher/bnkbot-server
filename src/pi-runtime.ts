@@ -246,7 +246,6 @@ class AgentProcess {
   private readonly emit: (event: ServerEvent) => void;
   private readonly hasConnectedClients: () => boolean;
   private readonly getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
-  private readonly getInternalSocketDir?: () => string;
   private readonly authToken: string;
 
   constructor(opts: {
@@ -257,7 +256,6 @@ class AgentProcess {
     emit: (event: ServerEvent) => void;
     hasConnectedClients: () => boolean;
     getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
-    getInternalSocketDir?: () => string;
     authToken: string;
   }) {
     this.agentId = opts.agentId;
@@ -267,7 +265,6 @@ class AgentProcess {
     this.usage = opts.usage;
     this.hasConnectedClients = opts.hasConnectedClients;
     this.getInternalUrl = opts.getInternalUrl;
-    this.getInternalSocketDir = opts.getInternalSocketDir;
     this.authToken = opts.authToken;
   }
 
@@ -299,7 +296,6 @@ class AgentProcess {
         this.store.getUserProfile().timezone,
         {
           networkIsolated: isolated,
-          internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
         }
       );
       const dockerArgs = [
@@ -1221,7 +1217,6 @@ class AgentProcess {
           this.store.getUserProfile().timezone,
           {
             networkIsolated: isolated,
-            internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
           }
         );
         const args = ["exec", "-i", "-w", "/workspace"];
@@ -1300,7 +1295,6 @@ class AgentProcess {
           this.store.getUserProfile().timezone,
           {
             networkIsolated: isolated,
-            internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
           }
         );
         const args = ["exec", "-i", "-w", "/workspace"];
@@ -1439,7 +1433,6 @@ export class PiRuntimeManager {
   private readonly emit: (event: ServerEvent) => void;
   private readonly hasConnectedClients: () => boolean;
   private readonly getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
-  private readonly getInternalSocketDir?: () => string;
   private readonly getAgentToken: (agentId: string) => string;
 
   constructor(opts: {
@@ -1449,7 +1442,6 @@ export class PiRuntimeManager {
     emit: (event: ServerEvent) => void;
     hasConnectedClients: () => boolean;
     getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
-    getInternalSocketDir?: () => string;
     getAgentToken: (agentId: string) => string;
   }) {
     this.store = opts.store;
@@ -1458,7 +1450,6 @@ export class PiRuntimeManager {
     this.usage = opts.usage;
     this.hasConnectedClients = opts.hasConnectedClients;
     this.getInternalUrl = opts.getInternalUrl;
-    this.getInternalSocketDir = opts.getInternalSocketDir;
     this.getAgentToken = opts.getAgentToken;
   }
 
@@ -1482,7 +1473,6 @@ export class PiRuntimeManager {
         emit: this.emit, usage: this.usage, journal: this.journal,
         hasConnectedClients: this.hasConnectedClients,
         getInternalUrl: this.getInternalUrl,
-        getInternalSocketDir: this.getInternalSocketDir,
         authToken: this.getAgentToken(agentId),
       });
       this.processes.set(agentId, proc);
@@ -1693,7 +1683,6 @@ export class PiRuntimeManager {
     const isolated = Boolean(agent.networkIsolated);
     const containerOpts = {
       networkIsolated: isolated,
-      internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
     };
     writeAgentWakeHelpers({
       agentDir: paths.agentDir,
@@ -1740,7 +1729,6 @@ export class PiRuntimeManager {
         this.store.getUserProfile().timezone,
         {
           networkIsolated: isolated,
-          internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
         }
       );
       if (!isolated) {

@@ -97,7 +97,6 @@ export class GroupRuntimeManager {
   private readonly usage?: (thread:string,tokens:number)=>void;
   private readonly emit: (event: ServerEvent) => void;
   private readonly getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
-  private readonly getInternalSocketDir?: () => string;
   private readonly getAgentToken: (agentId: string) => string;
   private readonly waitAgentIdle?: (agentId: string) => Promise<void>;
 
@@ -106,7 +105,6 @@ export class GroupRuntimeManager {
     usage?: (thread:string,tokens:number)=>void;
     emit: (event: ServerEvent) => void;
     getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
-    getInternalSocketDir?: () => string;
     getAgentToken: (agentId: string) => string;
     waitAgentIdle?: (agentId: string) => Promise<void>;
   }) {
@@ -114,7 +112,6 @@ export class GroupRuntimeManager {
     this.emit = opts.emit;
     this.usage = opts.usage;
     this.getInternalUrl = opts.getInternalUrl;
-    this.getInternalSocketDir = opts.getInternalSocketDir;
     this.getAgentToken = opts.getAgentToken;
     this.waitAgentIdle = opts.waitAgentIdle;
   }
@@ -473,7 +470,6 @@ export class GroupRuntimeManager {
         this.store.getUserProfile().timezone,
         {
           networkIsolated: isolated,
-          internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
         }
       );
       const dockerArgs = [

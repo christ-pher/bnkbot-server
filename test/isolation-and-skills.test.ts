@@ -1,49 +1,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
-  buildContainerRunArgs,
-  ISOLATED_BRIDGE_SCRIPT,
-  ISOLATED_CONTAINER_SOCKET_DIR,
-  ISOLATED_LOOPBACK_PORT,
-  writeIsolatedSocketBridge,
-} from "../src/docker.ts";
+import { buildContainerRunArgs, ISOLATED_NETWORK_NAME } from "../src/docker.ts";
 import { createBnkServer } from "../src/index.ts";
 
 function tmpDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function httpOverUnixSocket(
-  socketPath: string,
-  reqPath: string,
-  opts: { method?: string; headers?: Record<string, string>; body?: string } = {}
-): Promise<{ status: number; body: string }> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        socketPath,
-        path: reqPath,
-        method: opts.method || "GET",
-        headers: opts.headers,
-      },
-      (res) => {
-        let data = "";
-        res.setEncoding("utf8");
-        res.on("data", (c) => (data += c));
-        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: data }));
-      }
-    );
-    req.on("error", reject);
-    if (opts.body) req.write(opts.body);
-    req.end();
-  });
-}
-
-test("buildContainerRunArgs enforces --network none and mounts Unix socket dir when isolated", () => {
+test("buildContainerRunArgs attaches isolated containers to bnk-isolated internal network", () => {
   const paths = {
     root: "/tmp/a",
     workspace: "/tmp/a/workspace",
@@ -73,7 +40,6 @@ test("buildContainerRunArgs enforces --network none and mounts Unix socket dir w
   });
   assert.ok(normal.includes("--add-host"));
   assert.ok(!normal.includes("--network"));
-  assert.ok(normal.includes("bnk.net=default"));
   assert.equal(normal[normal.length - 1], "bnk-pi-agent");
 
   const isolated = buildContainerRunArgs({
@@ -86,30 +52,13 @@ test("buildContainerRunArgs enforces --network none and mounts Unix socket dir w
     effectiveTz: "UTC",
     browserTz: "UTC",
     networkIsolated: true,
-    internalSocketDir: "/var/lib/bnk/run",
   });
   const netIdx = isolated.indexOf("--network");
   assert.notEqual(netIdx, -1);
-  assert.equal(isolated[netIdx + 1], "none");
-  assert.ok(!isolated.includes("--add-host"));
-  assert.ok(isolated.includes("BNK_NETWORK_ISOLATED=1"));
-  assert.ok(isolated.includes(`/var/lib/bnk/run:${ISOLATED_CONTAINER_SOCKET_DIR}:ro`));
-  assert.ok(isolated.includes("bnk.net=none"));
-  assert.equal(ISOLATED_BRIDGE_SCRIPT, "/run/bnk/bnk-sock-bridge.mjs");
-  assert.deepEqual(isolated.slice(-3), ["bnk-pi-agent", "node", ISOLATED_BRIDGE_SCRIPT]);
-});
-
-test("writeIsolatedSocketBridge writes loopback bridge script targeting container socket", () => {
-  const dir = tmpDir("bnk-bridge-");
-  try {
-    const file = writeIsolatedSocketBridge(dir);
-    const src = fs.readFileSync(file, "utf8");
-    assert.match(src, new RegExp(`PORT = ${ISOLATED_LOOPBACK_PORT}`));
-    assert.match(src, /listen\(PORT, "127\.0\.0\.1"\)/);
-    assert.match(src, /\/run\/bnk\/bnk-internal\.sock/);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  assert.equal(isolated[netIdx + 1], ISOLATED_NETWORK_NAME);
+  // Keep host.docker.internal mapped so live hot-swap back to bridge works without recreating container.
+  assert.ok(isolated.includes("--add-host"));
+  assert.equal(isolated[isolated.length - 1], "bnk-pi-agent");
 });
 
 test("network isolation & skill toggling work end-to-end on create and update", async () => {
@@ -130,6 +79,7 @@ test("network isolation & skill toggling work end-to-end on create and update", 
     authToken,
     defaultRuntime: "host",
     enableCronLoop: false,
+    getIsolatedGateway: () => "172.30.0.1",
   });
 
   const { port } = await app.start();
@@ -175,21 +125,21 @@ test("network isolation & skill toggling work end-to-end on create and update", 
     assert.equal(agent.networkIsolated, true);
     assert.deepEqual(agent.disabledSkills?.sort(), ["bnk-browser", "shared-audit"]);
 
-    // Verify files synced for isolated agent
+    // Verify files synced for isolated agent point to isolated bridge gateway
     const paths = app.store.getAgentPaths(agent.id);
     const modelsJson = JSON.parse(fs.readFileSync(path.join(paths.agentDir, "models.json"), "utf8"));
     const providerCfg = Object.values(modelsJson.providers)[0] as { baseUrl: string };
-    assert.equal(providerCfg.baseUrl, `http://127.0.0.1:${ISOLATED_LOOPBACK_PORT}/internal/v1`);
+    assert.equal(providerCfg.baseUrl, `http://172.30.0.1:${port}/internal/v1`);
 
     const bridgeSrc = fs.readFileSync(path.join(paths.extensionsDir, "bnk-bridge.ts"), "utf8");
     assert.match(bridgeSrc, /Network Isolation \(Active\)/);
     assert.ok(!bridgeSrc.includes('name: "bnk_web_search"'));
 
     const agentsMd = fs.readFileSync(paths.agentsMd, "utf8");
-    assert.match(agentsMd, /--network none/);
+    assert.match(agentsMd, /bnk-isolated/);
 
     const envSh = fs.readFileSync(path.join(paths.agentDir, "env.sh"), "utf8");
-    assert.match(envSh, new RegExp(`http://127\\.0\\.0\\.1:${ISOLATED_LOOPBACK_PORT}`));
+    assert.match(envSh, new RegExp(`http://172\\.30\\.0\\.1:${port}`));
     const tokenMatch = envSh.match(/BNK_SERVER_TOKEN='([^']+)'/);
     assert.ok(tokenMatch?.[1], "expected scoped agent token in env.sh");
     const agentToken = tokenMatch[1];
@@ -199,7 +149,7 @@ test("network isolation & skill toggling work end-to-end on create and update", 
     assert.equal(fs.existsSync(path.join(paths.skillsDir, "shared-audit")), false);
     assert.equal(fs.existsSync(path.join(paths.skillsDir, "bnk-brain", "SKILL.md")), true);
 
-    // 4. Server blocks /api/web/search for isolated agent token AND over isolated Unix socket
+    // 4. Server blocks /api/web/search for isolated agent token
     const searchViaTcp = await fetch(`${baseUrl}/api/web/search`, {
       method: "POST",
       headers: { authorization: `Bearer ${agentToken}`, "content-type": "application/json" },
@@ -207,37 +157,7 @@ test("network isolation & skill toggling work end-to-end on create and update", 
     });
     assert.equal(searchViaTcp.status, 403);
 
-    const sockPath = path.join(dataDir, "run", "bnk-internal.sock");
-    assert.equal(fs.existsSync(sockPath), true);
-    assert.equal(fs.existsSync(path.join(dataDir, "run", "bnk-sock-bridge.mjs")), true);
-
-    // Isolated socket blocks web-search, admin token, unauthenticated requests, /api/health, and non-isolated agents
-    const searchViaSock = await httpOverUnixSocket(sockPath, "/api/web/search", {
-      method: "POST",
-      headers: { authorization: `Bearer ${agentToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ query: "test" }),
-    });
-    assert.equal(searchViaSock.status, 403);
-    assert.match(searchViaSock.body, /network isolation/i);
-
-    const adminViaSock = await httpOverUnixSocket(sockPath, "/api/agents", {
-      method: "GET",
-      headers: { authorization: `Bearer ${authToken}` },
-    });
-    assert.equal(adminViaSock.status, 403);
-
-    const healthViaSock = await httpOverUnixSocket(sockPath, "/api/health");
-    assert.equal(healthViaSock.status, 403);
-
-    // Isolated agent's own scoped local route works cleanly over the isolated socket
-    const ownCredsViaSock = await httpOverUnixSocket(
-      sockPath,
-      `/api/agents/${encodeURIComponent(agent.id)}/credentials`,
-      { headers: { authorization: `Bearer ${agentToken}` } }
-    );
-    assert.equal(ownCredsViaSock.status, 200);
-
-    // Reject path traversal & symlink skill attacks
+    // Reject path traversal skill names
     const badNameRes = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(agent.id)}/skills`, {
       method: "PATCH",
       headers: adminHeaders,
@@ -254,7 +174,7 @@ test("network isolation & skill toggling work end-to-end on create and update", 
     assert.equal(enableRes.status, 200);
     assert.equal(fs.existsSync(path.join(paths.skillsDir, "bnk-browser", "SKILL.md")), true);
 
-    // 6. Custom skill toggled OFF is stashed (not lost) and restored cleanly when toggled ON
+    // 6. Custom skill toggled OFF is stashed host-side (outside /pi-agent) and restored cleanly when ON
     const customDir = path.join(paths.skillsDir, "my-offline-tool");
     const customBody = "---\nname: my-offline-tool\ndescription: Custom local helper.\n---\n\n# Secret sauce\n";
     fs.mkdirSync(customDir, { recursive: true });

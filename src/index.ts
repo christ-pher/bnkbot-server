@@ -37,9 +37,9 @@ import {
   getContainerState,
   getDockerStatus,
   getGroupVolumeName,
-  ISOLATED_LOOPBACK_PORT,
+  getIsolatedNetworkGateway,
   removeGroupVolume,
-  writeIsolatedSocketBridge,
+  setContainerNetworkIsolation,
 } from "./docker.ts";
 import { GroupRuntimeManager } from "./group-runtime.ts";
 import { PiRuntimeManager, resolvePiBinary } from "./pi-runtime.ts";
@@ -78,6 +78,7 @@ export interface BnkServerOptions {
   pushRelayUrl?: string;
   pushRelayToken?: string;
   updateScriptPath?: string;
+  getIsolatedGateway?: () => string | null;
   bnkBrowseBin?: string;
 }
 
@@ -382,21 +383,15 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   const defaultRuntime: AgentRuntimeMode =
     opts.defaultRuntime ?? (dockerInfo.available && dockerInfo.imageReady ? "docker" : "host");
 
-  const candidateSockDir = path.join(dataDir, "run");
-  const candidateSockPath = path.join(candidateSockDir, "bnk-internal.sock");
-  // Linux AF_UNIX sun_path max is 108 bytes; fall back to short /tmp dir if dataDir is deeply nested.
-  const internalSocketDir =
-    Buffer.byteLength(candidateSockPath) <= 95
-      ? candidateSockDir
-      : path.join(
-          os.tmpdir(),
-          `bnk-run-${crypto.createHash("sha256").update(dataDir).digest("hex").slice(0, 12)}`
-        );
-  const internalSocketPath = path.join(internalSocketDir, "bnk-internal.sock");
+  const resolveIsolatedGateway = opts.getIsolatedGateway ?? getIsolatedNetworkGateway;
 
   const getInternalUrl = (forDocker: boolean, networkIsolated?: boolean): string => {
-    if (forDocker && networkIsolated) return `http://127.0.0.1:${ISOLATED_LOOPBACK_PORT}`;
-    return forDocker ? `http://host.docker.internal:${actualPort}` : `http://127.0.0.1:${actualPort}`;
+    if (!forDocker) return `http://127.0.0.1:${actualPort}`;
+    if (networkIsolated) {
+      const gw = resolveIsolatedGateway();
+      if (gw) return `http://${gw}:${actualPort}`;
+    }
+    return `http://host.docker.internal:${actualPort}`;
   };
 
   const store = new Store(dataDir, {
@@ -599,7 +594,6 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     usage: (thread,tokens)=>track(()=>operations.usage(thread,tokens)),
     hasConnectedClients: () => clients.size > 0 || store.getPushTokens().length > 0,
     getInternalUrl,
-    getInternalSocketDir: () => internalSocketDir,
     getAgentToken: mintAgentToken,
   });
 
@@ -608,7 +602,6 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     emit: broadcast,
     usage: (thread,tokens)=>track(()=>operations.usage(thread,tokens)),
     getInternalUrl,
-    getInternalSocketDir: () => internalSocketDir,
     getAgentToken: mintAgentToken,
     waitAgentIdle: (aid) => runtime.waitForIdle(aid),
   });
@@ -916,11 +909,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
   const piVersion = getPiVersion();
 
-  const handleRequest = async (
-    req: IncomingMessage,
-    res: ServerResponse,
-    opts?: { fromIsolatedSocket?: boolean }
-  ) => {
+  const server = http.createServer(async (req, res) => {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
         "access-control-allow-origin": "*",
@@ -1048,28 +1037,6 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         });
       }
       return;
-    }
-
-    if (opts?.fromIsolatedSocket) {
-      const isoAuth = resolveAuth(req, url);
-      if (!isoAuth.ok || isoAuth.role !== "agent") {
-        sendJson(res, 403, { error: "Isolated socket requires a scoped agent token." });
-        return;
-      }
-      if (!store.getAgent(isoAuth.agentId)?.networkIsolated) {
-        sendJson(res, 403, { error: "Agent is not configured for network isolation." });
-        return;
-      }
-      if (pathname === "/api/web/search") {
-        sendJson(res, 403, {
-          error: "Web search is disabled because full network isolation is enabled on this agent.",
-        });
-        return;
-      }
-      if (!isAllowedForAgent(isoAuth.agentId, method, pathname, url)) {
-        sendJson(res, 403, { error: "Forbidden for isolated agent socket." });
-        return;
-      }
     }
 
     if (pathname === "/api/health" && method === "GET") {
@@ -1235,10 +1202,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       }
 
       if (pathname === "/api/web/search" && method === "POST") {
-        if (
-          opts?.fromIsolatedSocket ||
-          (auth.role === "agent" && store.getAgent(auth.agentId)?.networkIsolated)
-        ) {
+        if (auth.role === "agent" && store.getAgent(auth.agentId)?.networkIsolated) {
           sendJson(res, 403, {
             error: "Web search is disabled because full network isolation is enabled on this agent.",
           });
@@ -2296,12 +2260,22 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           if (updated) {
             const runtimeChanged = Boolean(nextRuntime && nextRuntime !== prevRuntime);
             const networkChanged = Boolean(updated.networkIsolated) !== prevNetworkIsolated;
-            if (runtimeChanged || networkChanged) {
-              await runtime.stopAgent(
-                agentId,
-                prevRuntime === "docker" || updated.runtime === "docker"
-              );
+            if (runtimeChanged) {
+              await runtime.stopAgent(agentId, prevRuntime === "docker");
               runtime.syncWakeHelpers(agentId);
+            } else if (networkChanged && updated.runtime === "docker") {
+              const swap = setContainerNetworkIsolation(agentId, Boolean(updated.networkIsolated));
+              if (swap.needsRecreate) {
+                const wasRunning = getContainerState(agentId) === "running";
+                await runtime.stopAgent(agentId, true);
+                runtime.syncWakeHelpers(agentId);
+                if (wasRunning) {
+                  await runtime.restartContainer(agentId);
+                }
+              } else {
+                runtime.syncWakeHelpers(agentId);
+                await runtime.reloadAgent(agentId, false);
+              }
             } else {
               const needsReload =
                 typeof body.name === "string" ||
@@ -3169,13 +3143,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       const message = err instanceof Error ? err.message : String(err);
       sendJson(res, 400, { error: message });
     }
-  };
-
-  const server = http.createServer((req, res) => void handleRequest(req, res));
-  const internalSocketServer = http.createServer(
-    (req, res) => void handleRequest(req, res, { fromIsolatedSocket: true })
-  );
-  let internalSocketListening = false;
+  });
 
   const wss = new WebSocketServer({ noServer: true });
 
@@ -3270,32 +3238,6 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         });
       });
 
-      // Listen on local Unix domain socket so `--network none` containers can still reach
-      // the auth-gated inference proxy & local control API without any network interface.
-      try {
-        fs.mkdirSync(internalSocketDir, { recursive: true, mode: 0o755 });
-        writeIsolatedSocketBridge(internalSocketDir);
-        if (fs.existsSync(internalSocketPath)) fs.unlinkSync(internalSocketPath);
-        await new Promise<void>((resolve, reject) => {
-          internalSocketServer.once("error", reject);
-          internalSocketServer.listen(internalSocketPath, () => {
-            internalSocketServer.off("error", reject);
-            internalSocketListening = true;
-            try {
-              fs.chmodSync(internalSocketPath, 0o666);
-            } catch {
-              // ignore on filesystems without POSIX chmod
-            }
-            resolve();
-          });
-        });
-      } catch (err) {
-        console.warn(
-          `[bnk-agentd] Could not bind internal Unix socket (${internalSocketPath}):`,
-          err instanceof Error ? err.message : String(err)
-        );
-      }
-
       runtime.syncWakeHelpers();
       upgradeTimer=setInterval(()=>{
         if (!authToken || (!upgrades.automatic && !upgrades.hasPending()) || readUpdateStatus()?.running) return;
@@ -3353,15 +3295,6 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       groupRuntime.shutdownAll();
       await runtime.stopAll();
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      if (internalSocketListening) {
-        internalSocketListening = false;
-        await new Promise<void>((resolve) => internalSocketServer.close(() => resolve()));
-      }
-      try {
-        if (fs.existsSync(internalSocketPath)) fs.unlinkSync(internalSocketPath);
-      } catch {
-        // ignore
-      }
       operations.db.close();
     },
   };

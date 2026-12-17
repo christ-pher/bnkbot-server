@@ -1,13 +1,11 @@
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
-import path from "node:path";
 import type { AgentPaths } from "./store.ts";
 
 export const DEFAULT_DOCKER_IMAGE = process.env.BNK_DOCKER_IMAGE || "bnk-pi-agent";
-export const ISOLATED_LOOPBACK_PORT = 18787;
-export const ISOLATED_CONTAINER_SOCKET_DIR = "/run/bnk";
-export const ISOLATED_CONTAINER_SOCKET_PATH = `${ISOLATED_CONTAINER_SOCKET_DIR}/bnk-internal.sock`;
-export const ISOLATED_BRIDGE_SCRIPT = `${ISOLATED_CONTAINER_SOCKET_DIR}/bnk-sock-bridge.mjs`;
+export const ISOLATED_NETWORK_NAME = "bnk-isolated";
+export const ISOLATED_BRIDGE_NAME = "br-bnk-iso";
+export const DEFAULT_BRIDGE_NETWORK = "bridge";
 const DEFAULT_MEMORY = process.env.BNK_DOCKER_MEMORY || "4g";
 const DEFAULT_CPUS = process.env.BNK_DOCKER_CPUS || "4";
 const DEFAULT_PIDS = process.env.BNK_DOCKER_PIDS_LIMIT || "1024";
@@ -297,70 +295,136 @@ function getContainerHasInit(name: string): boolean | null {
   }
 }
 
-function getContainerNetworkLabel(name: string): string | null {
+let cachedIsolatedGateway: string | null = null;
+
+function inspectIsolatedNetworkGateway(): string | null {
   try {
-    return execFileSync(
+    const out = execFileSync(
       "docker",
-      ["inspect", "-f", '{{index .Config.Labels "bnk.net"}}', name],
+      ["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}", ISOLATED_NETWORK_NAME],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 4000,
+      }
+    ).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ensure the dedicated `--internal` isolated Docker bridge exists (`bnk-isolated` / `br-bnk-iso`)
+ * with no default gateway, no NAT/masquerade, and `enable_icc=false` (port isolation between bots).
+ */
+export function ensureIsolatedNetwork(): { name: string; gateway: string } {
+  const existing = inspectIsolatedNetworkGateway();
+  if (existing) {
+    cachedIsolatedGateway = existing;
+    return { name: ISOLATED_NETWORK_NAME, gateway: existing };
+  }
+  execFileSync(
+    "docker",
+    [
+      "network",
+      "create",
+      "--driver",
+      "bridge",
+      "--internal",
+      "--opt",
+      `com.docker.network.bridge.name=${ISOLATED_BRIDGE_NAME}`,
+      "--opt",
+      "com.docker.network.bridge.enable_icc=false",
+      "--label",
+      "bnk.managed=true",
+      ISOLATED_NETWORK_NAME,
+    ],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    }
+  );
+  const gw = inspectIsolatedNetworkGateway();
+  if (!gw) {
+    throw new Error(`Created Docker network ${ISOLATED_NETWORK_NAME} but could not resolve its gateway IP.`);
+  }
+  cachedIsolatedGateway = gw;
+  return { name: ISOLATED_NETWORK_NAME, gateway: gw };
+}
+
+export function getIsolatedNetworkGateway(): string | null {
+  if (cachedIsolatedGateway) return cachedIsolatedGateway;
+  try {
+    return ensureIsolatedNetwork().gateway;
+  } catch {
+    return null;
+  }
+}
+
+export function getContainerNetworks(name: string): string[] | null {
+  try {
+    const out = execFileSync(
+      "docker",
+      ["inspect", "-f", "{{range $k, $_ := .NetworkSettings.Networks}}{{$k}} {{end}}", name],
       {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
         timeout: 3000,
       }
     ).trim();
+    return out ? out.split(/\s+/).filter(Boolean) : [];
   } catch {
     return null;
   }
 }
 
-export interface ContainerRunOptions {
-  networkIsolated?: boolean;
-  internalSocketDir?: string;
+/**
+ * Live-switch a container between the default `bridge` network and the `--internal` `bnk-isolated`
+ * network without stopping or recreating the container. Returns `needsRecreate: true` only when
+ * migrating a legacy `--network none` container that Docker cannot hot-attach networks to.
+ */
+export function setContainerNetworkIsolation(
+  agentId: string,
+  isolated: boolean
+): { changed: boolean; needsRecreate: boolean } {
+  const state = getContainerState(agentId);
+  if (state === "missing") return { changed: false, needsRecreate: false };
+  const name = getContainerName(agentId);
+  const networks = getContainerNetworks(name);
+  if (!networks) return { changed: false, needsRecreate: false };
+  if (networks.includes("none")) {
+    return { changed: true, needsRecreate: true };
+  }
+
+  const target = isolated ? ISOLATED_NETWORK_NAME : DEFAULT_BRIDGE_NETWORK;
+  const old = isolated ? DEFAULT_BRIDGE_NETWORK : ISOLATED_NETWORK_NAME;
+  const alreadyOnTarget = networks.includes(target);
+  const stillOnOld = networks.includes(old);
+  if (alreadyOnTarget && !stillOnOld) {
+    return { changed: false, needsRecreate: false };
+  }
+
+  if (isolated) {
+    ensureIsolatedNetwork();
+  }
+  if (!alreadyOnTarget) {
+    execFileSync("docker", ["network", "connect", target, name], {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    });
+  }
+  if (stillOnOld) {
+    execFileSync("docker", ["network", "disconnect", old, name], {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    });
+  }
+  return { changed: true, needsRecreate: false };
 }
 
-/**
- * Tiny loopback TCP -> host Unix socket bridge run inside `--network none` containers so
- * Pi and bnk-bridge can reach the auth-gated local bnk-agentd inference/control endpoints
- * without giving the container any network interface, DNS, LAN, or internet route.
- */
-export function writeIsolatedSocketBridge(targetDir: string): string {
-  fs.mkdirSync(targetDir, { recursive: true });
-  const scriptPath = path.join(targetDir, "bnk-sock-bridge.mjs");
-  const source = `import net from "node:net";
-
-const PORT = ${ISOLATED_LOOPBACK_PORT};
-const SOCKET_PATH = ${JSON.stringify(ISOLATED_CONTAINER_SOCKET_PATH)};
-
-const server = net.createServer((client) => {
-  const upstream = net.createConnection(SOCKET_PATH);
-  client.pipe(upstream);
-  upstream.pipe(client);
-  const cleanup = () => {
-    client.destroy();
-    upstream.destroy();
-  };
-  client.on("error", cleanup);
-  upstream.on("error", cleanup);
-  client.on("close", () => upstream.destroy());
-  upstream.on("close", () => client.destroy());
-});
-
-server.on("error", (err) => {
-  console.error("bnk-sock-bridge error:", err.message);
-  process.exit(1);
-});
-
-server.listen(PORT, "127.0.0.1");
-
-const shutdown = () => {
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 1500).unref();
-};
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
-`;
-  fs.writeFileSync(scriptPath, source, { encoding: "utf8", mode: 0o644 });
-  return scriptPath;
+export interface ContainerRunOptions {
+  networkIsolated?: boolean;
 }
 
 export function buildContainerRunArgs(opts: {
@@ -373,23 +437,9 @@ export function buildContainerRunArgs(opts: {
   effectiveTz: string;
   browserTz: string;
   networkIsolated?: boolean;
-  internalSocketDir?: string;
 }): string[] {
   const isolated = Boolean(opts.networkIsolated);
   const desiredLabel = opts.sortedGroups.join(",");
-  const networkArgs = isolated
-    ? [
-        "--network",
-        "none",
-        "-e",
-        "BNK_NETWORK_ISOLATED=1",
-        ...(opts.internalSocketDir
-          ? ["-v", `${opts.internalSocketDir}:${ISOLATED_CONTAINER_SOCKET_DIR}:ro`]
-          : []),
-      ]
-    : ["--add-host", "host.docker.internal:host-gateway"];
-
-  const cmdArgs = isolated ? ["node", ISOLATED_BRIDGE_SCRIPT] : [];
 
   return [
     "run",
@@ -417,7 +467,9 @@ export function buildContainerRunArgs(opts: {
     "max-file=2",
     "--security-opt",
     "no-new-privileges:true",
-    ...networkArgs,
+    "--add-host",
+    "host.docker.internal:host-gateway",
+    ...(isolated ? ["--network", ISOLATED_NETWORK_NAME] : []),
     // Match app profile / host VM timezone across shell, Node/Pi, cron, and Chrome.
     "-e",
     `TZ=${opts.effectiveTz}`,
@@ -438,10 +490,7 @@ export function buildContainerRunArgs(opts: {
     `bnk.groups=${desiredLabel}`,
     "--label",
     `bnk.tz=${opts.effectiveTz}`,
-    "--label",
-    `bnk.net=${isolated ? "none" : "default"}`,
     opts.image,
-    ...cmdArgs,
   ];
 }
 
@@ -632,25 +681,21 @@ export function containerNeedsRecreate(
   agentId: string,
   groupIds: string[] = [],
   preferredTimezone?: string,
-  opts?: ContainerRunOptions
+  _opts?: ContainerRunOptions
 ): boolean {
   const state = getContainerState(agentId);
   if (state === "missing") return false;
   const name = getContainerName(agentId);
   const desiredLabel = [...new Set(groupIds)].sort().join(",");
   const effectiveTz = detectHostTimezone({ preferred: preferredTimezone });
-  const desiredNet = opts?.networkIsolated ? "none" : "default";
   const existingLabel = getContainerGroupLabel(name);
   const existingTz = getContainerTimezoneLabel(name);
-  const existingNet = getContainerNetworkLabel(name);
+  const networks = getContainerNetworks(name);
   const hasInit = getContainerHasInit(name);
-  const netMismatch =
-    existingNet !== null &&
-    ((existingNet === "" && desiredNet === "none") || (existingNet !== "" && existingNet !== desiredNet));
   return (
     (existingLabel !== null && existingLabel !== desiredLabel) ||
     (existingTz !== null && existingTz !== effectiveTz) ||
-    netMismatch ||
+    Boolean(networks?.includes("none")) ||
     hasInit === false
   );
 }
@@ -668,36 +713,36 @@ export function ensureContainerRunning(
   const sortedGroups = [...new Set(groupIds)].sort();
   const desiredLabel = sortedGroups.join(",");
   const effectiveTz = detectHostTimezone({ preferred: preferredTimezone });
-  const desiredNet = opts?.networkIsolated ? "none" : "default";
+  const isolated = Boolean(opts?.networkIsolated);
   const browserTz =
     process.env.BNK_BROWSER_TIMEZONE && isValidTimeZone(process.env.BNK_BROWSER_TIMEZONE.trim())
       ? process.env.BNK_BROWSER_TIMEZONE.trim()
       : effectiveTz;
 
-  if (opts?.networkIsolated && opts.internalSocketDir) {
-    writeIsolatedSocketBridge(opts.internalSocketDir);
+  if (isolated) {
+    ensureIsolatedNetwork();
   }
 
   if (state !== "missing") {
     const existingLabel = getContainerGroupLabel(name);
     const existingTz = getContainerTimezoneLabel(name);
-    const existingNet = getContainerNetworkLabel(name);
+    const networks = getContainerNetworks(name);
     const hasInit = getContainerHasInit(name);
-    const netMismatch =
-      existingNet !== null &&
-      ((existingNet === "" && desiredNet === "none") || (existingNet !== "" && existingNet !== desiredNet));
     if (
       (existingLabel !== null && existingLabel !== desiredLabel) ||
       (existingTz !== null && existingTz !== effectiveTz) ||
-      netMismatch ||
+      Boolean(networks?.includes("none")) ||
       hasInit === false
     ) {
-      // Group memberships, timezone, network isolation, or legacy --init changed:
+      // Group memberships, timezone, legacy --network none, or legacy --init changed:
       // recreate cleanly. Private /workspace, /pi-agent, /pi-sessions, and crontab persist.
       removeContainer(agentId);
-    } else if (state === "running") {
-      return name;
-    } else if (state === "stopped") {
+    } else {
+      // Live-align network isolation without recreating the container.
+      setContainerNetworkIsolation(agentId, isolated);
+      if (state === "running") {
+        return name;
+      }
       execFileSync("docker", ["start", name], {
         stdio: ["ignore", "ignore", "pipe"],
         timeout: 15_000,
@@ -721,8 +766,7 @@ export function ensureContainerRunning(
     volumeArgs,
     effectiveTz,
     browserTz,
-    networkIsolated: opts?.networkIsolated,
-    internalSocketDir: opts?.internalSocketDir,
+    networkIsolated: isolated,
   });
 
   execFileSync("docker", runArgs, {

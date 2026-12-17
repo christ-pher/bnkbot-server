@@ -161,8 +161,8 @@ function renderBnkBridgeExtension(opts: { networkIsolated?: boolean } = {}): str
   pi.on("before_agent_start", async (event) => {
     const notice = [
       "## Network Isolation (Active)",
-      "This agent container is running with full network isolation (\`--network none\`).",
-      "- All outbound internet, LAN, DNS, and external network connections are blocked at the container level.",
+      "This agent container is running on an isolated internal Docker network (\`bnk-isolated\`, no default gateway, no NAT, no inter-container traffic).",
+      "- All outbound internet, LAN, DNS, and peer-container network connections are blocked at the network level.",
       "- \`bnk_web_search\` is disabled, and remote commands (\`curl\`, \`wget\`, \`git clone\`, \`apt\`, \`pip\`, \`npm\`, external URLs in \`bnk_browser\`) cannot reach the network.",
       "- Work strictly with local files in \`/workspace\`, \`/groups\`, \`/pi-agent\`, and offline tools. If a user request requires external network access, tell them plainly that network isolation is enabled on this agent.",
     ].join("\\n");
@@ -1015,7 +1015,7 @@ function renderAgentsMd(agent: AgentRecord, paths: AgentPaths, profile: UserProf
   const brainPath = isDocker ? "/pi-agent/brain.db" : paths.brainDb;
   const envLine = isDocker
     ? isNetworkIsolated
-      ? "Network-isolated Linux **Docker container** (\`--network none\` — **all external network, internet, LAN, and DNS access is blocked**) with persistent \`/workspace\` (uploads in \`/workspace/uploads/\`) and \`/pi-agent\`."
+      ? "Network-isolated Linux **Docker container** (\`bnk-isolated\` internal network — **all external internet, LAN, DNS, and peer-container access is blocked**) with persistent \`/workspace\` (uploads in \`/workspace/uploads/\`) and \`/pi-agent\`."
       : "Isolated Linux **Docker container** with persistent \`/workspace\` (uploads in \`/workspace/uploads/\`) and \`/pi-agent\`."
     : `Dedicated host workspace at \`${wsPath}\` (uploads in \`${wsPath}/uploads/\`).`;
   const webLine = isNetworkIsolated
