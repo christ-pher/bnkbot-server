@@ -36,7 +36,9 @@ export interface AgentRecord {
   thinkingLevel: ThinkingLevel;
   tools: string;
   runtime: AgentRuntimeMode;
+  networkIsolated?: boolean;
   disabledExtensions?: string[];
+  disabledSkills?: string[];
   createdAt: string;
   updatedAt: string;
   lastMessagePreview?: string;

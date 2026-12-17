@@ -245,7 +245,8 @@ class AgentProcess {
   private readonly usage?: (thread:string,tokens:number)=>void;
   private readonly emit: (event: ServerEvent) => void;
   private readonly hasConnectedClients: () => boolean;
-  private readonly getInternalUrl: (forDocker: boolean) => string;
+  private readonly getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
+  private readonly getInternalSocketDir?: () => string;
   private readonly authToken: string;
 
   constructor(opts: {
@@ -255,7 +256,8 @@ class AgentProcess {
     usage?: (thread:string,tokens:number)=>void;
     emit: (event: ServerEvent) => void;
     hasConnectedClients: () => boolean;
-    getInternalUrl: (forDocker: boolean) => string;
+    getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
+    getInternalSocketDir?: () => string;
     authToken: string;
   }) {
     this.agentId = opts.agentId;
@@ -265,6 +267,7 @@ class AgentProcess {
     this.usage = opts.usage;
     this.hasConnectedClients = opts.hasConnectedClients;
     this.getInternalUrl = opts.getInternalUrl;
+    this.getInternalSocketDir = opts.getInternalSocketDir;
     this.authToken = opts.authToken;
   }
 
@@ -277,9 +280,10 @@ class AgentProcess {
     if (!agent) throw new Error(`Agent not found: ${this.agentId}`);
     const paths = this.store.ensureAgentFilesystem(agent);
     this.store.syncAgentPiConfig(agent);
+    const isolated = agent.runtime === "docker" && Boolean(agent.networkIsolated);
     writeAgentWakeHelpers({
       agentDir: paths.agentDir,
-      internalUrl: this.getInternalUrl(agent.runtime === "docker"),
+      internalUrl: this.getInternalUrl(agent.runtime === "docker", isolated),
       agentId: agent.id,
       authToken: this.authToken,
     });
@@ -292,7 +296,11 @@ class AgentProcess {
         paths,
         undefined,
         this.store.getAgentGroupIds(agent.id),
-        this.store.getUserProfile().timezone
+        this.store.getUserProfile().timezone,
+        {
+          networkIsolated: isolated,
+          internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
+        }
       );
       const dockerArgs = [
         "exec",
@@ -300,11 +308,12 @@ class AgentProcess {
         "-w",
         "/workspace",
         "-e",
-        `BNK_INTERNAL_URL=${this.getInternalUrl(true)}`,
+        `BNK_INTERNAL_URL=${this.getInternalUrl(true, isolated)}`,
         "-e",
         `BNK_AGENT_ID=${agent.id}`,
         "-e",
         "BNK_WORKSPACE_DIR=/workspace",
+        ...(isolated ? ["-e", "BNK_NETWORK_ISOLATED=1"] : []),
         "-e",
         "BNK_SERVER_TOKEN",
         containerName,
@@ -1203,12 +1212,17 @@ class AgentProcess {
     return new Promise((resolve, reject) => {
       let child: ChildProcessWithoutNullStreams;
       if (agent.runtime === "docker") {
+        const isolated = Boolean(agent.networkIsolated);
         const containerName = ensureContainerRunning(
           agent.id,
           paths,
           undefined,
           this.store.getAgentGroupIds(agent.id),
-          this.store.getUserProfile().timezone
+          this.store.getUserProfile().timezone,
+          {
+            networkIsolated: isolated,
+            internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
+          }
         );
         const args = ["exec", "-i", "-w", "/workspace"];
         for (const k of Object.keys(envVars)) {
@@ -1277,12 +1291,17 @@ class AgentProcess {
     return new Promise((resolve, reject) => {
       let child: ChildProcessWithoutNullStreams;
       if (agent.runtime === "docker") {
+        const isolated = Boolean(agent.networkIsolated);
         const containerName = ensureContainerRunning(
           agent.id,
           paths,
           undefined,
           this.store.getAgentGroupIds(agent.id),
-          this.store.getUserProfile().timezone
+          this.store.getUserProfile().timezone,
+          {
+            networkIsolated: isolated,
+            internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
+          }
         );
         const args = ["exec", "-i", "-w", "/workspace"];
         // Pass bare `-e KEY` and supply values via child process env so secrets never appear in host ps/argv.
@@ -1419,7 +1438,8 @@ export class PiRuntimeManager {
   private readonly usage?: (thread:string,tokens:number)=>void;
   private readonly emit: (event: ServerEvent) => void;
   private readonly hasConnectedClients: () => boolean;
-  private readonly getInternalUrl: (forDocker: boolean) => string;
+  private readonly getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
+  private readonly getInternalSocketDir?: () => string;
   private readonly getAgentToken: (agentId: string) => string;
 
   constructor(opts: {
@@ -1428,7 +1448,8 @@ export class PiRuntimeManager {
     usage?: (thread:string,tokens:number)=>void;
     emit: (event: ServerEvent) => void;
     hasConnectedClients: () => boolean;
-    getInternalUrl: (forDocker: boolean) => string;
+    getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
+    getInternalSocketDir?: () => string;
     getAgentToken: (agentId: string) => string;
   }) {
     this.store = opts.store;
@@ -1437,6 +1458,7 @@ export class PiRuntimeManager {
     this.usage = opts.usage;
     this.hasConnectedClients = opts.hasConnectedClients;
     this.getInternalUrl = opts.getInternalUrl;
+    this.getInternalSocketDir = opts.getInternalSocketDir;
     this.getAgentToken = opts.getAgentToken;
   }
 
@@ -1460,6 +1482,7 @@ export class PiRuntimeManager {
         emit: this.emit, usage: this.usage, journal: this.journal,
         hasConnectedClients: this.hasConnectedClients,
         getInternalUrl: this.getInternalUrl,
+        getInternalSocketDir: this.getInternalSocketDir,
         authToken: this.getAgentToken(agentId),
       });
       this.processes.set(agentId, proc);
@@ -1576,9 +1599,10 @@ export class PiRuntimeManager {
       : this.store.listAgents();
     for (const ag of targets) {
       const paths = this.store.getAgentPaths(ag.id);
+      const isolated = ag.runtime === "docker" && Boolean(ag.networkIsolated);
       writeAgentWakeHelpers({
         agentDir: paths.agentDir,
-        internalUrl: this.getInternalUrl(ag.runtime === "docker"),
+        internalUrl: this.getInternalUrl(ag.runtime === "docker", isolated),
         agentId: ag.id,
         authToken: this.getAgentToken(ag.id),
       });
@@ -1666,20 +1690,25 @@ export class PiRuntimeManager {
     await this.stopAgentInternal(agentId, false);
     const paths = this.store.ensureAgentFilesystem(agent);
     this.store.syncAgentPiConfig(agent);
+    const isolated = Boolean(agent.networkIsolated);
+    const containerOpts = {
+      networkIsolated: isolated,
+      internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
+    };
     writeAgentWakeHelpers({
       agentDir: paths.agentDir,
-      internalUrl: this.getInternalUrl(true),
+      internalUrl: this.getInternalUrl(true, isolated),
       agentId: agent.id,
       authToken: this.getAgentToken(agent.id),
     });
-    // Ensure container exists (and auto-upgrades if lacking --init), then restart it cleanly.
+    // Ensure container exists (and auto-upgrades if lacking --init / net / group / tz), then restart it cleanly.
     const existed = restartContainer(agent.id);
     const tz = this.store.getUserProfile().timezone;
     if (!existed) {
-      ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id), tz);
+      ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id), tz, containerOpts);
     } else {
-      // Also run ensureContainerRunning in case the restarted container was legacy (no --init / group / tz change)
-      ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id), tz);
+      // Also run ensureContainerRunning in case the restarted container was legacy (no --init / group / tz / net change)
+      ensureContainerRunning(agent.id, paths, undefined, this.store.getAgentGroupIds(agent.id), tz, containerOpts);
     }
   }
 
@@ -1696,9 +1725,10 @@ export class PiRuntimeManager {
       await this.stopAgentInternal(agentId, true);
       const paths = this.store.ensureAgentFilesystem(agent);
       this.store.syncAgentPiConfig(agent);
+      const isolated = Boolean(agent.networkIsolated);
       writeAgentWakeHelpers({
         agentDir: paths.agentDir,
-        internalUrl: this.getInternalUrl(agent.runtime === "docker"),
+        internalUrl: this.getInternalUrl(agent.runtime === "docker", isolated),
         agentId: agent.id,
         authToken: this.getAgentToken(agent.id),
       });
@@ -1707,9 +1737,15 @@ export class PiRuntimeManager {
         paths,
         image,
         this.store.getAgentGroupIds(agent.id),
-        this.store.getUserProfile().timezone
+        this.store.getUserProfile().timezone,
+        {
+          networkIsolated: isolated,
+          internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
+        }
       );
-      await restorePackages(agentId, packages);
+      if (!isolated) {
+        await restorePackages(agentId, packages);
+      }
       try {
         await execFileAsync("docker", ["exec", getContainerName(agentId), "pi", "--version"], { timeout: 10_000 });
       } catch (err) {

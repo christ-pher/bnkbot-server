@@ -1,8 +1,13 @@
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import type { AgentPaths } from "./store.ts";
 
 export const DEFAULT_DOCKER_IMAGE = process.env.BNK_DOCKER_IMAGE || "bnk-pi-agent";
+export const ISOLATED_LOOPBACK_PORT = 18787;
+export const ISOLATED_CONTAINER_SOCKET_DIR = "/run/bnk";
+export const ISOLATED_CONTAINER_SOCKET_PATH = `${ISOLATED_CONTAINER_SOCKET_DIR}/bnk-internal.sock`;
+export const ISOLATED_BRIDGE_SCRIPT = `${ISOLATED_CONTAINER_SOCKET_DIR}/bnk-sock-bridge.mjs`;
 const DEFAULT_MEMORY = process.env.BNK_DOCKER_MEMORY || "4g";
 const DEFAULT_CPUS = process.env.BNK_DOCKER_CPUS || "4";
 const DEFAULT_PIDS = process.env.BNK_DOCKER_PIDS_LIMIT || "1024";
@@ -292,6 +297,154 @@ function getContainerHasInit(name: string): boolean | null {
   }
 }
 
+function getContainerNetworkLabel(name: string): string | null {
+  try {
+    return execFileSync(
+      "docker",
+      ["inspect", "-f", '{{index .Config.Labels "bnk.net"}}', name],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 3000,
+      }
+    ).trim();
+  } catch {
+    return null;
+  }
+}
+
+export interface ContainerRunOptions {
+  networkIsolated?: boolean;
+  internalSocketDir?: string;
+}
+
+/**
+ * Tiny loopback TCP -> host Unix socket bridge run inside `--network none` containers so
+ * Pi and bnk-bridge can reach the auth-gated local bnk-agentd inference/control endpoints
+ * without giving the container any network interface, DNS, LAN, or internet route.
+ */
+export function writeIsolatedSocketBridge(targetDir: string): string {
+  fs.mkdirSync(targetDir, { recursive: true });
+  const scriptPath = path.join(targetDir, "bnk-sock-bridge.mjs");
+  const source = `import net from "node:net";
+
+const PORT = ${ISOLATED_LOOPBACK_PORT};
+const SOCKET_PATH = ${JSON.stringify(ISOLATED_CONTAINER_SOCKET_PATH)};
+
+const server = net.createServer((client) => {
+  const upstream = net.createConnection(SOCKET_PATH);
+  client.pipe(upstream);
+  upstream.pipe(client);
+  const cleanup = () => {
+    client.destroy();
+    upstream.destroy();
+  };
+  client.on("error", cleanup);
+  upstream.on("error", cleanup);
+  client.on("close", () => upstream.destroy());
+  upstream.on("close", () => client.destroy());
+});
+
+server.on("error", (err) => {
+  console.error("bnk-sock-bridge error:", err.message);
+  process.exit(1);
+});
+
+server.listen(PORT, "127.0.0.1");
+
+const shutdown = () => {
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+`;
+  fs.writeFileSync(scriptPath, source, { encoding: "utf8", mode: 0o644 });
+  return scriptPath;
+}
+
+export function buildContainerRunArgs(opts: {
+  agentId: string;
+  name: string;
+  paths: AgentPaths;
+  image: string;
+  sortedGroups: string[];
+  volumeArgs: string[];
+  effectiveTz: string;
+  browserTz: string;
+  networkIsolated?: boolean;
+  internalSocketDir?: string;
+}): string[] {
+  const isolated = Boolean(opts.networkIsolated);
+  const desiredLabel = opts.sortedGroups.join(",");
+  const networkArgs = isolated
+    ? [
+        "--network",
+        "none",
+        "-e",
+        "BNK_NETWORK_ISOLATED=1",
+        ...(opts.internalSocketDir
+          ? ["-v", `${opts.internalSocketDir}:${ISOLATED_CONTAINER_SOCKET_DIR}:ro`]
+          : []),
+      ]
+    : ["--add-host", "host.docker.internal:host-gateway"];
+
+  const cmdArgs = isolated ? ["node", ISOLATED_BRIDGE_SCRIPT] : [];
+
+  return [
+    "run",
+    "-d",
+    "--init",
+    "--name",
+    opts.name,
+    "--restart",
+    "unless-stopped",
+    "--hostname",
+    opts.agentId.slice(0, 40),
+    "--memory",
+    DEFAULT_MEMORY,
+    "--cpus",
+    DEFAULT_CPUS,
+    "--pids-limit",
+    DEFAULT_PIDS,
+    "--shm-size",
+    DEFAULT_SHM_SIZE,
+    "--ulimit",
+    "core=0",
+    "--log-opt",
+    "max-size=10m",
+    "--log-opt",
+    "max-file=2",
+    "--security-opt",
+    "no-new-privileges:true",
+    ...networkArgs,
+    // Match app profile / host VM timezone across shell, Node/Pi, cron, and Chrome.
+    "-e",
+    `TZ=${opts.effectiveTz}`,
+    "-e",
+    `BNK_BROWSER_TIMEZONE=${opts.browserTz}`,
+    "-v",
+    `${opts.paths.workspace}:/workspace`,
+    "-v",
+    `${opts.paths.agentDir}:/pi-agent`,
+    "-v",
+    `${opts.paths.sessionsDir}:/pi-sessions`,
+    ...opts.volumeArgs,
+    "--label",
+    "bnk.managed=true",
+    "--label",
+    `bnk.agent=${opts.agentId}`,
+    "--label",
+    `bnk.groups=${desiredLabel}`,
+    "--label",
+    `bnk.tz=${opts.effectiveTz}`,
+    "--label",
+    `bnk.net=${isolated ? "none" : "default"}`,
+    opts.image,
+    ...cmdArgs,
+  ];
+}
+
 export function getDockerStatus(image = DEFAULT_DOCKER_IMAGE): {
   available: boolean;
   imageReady: boolean;
@@ -478,19 +631,26 @@ export async function getContainerResources(
 export function containerNeedsRecreate(
   agentId: string,
   groupIds: string[] = [],
-  preferredTimezone?: string
+  preferredTimezone?: string,
+  opts?: ContainerRunOptions
 ): boolean {
   const state = getContainerState(agentId);
   if (state === "missing") return false;
   const name = getContainerName(agentId);
   const desiredLabel = [...new Set(groupIds)].sort().join(",");
   const effectiveTz = detectHostTimezone({ preferred: preferredTimezone });
+  const desiredNet = opts?.networkIsolated ? "none" : "default";
   const existingLabel = getContainerGroupLabel(name);
   const existingTz = getContainerTimezoneLabel(name);
+  const existingNet = getContainerNetworkLabel(name);
   const hasInit = getContainerHasInit(name);
+  const netMismatch =
+    existingNet !== null &&
+    ((existingNet === "" && desiredNet === "none") || (existingNet !== "" && existingNet !== desiredNet));
   return (
     (existingLabel !== null && existingLabel !== desiredLabel) ||
     (existingTz !== null && existingTz !== effectiveTz) ||
+    netMismatch ||
     hasInit === false
   );
 }
@@ -500,28 +660,39 @@ export function ensureContainerRunning(
   paths: AgentPaths,
   image = DEFAULT_DOCKER_IMAGE,
   groupIds: string[] = [],
-  preferredTimezone?: string
+  preferredTimezone?: string,
+  opts?: ContainerRunOptions
 ): string {
   const name = getContainerName(agentId);
   const state = getContainerState(agentId);
   const sortedGroups = [...new Set(groupIds)].sort();
   const desiredLabel = sortedGroups.join(",");
   const effectiveTz = detectHostTimezone({ preferred: preferredTimezone });
+  const desiredNet = opts?.networkIsolated ? "none" : "default";
   const browserTz =
     process.env.BNK_BROWSER_TIMEZONE && isValidTimeZone(process.env.BNK_BROWSER_TIMEZONE.trim())
       ? process.env.BNK_BROWSER_TIMEZONE.trim()
       : effectiveTz;
 
+  if (opts?.networkIsolated && opts.internalSocketDir) {
+    writeIsolatedSocketBridge(opts.internalSocketDir);
+  }
+
   if (state !== "missing") {
     const existingLabel = getContainerGroupLabel(name);
     const existingTz = getContainerTimezoneLabel(name);
+    const existingNet = getContainerNetworkLabel(name);
     const hasInit = getContainerHasInit(name);
+    const netMismatch =
+      existingNet !== null &&
+      ((existingNet === "" && desiredNet === "none") || (existingNet !== "" && existingNet !== desiredNet));
     if (
       (existingLabel !== null && existingLabel !== desiredLabel) ||
       (existingTz !== null && existingTz !== effectiveTz) ||
+      netMismatch ||
       hasInit === false
     ) {
-      // Group memberships changed, timezone changed, or legacy container lacks --init:
+      // Group memberships, timezone, network isolation, or legacy --init changed:
       // recreate cleanly. Private /workspace, /pi-agent, /pi-sessions, and crontab persist.
       removeContainer(agentId);
     } else if (state === "running") {
@@ -541,63 +712,23 @@ export function ensureContainerRunning(
     volumeArgs.push("-v", `${vol}:/groups/${gid}`);
   }
 
-  execFileSync(
-    "docker",
-    [
-      "run",
-      "-d",
-      "--init",
-      "--name",
-      name,
-      "--restart",
-      "unless-stopped",
-      "--hostname",
-      agentId.slice(0, 40),
-      "--memory",
-      DEFAULT_MEMORY,
-      "--cpus",
-      DEFAULT_CPUS,
-      "--pids-limit",
-      DEFAULT_PIDS,
-      "--shm-size",
-      DEFAULT_SHM_SIZE,
-      "--ulimit",
-      "core=0",
-      "--log-opt",
-      "max-size=10m",
-      "--log-opt",
-      "max-file=2",
-      "--security-opt",
-      "no-new-privileges:true",
-      "--add-host",
-      "host.docker.internal:host-gateway",
-      // Match app profile / host VM timezone across shell, Node/Pi, cron, and Chrome.
-      "-e",
-      `TZ=${effectiveTz}`,
-      "-e",
-      `BNK_BROWSER_TIMEZONE=${browserTz}`,
-      "-v",
-      `${paths.workspace}:/workspace`,
-      "-v",
-      `${paths.agentDir}:/pi-agent`,
-      "-v",
-      `${paths.sessionsDir}:/pi-sessions`,
-      ...volumeArgs,
-      "--label",
-      "bnk.managed=true",
-      "--label",
-      `bnk.agent=${agentId}`,
-      "--label",
-      `bnk.groups=${desiredLabel}`,
-      "--label",
-      `bnk.tz=${effectiveTz}`,
-      image,
-    ],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 30_000,
-    }
-  );
+  const runArgs = buildContainerRunArgs({
+    agentId,
+    name,
+    paths,
+    image,
+    sortedGroups,
+    volumeArgs,
+    effectiveTz,
+    browserTz,
+    networkIsolated: opts?.networkIsolated,
+    internalSocketDir: opts?.internalSocketDir,
+  });
+
+  execFileSync("docker", runArgs, {
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 30_000,
+  });
   return name;
 }
 

@@ -12,7 +12,11 @@ import {
   DEFAULT_BNK_EXTENSIONS,
   syncDefaultExtensions,
 } from "./default-extensions.ts";
-import { syncDefaultSkills } from "./default-skills.ts";
+import {
+  extractSkillDescription,
+  listCatalogSkills,
+  syncDefaultSkills,
+} from "./default-skills.ts";
 import {
   toPublicSearchConfig,
   type PublicWebSearchConfig,
@@ -37,7 +41,14 @@ import type {
 
 export interface StoreOptions {
   defaultRuntime?: AgentRuntimeMode;
-  getDockerInferenceProxy?: () => { baseUrl: string; apiKey: string } | null;
+  getDockerInferenceProxy?: (agent: AgentRecord) => { baseUrl: string; apiKey: string } | null;
+}
+
+export interface AgentSkillInfo {
+  name: string;
+  description: string;
+  source: "built-in" | "shared" | "custom";
+  enabled: boolean;
 }
 
 export interface AgentPaths {
@@ -46,6 +57,7 @@ export interface AgentPaths {
   agentDir: string;
   extensionsDir: string;
   skillsDir: string;
+  disabledSkillsDir: string;
   sessionsDir: string;
   agentsMd: string;
   messagesFile: string;
@@ -142,7 +154,101 @@ function mimeTypeForExtension(ext: string): string {
   }
 }
 
-function renderBnkBridgeExtension(): string {
+function renderBnkBridgeExtension(opts: { networkIsolated?: boolean } = {}): string {
+  const networkIsolated = Boolean(opts.networkIsolated);
+  const isolationHook = networkIsolated
+    ? `
+  pi.on("before_agent_start", async (event) => {
+    const notice = [
+      "## Network Isolation (Active)",
+      "This agent container is running with full network isolation (\`--network none\`).",
+      "- All outbound internet, LAN, DNS, and external network connections are blocked at the container level.",
+      "- \`bnk_web_search\` is disabled, and remote commands (\`curl\`, \`wget\`, \`git clone\`, \`apt\`, \`pip\`, \`npm\`, external URLs in \`bnk_browser\`) cannot reach the network.",
+      "- Work strictly with local files in \`/workspace\`, \`/groups\`, \`/pi-agent\`, and offline tools. If a user request requires external network access, tell them plainly that network isolation is enabled on this agent.",
+    ].join("\\n");
+    return { systemPrompt: \`\${event.systemPrompt}\\n\\n\${notice}\` };
+  });
+`
+    : "";
+  const webSearchTool = networkIsolated
+    ? ""
+    : `
+  pi.registerTool({
+    name: "bnk_web_search",
+    label: "Web Search",
+    description:
+      "Search the web fast without launching Chrome (uses the host's configured SearXNG, Brave, Tavily, or DuckDuckGo backend). Use this first for lookups, news, docs, and finding URLs; then use bnk-browse markdown <url> to read specific pages.",
+    parameters: Type.Object({
+      query: Type.String({ description: "Search query" }),
+      maxResults: Type.Optional(
+        Type.Number({ description: "Max results to return (1-15, default 6)" })
+      ),
+      categories: Type.Optional(
+        Type.String({
+          description:
+            "Optional SearXNG category filter, e.g. 'general', 'news', 'it', 'shopping', 'science'",
+        })
+      ),
+      timeRange: Type.Optional(
+        Type.Union([
+          Type.Literal("day"),
+          Type.Literal("week"),
+          Type.Literal("month"),
+          Type.Literal("year"),
+        ])
+      ),
+    }),
+    async execute(_id, params) {
+      const data = await apiFetch("/api/web/search", {
+        method: "POST",
+        body: JSON.stringify({
+          query: params.query,
+          ...(params.maxResults !== undefined ? { maxResults: params.maxResults } : {}),
+          ...(params.categories ? { categories: params.categories } : {}),
+          ...(params.timeRange ? { timeRange: params.timeRange } : {}),
+        }),
+      });
+      const results = (data.results || []) as Array<{
+        title: string;
+        url: string;
+        snippet?: string;
+        engine?: string;
+        publishedDate?: string;
+      }>;
+      if (results.length === 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: \`No results found for "\${params.query}" (via \${data.provider || "web"}).\`,
+            },
+          ],
+          details: data,
+        };
+      }
+      const formatted = results
+        .map((r, i) => {
+          const meta = [r.engine, r.publishedDate].filter(Boolean).join(" · ");
+          const lines = [
+            \`\${i + 1}. \${r.title}\${meta ? \` [\${meta}]\` : ""}\`,
+            \`   \${r.url}\`,
+          ];
+          if (r.snippet) lines.push(\`   \${r.snippet}\`);
+          return lines.join("\\n");
+        })
+        .join("\\n\\n");
+      return {
+        content: [
+          {
+            type: "text",
+            text: \`Search results via \${data.provider || "web"} (\${results.length}):\\n\\n\${formatted}\`,
+          },
+        ],
+        details: data,
+      };
+    },
+  });
+`;
   return `import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -807,83 +913,7 @@ export default function (pi: ExtensionAPI) {
       };
     },
   });
-
-  pi.registerTool({
-    name: "bnk_web_search",
-    label: "Web Search",
-    description:
-      "Search the web fast without launching Chrome (uses the host's configured SearXNG, Brave, Tavily, or DuckDuckGo backend). Use this first for lookups, news, docs, and finding URLs; then use bnk-browse markdown <url> to read specific pages.",
-    parameters: Type.Object({
-      query: Type.String({ description: "Search query" }),
-      maxResults: Type.Optional(
-        Type.Number({ description: "Max results to return (1-15, default 6)" })
-      ),
-      categories: Type.Optional(
-        Type.String({
-          description:
-            "Optional SearXNG category filter, e.g. 'general', 'news', 'it', 'shopping', 'science'",
-        })
-      ),
-      timeRange: Type.Optional(
-        Type.Union([
-          Type.Literal("day"),
-          Type.Literal("week"),
-          Type.Literal("month"),
-          Type.Literal("year"),
-        ])
-      ),
-    }),
-    async execute(_id, params) {
-      const data = await apiFetch("/api/web/search", {
-        method: "POST",
-        body: JSON.stringify({
-          query: params.query,
-          ...(params.maxResults !== undefined ? { maxResults: params.maxResults } : {}),
-          ...(params.categories ? { categories: params.categories } : {}),
-          ...(params.timeRange ? { timeRange: params.timeRange } : {}),
-        }),
-      });
-      const results = (data.results || []) as Array<{
-        title: string;
-        url: string;
-        snippet?: string;
-        engine?: string;
-        publishedDate?: string;
-      }>;
-      if (results.length === 0) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: \`No results found for "\${params.query}" (via \${data.provider || "web"}).\`,
-            },
-          ],
-          details: data,
-        };
-      }
-      const formatted = results
-        .map((r, i) => {
-          const meta = [r.engine, r.publishedDate].filter(Boolean).join(" · ");
-          const lines = [
-            \`\${i + 1}. \${r.title}\${meta ? \` [\${meta}]\` : ""}\`,
-            \`   \${r.url}\`,
-          ];
-          if (r.snippet) lines.push(\`   \${r.snippet}\`);
-          return lines.join("\\n");
-        })
-        .join("\\n\\n");
-      return {
-        content: [
-          {
-            type: "text",
-            text: \`Search results via \${data.provider || "web"} (\${results.length}):\\n\\n\${formatted}\`,
-          },
-        ],
-        details: data,
-      };
-    },
-  });
-
+${isolationHook}${webSearchTool}
   pi.registerTool({
     name: "bnk_send_file",
     label: "Send File to User",
@@ -962,6 +992,10 @@ export default function (pi: ExtensionAPI) {
 `;
 }
 
+function isValidSkillName(name: string): boolean {
+  return /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(name) && !name.includes("..");
+}
+
 function renderUserProfileSection(profile: UserProfile): string {
   const lines: string[] = [];
   if (profile.name.trim()) lines.push(`- **Name:** ${profile.name.trim()}`);
@@ -974,13 +1008,19 @@ function renderUserProfileSection(profile: UserProfile): string {
 
 function renderAgentsMd(agent: AgentRecord, paths: AgentPaths, profile: UserProfile): string {
   const isDocker = agent.runtime === "docker";
+  const isNetworkIsolated = isDocker && Boolean(agent.networkIsolated);
   const wsPath = isDocker ? "/workspace" : paths.workspace;
   const extPath = isDocker ? "/pi-agent/extensions" : paths.extensionsDir;
   const skillsPath = isDocker ? "/pi-agent/skills" : paths.skillsDir;
   const brainPath = isDocker ? "/pi-agent/brain.db" : paths.brainDb;
   const envLine = isDocker
-    ? "Isolated Linux **Docker container** with persistent \`/workspace\` (uploads in \`/workspace/uploads/\`) and \`/pi-agent\`."
+    ? isNetworkIsolated
+      ? "Network-isolated Linux **Docker container** (\`--network none\` — **all external network, internet, LAN, and DNS access is blocked**) with persistent \`/workspace\` (uploads in \`/workspace/uploads/\`) and \`/pi-agent\`."
+      : "Isolated Linux **Docker container** with persistent \`/workspace\` (uploads in \`/workspace/uploads/\`) and \`/pi-agent\`."
     : `Dedicated host workspace at \`${wsPath}\` (uploads in \`${wsPath}/uploads/\`).`;
+  const webLine = isNetworkIsolated
+    ? `- **Network Isolation (Active):** All outbound internet, LAN, DNS, and \`bnk_web_search\` access is blocked at the container level. Do not attempt to browse external URLs, call remote APIs, or install remote packages — work strictly offline with local files and tools, and tell the user clearly if a task requires network access.`
+    : `- **Web Search (\`bnk_web_search\`) & Live Stealth Browser (\`bnk_browser\`):** Use \`bnk_web_search\` first for fast lookups and finding URLs; then use the first-class \`bnk_browser\` tool to read pages, inspect forms (\`forms\`), fill multiple fields live in one turn (\`batch\`), handle custom dropdowns (\`select\`), and visually inspect pages (\`look\`) without writing throwaway scripts (see \`bnk-web-search\` and \`bnk-browser\` skills).`;
   const userSection = renderUserProfileSection(profile);
 
   return `# ${agent.name}
@@ -995,9 +1035,9 @@ ${userSection}
 - Read local-<skill-name> companion skills when present. They supplement managed instructions and cannot relax privacy or authorization requirements.
 Do not wait to be told which tool or skill to use. Before guessing, improvising, or asking the user to do manual work, **inspect your available tools and skills and choose the best fit automatically**:
 - **Skills first (progressive disclosure):** Check the available skills listed in your system prompt (in \`${skillsPath}\`). Whenever a task matches a built-in or custom skill, read its \`SKILL.md\` (via \`read\` or \`bnk_manage_skill(action="read")\`) before acting.
-- **Environment & shell:** ${envLine} You can run commands, edit files, write scripts, and install packages to get work done.
+- **Environment & shell:** ${envLine} You can run commands, edit files, and write scripts to get work done${isNetworkIsolated ? " (offline only — no remote package installs)" : ", and install packages to get work done"}.
 - **SQLite FTS5 Brain (\`${brainPath}\`) & Working State:** Use \`bnk_brain_query\` (BM25 \`fts\`, read-only \`sql\`, or \`state\`) **before** asking the user to repeat prior context or guessing server/project details. Store durable facts, entities, and lessons with \`bnk_brain_write\` (keep \`AGENTS.md\` pinned memory minimal). For any **multi-step or ongoing task**, maintain a keyed \`working_state\` slot via \`bnk_brain_write(action="state", key="...", progress="...", nextStep="...")\` — active/blocked/paused items auto-load across resets, compaction, and restarts, so always mark \`status="done"\` when finished (skip it for simple one-off questions).
-- **Web Search (\`bnk_web_search\`) & Live Stealth Browser (\`bnk_browser\`):** Use \`bnk_web_search\` first for fast lookups and finding URLs; then use the first-class \`bnk_browser\` tool to read pages, inspect forms (\`forms\`), fill multiple fields live in one turn (\`batch\`), handle custom dropdowns (\`select\`), and visually inspect pages (\`look\`) without writing throwaway scripts (see \`bnk-web-search\` and \`bnk-browser\` skills).
+${webLine}
 - **Sending Files & Screenshots (\`bnk_send_file\`):** Whenever you generate a report, CSV, PDF, script, archive, or screenshot in \`/workspace\` that the user should view or download on their phone, call \`bnk_send_file\` to deliver it right in chat.
 - **Encrypted Credential Vault (\`bnk_credentials\`):** **Never** ask for passwords, tokens, or API keys in chat. Check \`list\` first; if missing, ask whether the user already has an account (use \`request\` modal) or wants you to create a new one (use \`generate\` ONLY after user confirmation), then execute with auto-redacted ephemeral env vars (\`run\`).
 - **Continuous Learning & Self-Extension:** After non-trivial fixes or user corrections, record a concise lesson in \`brain.db\`, promote repeatable workflows into skills via \`bnk_manage_skill\`, or add permanent TypeScript tools in \`${extPath}\` + \`bnk_reload_self\`.
@@ -1014,7 +1054,7 @@ Keep replies crisp and mobile-friendly unless the user asks for full detail.
 export class Store {
   readonly dataDir: string;
   readonly defaultRuntime: AgentRuntimeMode;
-  private readonly getDockerInferenceProxy?: () => { baseUrl: string; apiKey: string } | null;
+  private readonly getDockerInferenceProxy?: (agent: AgentRecord) => { baseUrl: string; apiKey: string } | null;
   private inference: InferenceConfig;
   private searchConfig: WebSearchConfig;
   private profile: UserProfile;
@@ -1399,6 +1439,7 @@ export class Store {
       agentDir,
       extensionsDir: path.join(agentDir, "extensions"),
       skillsDir: path.join(agentDir, "skills"),
+      disabledSkillsDir: path.join(root, "disabled-skills"),
       sessionsDir: path.join(root, "sessions"),
       agentsMd: path.join(workspace, "AGENTS.md"),
       messagesFile: path.join(root, "messages.json"),
@@ -1417,7 +1458,7 @@ export class Store {
     fs.mkdirSync(paths.sessionsDir, { recursive: true });
     fs.mkdirSync(paths.workspace, { recursive: true });
 
-    const proxy = agent.runtime === "docker" ? this.getDockerInferenceProxy?.() : null;
+    const proxy = agent.runtime === "docker" ? this.getDockerInferenceProxy?.(agent) : null;
     const baseUrl = proxy ? proxy.baseUrl : this.inference.baseUrl;
     const apiKey = proxy ? proxy.apiKey : this.inference.apiKey || "local-no-key";
 
@@ -1448,9 +1489,19 @@ export class Store {
     }
 
     // Always keep built-in extensions and skills up to date.
-    fs.writeFileSync(path.join(paths.extensionsDir, "bnk-bridge.ts"), renderBnkBridgeExtension(), "utf8");
+    const isNetworkIsolated = agent.runtime === "docker" && Boolean(agent.networkIsolated);
+    fs.writeFileSync(
+      path.join(paths.extensionsDir, "bnk-bridge.ts"),
+      renderBnkBridgeExtension({ networkIsolated: isNetworkIsolated }),
+      "utf8"
+    );
     syncDefaultExtensions(paths.extensionsDir, agent.disabledExtensions || []);
-    syncDefaultSkills(paths.skillsDir,path.join(this.dataDir,"shared-skills"));
+    syncDefaultSkills(
+      paths.skillsDir,
+      path.join(this.dataDir, "shared-skills"),
+      agent.disabledSkills || [],
+      paths.disabledSkillsDir
+    );
   }
 
   getUserProfile(): UserProfile {
@@ -1530,8 +1581,15 @@ export class Store {
     thinkingLevel?: ThinkingLevel;
     tools?: string;
     runtime?: AgentRuntimeMode;
+    networkIsolated?: boolean;
+    disabledSkills?: string[];
   }): AgentRecord {
     const now = new Date().toISOString();
+    const runtime = input.runtime || this.defaultRuntime;
+    const networkIsolated = runtime === "docker" && Boolean(input.networkIsolated);
+    const disabledSkills = Array.isArray(input.disabledSkills)
+      ? [...new Set(input.disabledSkills.map((s) => s.trim()).filter(isValidSkillName))]
+      : undefined;
     const agent: AgentRecord = {
       id: slugId("agent", input.name),
       name: input.name.trim(),
@@ -1544,7 +1602,9 @@ export class Store {
       model: input.model?.trim() || this.defaultQualifiedModel(),
       thinkingLevel: input.thinkingLevel || "off",
       tools: input.tools?.trim() || "read,bash,edit,write,grep,find,ls",
-      runtime: input.runtime || this.defaultRuntime,
+      runtime,
+      ...(networkIsolated ? { networkIsolated: true } : {}),
+      ...(disabledSkills && disabledSkills.length > 0 ? { disabledSkills } : {}),
       createdAt: now,
       updatedAt: now,
       lastActivityAt: now,
@@ -1569,6 +1629,8 @@ export class Store {
         | "thinkingLevel"
         | "tools"
         | "runtime"
+        | "networkIsolated"
+        | "disabledSkills"
         | "lastMessagePreview"
         | "lastActivityAt"
       >
@@ -1580,12 +1642,26 @@ export class Store {
       throw new Error("Agent name cannot be empty");
     }
     const prev = this.agents[idx];
+    const nextRuntime = patch.runtime ?? prev.runtime;
+    const nextNetworkIsolated =
+      nextRuntime === "docker"
+        ? patch.networkIsolated !== undefined
+          ? Boolean(patch.networkIsolated)
+          : Boolean(prev.networkIsolated)
+        : false;
+    const nextDisabledSkills =
+      patch.disabledSkills !== undefined
+        ? [...new Set(patch.disabledSkills.map((s) => s.trim()).filter(isValidSkillName))]
+        : prev.disabledSkills;
     const updated: AgentRecord = {
       ...prev,
       ...patch,
       name: patch.name !== undefined ? patch.name.trim() : prev.name,
       description: patch.description !== undefined ? patch.description.trim() : prev.description,
       tools: patch.tools !== undefined ? patch.tools.trim() : prev.tools,
+      runtime: nextRuntime,
+      networkIsolated: nextNetworkIsolated,
+      ...(nextDisabledSkills !== undefined ? { disabledSkills: nextDisabledSkills } : {}),
       updatedAt: new Date().toISOString(),
     };
     this.agents[idx] = updated;
@@ -1594,11 +1670,16 @@ export class Store {
       patch.name !== undefined ||
       patch.description !== undefined ||
       patch.systemPrompt !== undefined ||
-      patch.runtime !== undefined
+      patch.runtime !== undefined ||
+      patch.networkIsolated !== undefined
     ) {
       this.syncAgentsMd(updated);
     }
-    if (patch.runtime !== undefined) {
+    if (
+      patch.runtime !== undefined ||
+      patch.networkIsolated !== undefined ||
+      patch.disabledSkills !== undefined
+    ) {
       this.syncAgentPiConfig(updated);
     }
     return updated;
@@ -2204,6 +2285,70 @@ export class Store {
     return updated;
   }
 
+  listAvailableSkills(): Array<{ name: string; description: string; source: "built-in" | "shared" }> {
+    return listCatalogSkills(path.join(this.dataDir, "shared-skills")).map((s) => ({
+      name: s.name,
+      description: s.description,
+      source: s.source,
+    }));
+  }
+
+  setSkillEnabled(agentId: string, skillName: string, enabled: boolean): AgentRecord | undefined {
+    const idx = this.agents.findIndex((a) => a.id === agentId);
+    if (idx === -1) return undefined;
+    const clean = skillName.trim();
+    if (!isValidSkillName(clean)) {
+      throw new Error(`Invalid skill name: ${skillName}`);
+    }
+    const paths = this.getAgentPaths(agentId);
+    const catalog = listCatalogSkills(path.join(this.dataDir, "shared-skills"));
+    const isCatalog = catalog.some((c) => c.name === clean);
+    const activeDir = path.join(paths.skillsDir, clean);
+    const disabledDir = paths.disabledSkillsDir;
+    const stashedDir = path.join(disabledDir, clean);
+
+    if (!isCatalog && !fs.existsSync(activeDir) && !fs.existsSync(stashedDir)) {
+      throw new Error(`Unknown skill: ${clean}`);
+    }
+
+    const cur = new Set(this.agents[idx].disabledSkills || []);
+    if (enabled) {
+      cur.delete(clean);
+      if (!isCatalog && !fs.existsSync(activeDir) && fs.existsSync(stashedDir)) {
+        if (fs.lstatSync(stashedDir).isSymbolicLink()) {
+          throw new Error(`Refusing to restore symlinked skill: ${clean}`);
+        }
+        fs.mkdirSync(paths.skillsDir, { recursive: true });
+        fs.renameSync(stashedDir, activeDir);
+      }
+    } else {
+      cur.add(clean);
+      if (!isCatalog && fs.existsSync(activeDir)) {
+        if (fs.lstatSync(activeDir).isSymbolicLink()) {
+          throw new Error(`Refusing to disable symlinked skill: ${clean}`);
+        }
+        fs.mkdirSync(disabledDir, { recursive: true });
+        if (fs.existsSync(stashedDir)) {
+          if (fs.lstatSync(stashedDir).isSymbolicLink()) {
+            throw new Error(`Refusing to overwrite symlinked stashed skill: ${clean}`);
+          }
+          fs.rmSync(stashedDir, { recursive: true, force: true });
+        }
+        fs.renameSync(activeDir, stashedDir);
+      }
+    }
+
+    const updated: AgentRecord = {
+      ...this.agents[idx],
+      disabledSkills: [...cur],
+      updatedAt: new Date().toISOString(),
+    };
+    this.agents[idx] = updated;
+    this.saveAgents();
+    this.syncAgentPiConfig(updated);
+    return updated;
+  }
+
   listAgentPackages(agentId: string): string[] {
     const paths = this.getAgentPaths(agentId);
     const settingsPath = path.join(paths.agentDir, "settings.json");
@@ -2232,6 +2377,7 @@ export class Store {
     }>;
     packages: string[];
     skills: string[];
+    skillDetails: AgentSkillInfo[];
     files: string[];
     memory: string;
     brainStats: BrainStats;
@@ -2262,9 +2408,58 @@ export class Store {
       enabled: !disabled.has(e.id) && !disabled.has(e.fileName),
     }));
     const packages = this.listAgentPackages(agentId);
+    const disabledSkillSet = new Set(agent?.disabledSkills || []);
     const skills = fs.existsSync(paths.skillsDir)
       ? fs.readdirSync(paths.skillsDir).filter((s) => !s.startsWith("."))
       : [];
+    const catalogSkills = listCatalogSkills(path.join(this.dataDir, "shared-skills"));
+    const catalogMap = new Map(catalogSkills.map((s) => [s.name, s]));
+    const skillDetails: AgentSkillInfo[] = [];
+    const seenSkills = new Set<string>();
+    const readSkillDesc = (dir: string, fallback = ""): string => {
+      try {
+        const md = path.join(dir, "SKILL.md");
+        if (fs.existsSync(md) && fs.lstatSync(md).isFile()) {
+          return extractSkillDescription(fs.readFileSync(md, "utf8")) || fallback;
+        }
+      } catch {
+        // ignore
+      }
+      return fallback;
+    };
+    for (const c of catalogSkills) {
+      seenSkills.add(c.name);
+      const enabled = !disabledSkillSet.has(c.name) && skills.includes(c.name);
+      skillDetails.push({
+        name: c.name,
+        description: enabled ? readSkillDesc(path.join(paths.skillsDir, c.name), c.description) : c.description,
+        source: c.source,
+        enabled,
+      });
+    }
+    for (const s of skills) {
+      if (seenSkills.has(s) || catalogMap.has(s)) continue;
+      seenSkills.add(s);
+      skillDetails.push({
+        name: s,
+        description: readSkillDesc(path.join(paths.skillsDir, s)),
+        source: "custom",
+        enabled: true,
+      });
+    }
+    const disabledCustomDir = paths.disabledSkillsDir;
+    if (fs.existsSync(disabledCustomDir)) {
+      for (const s of fs.readdirSync(disabledCustomDir)) {
+        if (s.startsWith(".") || seenSkills.has(s)) continue;
+        seenSkills.add(s);
+        skillDetails.push({
+          name: s,
+          description: readSkillDesc(path.join(disabledCustomDir, s)),
+          source: "custom",
+          enabled: false,
+        });
+      }
+    }
     const files = fs.existsSync(paths.workspace)
       ? fs.readdirSync(paths.workspace).filter((f) => !f.startsWith("."))
       : [];
@@ -2280,6 +2475,7 @@ export class Store {
       builtInExtensions,
       packages,
       skills,
+      skillDetails,
       files,
       memory,
       brainStats,

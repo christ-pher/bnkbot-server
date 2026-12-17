@@ -729,9 +729,25 @@ Distinguish normal failure from real breakage:
   },
 ];
 
-export function syncDefaultSkills(skillsDir: string, sharedDir?: string): void {
-  fs.mkdirSync(skillsDir, { recursive: true });
-  const catalog = [...DEFAULT_BNK_SKILLS];
+export interface CatalogSkill {
+  name: string;
+  description: string;
+  source: "built-in" | "shared";
+  content: string;
+}
+
+export function extractSkillDescription(content: string): string {
+  const m = content.match(/^---\r?\n[\s\S]*?^description:\s*(.+)$/m);
+  return m ? m[1].trim().replace(/^["']|["']$/g, "") : "";
+}
+
+export function listCatalogSkills(sharedDir?: string): CatalogSkill[] {
+  const catalog: CatalogSkill[] = DEFAULT_BNK_SKILLS.map((s) => ({
+    name: s.name,
+    description: extractSkillDescription(s.content),
+    source: "built-in",
+    content: s.content,
+  }));
   if (sharedDir && fs.existsSync(sharedDir)) {
     for (const entry of fs.readdirSync(sharedDir, { withFileTypes: true })) {
       if (!entry.isFile() || !/^shared-[a-z0-9-]+\.md$/.test(entry.name)) continue;
@@ -743,9 +759,27 @@ export function syncDefaultSkills(skillsDir: string, sharedDir?: string): void {
         !content.includes("\n---\n")
       )
         throw Error("Invalid shared skill " + name);
-      catalog.push({ name, content });
+      catalog.push({
+        name,
+        description: extractSkillDescription(content),
+        source: "shared",
+        content,
+      });
     }
   }
+  return catalog;
+}
+
+export function syncDefaultSkills(
+  skillsDir: string,
+  sharedDir?: string,
+  disabledSkills: string[] = [],
+  disabledStashDir?: string
+): void {
+  fs.mkdirSync(skillsDir, { recursive: true });
+  const catalog = listCatalogSkills(sharedDir);
+  const disabledSet = new Set(disabledSkills);
+  const disabledDir = disabledStashDir || path.join(skillsDir, ".disabled");
   const manifest = path.join(skillsDir, ".managed.json");
   const old: Record<string, string> = fs.existsSync(manifest)
     ? JSON.parse(fs.readFileSync(manifest, "utf8"))
@@ -770,6 +804,37 @@ export function syncDefaultSkills(skillsDir: string, sharedDir?: string): void {
   for (const { name, content } of catalog) {
     const dir = path.join(skillsDir, name),
       file = path.join(dir, "SKILL.md");
+    const stashedDir = path.join(disabledDir, name);
+
+    if (disabledSet.has(name)) {
+      if (fs.existsSync(dir)) {
+        if (fs.lstatSync(dir).isSymbolicLink()) throw Error("Unexpected skill symlink " + name);
+        if (fs.existsSync(file) && fs.lstatSync(file).isFile()) {
+          const previous = fs.readFileSync(file, "utf8");
+          const isUnmodifiedStock =
+            previous === content || digest(previous) === (old[name] ?? legacy[name]);
+          if (isUnmodifiedStock) {
+            fs.rmSync(dir, { recursive: true, force: true });
+          } else {
+            fs.mkdirSync(disabledDir, { recursive: true });
+            if (fs.existsSync(stashedDir)) {
+              if (fs.lstatSync(stashedDir).isSymbolicLink()) throw Error("Unexpected stashed skill symlink " + name);
+              fs.rmSync(stashedDir, { recursive: true, force: true });
+            }
+            fs.renameSync(dir, stashedDir);
+          }
+        } else {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      }
+      continue;
+    }
+
+    if (!fs.existsSync(dir) && fs.existsSync(stashedDir)) {
+      if (fs.lstatSync(stashedDir).isSymbolicLink()) throw Error("Unexpected stashed skill symlink " + name);
+      fs.renameSync(stashedDir, dir);
+    }
+
     fs.mkdirSync(dir, { recursive: true });
     if (fs.lstatSync(dir).isSymbolicLink()) throw Error("Unexpected skill symlink " + name);
     versions[name] = digest(content);
@@ -788,7 +853,7 @@ export function syncDefaultSkills(skillsDir: string, sharedDir?: string): void {
     fs.renameSync(tmp, file);
   }
   for (const name of Object.keys(old)) {
-    if (!/^shared-[a-z0-9-]+$/.test(name) || versions[name]) continue;
+    if (!/^shared-[a-z0-9-]+$/.test(name) || versions[name] || disabledSet.has(name)) continue;
     const dir = path.join(skillsDir, name),
       file = path.join(dir, "SKILL.md");
     if (!fs.existsSync(file) || !fs.lstatSync(dir).isDirectory() || !fs.lstatSync(file).isFile()) continue;

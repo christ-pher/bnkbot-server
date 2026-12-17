@@ -31,7 +31,16 @@ import {
   upsertWorkingState,
 } from "./brain.ts";
 import { matchesCron } from "./cron.ts";
-import { detectHostTimezone, getContainerResources, getContainerState, getDockerStatus, getGroupVolumeName, removeGroupVolume } from "./docker.ts";
+import {
+  detectHostTimezone,
+  getContainerResources,
+  getContainerState,
+  getDockerStatus,
+  getGroupVolumeName,
+  ISOLATED_LOOPBACK_PORT,
+  removeGroupVolume,
+  writeIsolatedSocketBridge,
+} from "./docker.ts";
 import { GroupRuntimeManager } from "./group-runtime.ts";
 import { PiRuntimeManager, resolvePiBinary } from "./pi-runtime.ts";
 import { Store } from "./store.ts";
@@ -373,10 +382,27 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   const defaultRuntime: AgentRuntimeMode =
     opts.defaultRuntime ?? (dockerInfo.available && dockerInfo.imageReady ? "docker" : "host");
 
+  const candidateSockDir = path.join(dataDir, "run");
+  const candidateSockPath = path.join(candidateSockDir, "bnk-internal.sock");
+  // Linux AF_UNIX sun_path max is 108 bytes; fall back to short /tmp dir if dataDir is deeply nested.
+  const internalSocketDir =
+    Buffer.byteLength(candidateSockPath) <= 95
+      ? candidateSockDir
+      : path.join(
+          os.tmpdir(),
+          `bnk-run-${crypto.createHash("sha256").update(dataDir).digest("hex").slice(0, 12)}`
+        );
+  const internalSocketPath = path.join(internalSocketDir, "bnk-internal.sock");
+
+  const getInternalUrl = (forDocker: boolean, networkIsolated?: boolean): string => {
+    if (forDocker && networkIsolated) return `http://127.0.0.1:${ISOLATED_LOOPBACK_PORT}`;
+    return forDocker ? `http://host.docker.internal:${actualPort}` : `http://127.0.0.1:${actualPort}`;
+  };
+
   const store = new Store(dataDir, {
     defaultRuntime,
-    getDockerInferenceProxy: () => ({
-      baseUrl: `http://host.docker.internal:${actualPort}/internal/v1`,
+    getDockerInferenceProxy: (agent) => ({
+      baseUrl: `${getInternalUrl(true, Boolean(agent.networkIsolated))}/internal/v1`,
       apiKey: proxySecret,
     }),
   });
@@ -572,10 +598,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     emit: broadcast,
     usage: (thread,tokens)=>track(()=>operations.usage(thread,tokens)),
     hasConnectedClients: () => clients.size > 0 || store.getPushTokens().length > 0,
-    getInternalUrl: (forDocker) =>
-      forDocker
-        ? `http://host.docker.internal:${actualPort}`
-        : `http://127.0.0.1:${actualPort}`,
+    getInternalUrl,
+    getInternalSocketDir: () => internalSocketDir,
     getAgentToken: mintAgentToken,
   });
 
@@ -583,10 +607,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     store,
     emit: broadcast,
     usage: (thread,tokens)=>track(()=>operations.usage(thread,tokens)),
-    getInternalUrl: (forDocker) =>
-      forDocker
-        ? `http://host.docker.internal:${actualPort}`
-        : `http://127.0.0.1:${actualPort}`,
+    getInternalUrl,
+    getInternalSocketDir: () => internalSocketDir,
     getAgentToken: mintAgentToken,
     waitAgentIdle: (aid) => runtime.waitForIdle(aid),
   });
@@ -894,7 +916,11 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
   const piVersion = getPiVersion();
 
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    opts?: { fromIsolatedSocket?: boolean }
+  ) => {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
         "access-control-allow-origin": "*",
@@ -1022,6 +1048,28 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         });
       }
       return;
+    }
+
+    if (opts?.fromIsolatedSocket) {
+      const isoAuth = resolveAuth(req, url);
+      if (!isoAuth.ok || isoAuth.role !== "agent") {
+        sendJson(res, 403, { error: "Isolated socket requires a scoped agent token." });
+        return;
+      }
+      if (!store.getAgent(isoAuth.agentId)?.networkIsolated) {
+        sendJson(res, 403, { error: "Agent is not configured for network isolation." });
+        return;
+      }
+      if (pathname === "/api/web/search") {
+        sendJson(res, 403, {
+          error: "Web search is disabled because full network isolation is enabled on this agent.",
+        });
+        return;
+      }
+      if (!isAllowedForAgent(isoAuth.agentId, method, pathname, url)) {
+        sendJson(res, 403, { error: "Forbidden for isolated agent socket." });
+        return;
+      }
     }
 
     if (pathname === "/api/health" && method === "GET") {
@@ -1187,6 +1235,15 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       }
 
       if (pathname === "/api/web/search" && method === "POST") {
+        if (
+          opts?.fromIsolatedSocket ||
+          (auth.role === "agent" && store.getAgent(auth.agentId)?.networkIsolated)
+        ) {
+          sendJson(res, 403, {
+            error: "Web search is disabled because full network isolation is enabled on this agent.",
+          });
+          return;
+        }
         const body = await readJsonBody(req);
         const query = typeof body.query === "string" ? body.query.trim() : "";
         if (!query) {
@@ -1322,6 +1379,11 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         return;
       }
 
+      if (pathname === "/api/skills" && method === "GET") {
+        sendJson(res, 200, { skills: store.listAvailableSkills() });
+        return;
+      }
+
       if (pathname === "/api/agents" && method === "POST") {
         const body = await readJsonBody(req);
         const name = typeof body.name === "string" ? body.name.trim() : "";
@@ -1331,6 +1393,14 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
         const requestedRuntime: AgentRuntimeMode | undefined =
           body.runtime === "docker" || body.runtime === "host" ? body.runtime : undefined;
+        const effectiveRuntime = requestedRuntime || store.defaultRuntime;
+        if (body.networkIsolated === true && effectiveRuntime !== "docker") {
+          sendJson(res, 400, { error: "Full network isolation requires Docker container runtime." });
+          return;
+        }
+        const disabledSkills = Array.isArray(body.disabledSkills)
+          ? body.disabledSkills.filter((s): s is string => typeof s === "string")
+          : undefined;
         const agent = store.createAgent({
           name,
           description: typeof body.description === "string" ? body.description : undefined,
@@ -1342,6 +1412,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             typeof body.thinkingLevel === "string" ? (body.thinkingLevel as ThinkingLevel) : undefined,
           tools: typeof body.tools === "string" ? body.tools : undefined,
           runtime: requestedRuntime,
+          networkIsolated: body.networkIsolated === true,
+          disabledSkills,
         });
         runtime.syncWakeHelpers(agent.id);
         broadcast({ type: "agent_updated", agent });
@@ -2193,8 +2265,17 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             return;
           }
           const prevRuntime = agent.runtime;
+          const prevNetworkIsolated = Boolean(agent.networkIsolated);
           const nextRuntime: AgentRuntimeMode | undefined =
             body.runtime === "docker" || body.runtime === "host" ? body.runtime : undefined;
+          const effectiveRuntime = nextRuntime ?? prevRuntime;
+          if (body.networkIsolated === true && effectiveRuntime !== "docker") {
+            sendJson(res, 400, { error: "Full network isolation requires Docker container runtime." });
+            return;
+          }
+          const nextDisabledSkills = Array.isArray(body.disabledSkills)
+            ? body.disabledSkills.filter((s): s is string => typeof s === "string")
+            : undefined;
           const updated = store.updateAgent(agentId, {
             ...(typeof body.name === "string" ? { name: body.name.trim() } : {}),
             ...(typeof body.description === "string" ? { description: body.description.trim() } : {}),
@@ -2207,17 +2288,27 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
               : {}),
             ...(typeof body.tools === "string" ? { tools: body.tools } : {}),
             ...(nextRuntime ? { runtime: nextRuntime } : {}),
+            ...(typeof body.networkIsolated === "boolean"
+              ? { networkIsolated: body.networkIsolated }
+              : {}),
+            ...(nextDisabledSkills !== undefined ? { disabledSkills: nextDisabledSkills } : {}),
           });
           if (updated) {
             const runtimeChanged = Boolean(nextRuntime && nextRuntime !== prevRuntime);
-            if (runtimeChanged) {
-              await runtime.stopAgent(agentId, prevRuntime === "docker");
+            const networkChanged = Boolean(updated.networkIsolated) !== prevNetworkIsolated;
+            if (runtimeChanged || networkChanged) {
+              await runtime.stopAgent(
+                agentId,
+                prevRuntime === "docker" || updated.runtime === "docker"
+              );
+              runtime.syncWakeHelpers(agentId);
             } else {
               const needsReload =
                 typeof body.name === "string" ||
                 typeof body.description === "string" ||
                 typeof body.systemPrompt === "string" ||
-                typeof body.tools === "string";
+                typeof body.tools === "string" ||
+                nextDisabledSkills !== undefined;
               if (needsReload) {
                 await runtime.reloadAgent(agentId, runtime.isStreaming(agentId));
               } else {
@@ -2449,6 +2540,25 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           if (updated) broadcast({ type: "agent_updated", agent: updated });
           sendJson(res, 200, {
             builtInExtensions: store.inspectAgentWorkspace(agentId).builtInExtensions,
+          });
+          return;
+        }
+
+        if (sub === "skills" && method === "PATCH") {
+          const body = await readJsonBody(req);
+          const skillName = typeof body.name === "string" ? body.name.trim() : "";
+          const enabled = typeof body.enabled === "boolean" ? body.enabled : undefined;
+          if (!skillName || enabled === undefined) {
+            sendJson(res, 400, { error: "name (string) and enabled (boolean) are required." });
+            return;
+          }
+          const updated = store.setSkillEnabled(agentId, skillName, enabled);
+          await runtime.reloadAgent(agentId, runtime.isStreaming(agentId));
+          if (updated) broadcast({ type: "agent_updated", agent: updated });
+          const ws = store.inspectAgentWorkspace(agentId);
+          sendJson(res, 200, {
+            skills: ws.skills,
+            skillDetails: ws.skillDetails,
           });
           return;
         }
@@ -3059,7 +3169,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       const message = err instanceof Error ? err.message : String(err);
       sendJson(res, 400, { error: message });
     }
-  });
+  };
+
+  const server = http.createServer((req, res) => void handleRequest(req, res));
+  const internalSocketServer = http.createServer(
+    (req, res) => void handleRequest(req, res, { fromIsolatedSocket: true })
+  );
+  let internalSocketListening = false;
 
   const wss = new WebSocketServer({ noServer: true });
 
@@ -3154,6 +3270,32 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         });
       });
 
+      // Listen on local Unix domain socket so `--network none` containers can still reach
+      // the auth-gated inference proxy & local control API without any network interface.
+      try {
+        fs.mkdirSync(internalSocketDir, { recursive: true, mode: 0o755 });
+        writeIsolatedSocketBridge(internalSocketDir);
+        if (fs.existsSync(internalSocketPath)) fs.unlinkSync(internalSocketPath);
+        await new Promise<void>((resolve, reject) => {
+          internalSocketServer.once("error", reject);
+          internalSocketServer.listen(internalSocketPath, () => {
+            internalSocketServer.off("error", reject);
+            internalSocketListening = true;
+            try {
+              fs.chmodSync(internalSocketPath, 0o666);
+            } catch {
+              // ignore on filesystems without POSIX chmod
+            }
+            resolve();
+          });
+        });
+      } catch (err) {
+        console.warn(
+          `[bnk-agentd] Could not bind internal Unix socket (${internalSocketPath}):`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+
       runtime.syncWakeHelpers();
       upgradeTimer=setInterval(()=>{
         if (!authToken || (!upgrades.automatic && !upgrades.hasPending()) || readUpdateStatus()?.running) return;
@@ -3211,6 +3353,15 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       groupRuntime.shutdownAll();
       await runtime.stopAll();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (internalSocketListening) {
+        internalSocketListening = false;
+        await new Promise<void>((resolve) => internalSocketServer.close(() => resolve()));
+      }
+      try {
+        if (fs.existsSync(internalSocketPath)) fs.unlinkSync(internalSocketPath);
+      } catch {
+        // ignore
+      }
       operations.db.close();
     },
   };

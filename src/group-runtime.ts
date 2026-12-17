@@ -96,7 +96,8 @@ export class GroupRuntimeManager {
   private readonly store: Store;
   private readonly usage?: (thread:string,tokens:number)=>void;
   private readonly emit: (event: ServerEvent) => void;
-  private readonly getInternalUrl: (forDocker: boolean) => string;
+  private readonly getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
+  private readonly getInternalSocketDir?: () => string;
   private readonly getAgentToken: (agentId: string) => string;
   private readonly waitAgentIdle?: (agentId: string) => Promise<void>;
 
@@ -104,7 +105,8 @@ export class GroupRuntimeManager {
     store: Store;
     usage?: (thread:string,tokens:number)=>void;
     emit: (event: ServerEvent) => void;
-    getInternalUrl: (forDocker: boolean) => string;
+    getInternalUrl: (forDocker: boolean, networkIsolated?: boolean) => string;
+    getInternalSocketDir?: () => string;
     getAgentToken: (agentId: string) => string;
     waitAgentIdle?: (agentId: string) => Promise<void>;
   }) {
@@ -112,6 +114,7 @@ export class GroupRuntimeManager {
     this.emit = opts.emit;
     this.usage = opts.usage;
     this.getInternalUrl = opts.getInternalUrl;
+    this.getInternalSocketDir = opts.getInternalSocketDir;
     this.getAgentToken = opts.getAgentToken;
     this.waitAgentIdle = opts.waitAgentIdle;
   }
@@ -461,12 +464,17 @@ export class GroupRuntimeManager {
     const browseSession = browserSession || "group-" + groupId.slice(0, 40);
 
     if (agent.runtime === "docker") {
+      const isolated = Boolean(agent.networkIsolated);
       const containerName = ensureContainerRunning(
         agent.id,
         paths,
         undefined,
         this.store.getAgentGroupIds(agent.id),
-        this.store.getUserProfile().timezone
+        this.store.getUserProfile().timezone,
+        {
+          networkIsolated: isolated,
+          internalSocketDir: isolated ? this.getInternalSocketDir?.() : undefined,
+        }
       );
       const dockerArgs = [
         "exec",
@@ -474,7 +482,7 @@ export class GroupRuntimeManager {
         "-w",
         `/groups/${groupId}`,
         "-e",
-        `BNK_INTERNAL_URL=${this.getInternalUrl(true)}`,
+        `BNK_INTERNAL_URL=${this.getInternalUrl(true, isolated)}`,
         "-e",
         `BNK_AGENT_ID=${agent.id}`,
         "-e",
@@ -483,6 +491,7 @@ export class GroupRuntimeManager {
         `BNK_GROUP_DIR=/groups/${groupId}`,
         "-e",
         "BNK_WORKSPACE_DIR=/workspace",
+        ...(isolated ? ["-e", "BNK_NETWORK_ISOLATED=1"] : []),
         "-e",
         "BNK_SERVER_TOKEN",
         "-e", `BNK_BROWSE_SESSION=${browseSession}`,
@@ -749,7 +758,12 @@ export class GroupRuntimeManager {
     if (
       agent.runtime === "docker" &&
       this.waitAgentIdle &&
-      containerNeedsRecreate(agent.id, this.store.getAgentGroupIds(agent.id), this.store.getUserProfile().timezone)
+      containerNeedsRecreate(
+        agent.id,
+        this.store.getAgentGroupIds(agent.id),
+        this.store.getUserProfile().timezone,
+        { networkIsolated: Boolean(agent.networkIsolated) }
+      )
     ) {
       await this.waitAgentIdle(agent.id).catch(() => {});
       if (run.aborted) return { replyText: "", toolsUsed: [] };
