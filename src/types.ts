@@ -38,6 +38,8 @@ export interface AgentRecord {
   runtime: AgentRuntimeMode;
   networkIsolated?: boolean;
   canOrchestrate?: boolean;
+  canManageAgents?: boolean;
+  createdByAgentId?: string;
   orchestrateExcludedAgentIds?: string[];
   disabledExtensions?: string[];
   disabledSkills?: string[];

@@ -322,3 +322,366 @@ test("multi-agent orchestration: delegation, exclusions, isolation, recursion bl
   app.store.deleteAgent(excludedBot.id);
   assert.ok(!(app.store.getAgent(master.id)?.orchestrateExcludedAgentIds || []).includes(excludedBot.id));
 });
+
+test("orchestrator agent creation & admin-confirmed deletion enforce Docker-only, non-orchestrator, isolation & approval", async (t) => {
+  const dataDir = tmpDir("bnk-orch-manage-");
+  const authToken = "admin-manage-secret";
+  const app = createBnkServer({
+    port: 0,
+    host: "127.0.0.1",
+    dataDir,
+    authToken,
+    defaultRuntime: "host",
+    enableCronLoop: false,
+    getIsolatedGateway: () => "172.30.0.1",
+  });
+  const { port } = await app.start();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const adminHeaders = {
+    authorization: `Bearer ${authToken}`,
+    "content-type": "application/json",
+  };
+
+  t.after(async () => {
+    await app.close();
+    for (const a of app.store.listAgents()) {
+      closeBrain(app.store.getAgentPaths(a.id).brainDb);
+    }
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const createAdminAgent = async (body: Record<string, unknown>) => {
+    const r = await fetch(`${baseUrl}/api/agents`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify(body),
+    });
+    assert.equal(r.status, 201, await r.clone().text());
+    return ((await r.json()) as { agent: { id: string; name: string } }).agent;
+  };
+
+  const master = await createAdminAgent({
+    name: "Director",
+    canOrchestrate: true,
+    canManageAgents: false,
+  });
+  const otherOrch = await createAdminAgent({
+    name: "OtherMaster",
+    runtime: "docker",
+    canOrchestrate: true,
+  });
+  const hostBot = await createAdminAgent({
+    name: "HostWorker",
+    runtime: "host",
+  });
+  const isoMaster = await createAdminAgent({
+    name: "IsoDirector",
+    runtime: "docker",
+    networkIsolated: true,
+    canOrchestrate: true,
+    canManageAgents: true,
+  });
+
+  const masterToken = readAgentToken(app.store.getAgentPaths(master.id).agentDir);
+  const isoMasterToken = readAgentToken(app.store.getAgentPaths(isoMaster.id).agentDir);
+  const masterHeaders = { authorization: `Bearer ${masterToken}`, "content-type": "application/json" };
+  const isoHeaders = { authorization: `Bearer ${isoMasterToken}`, "content-type": "application/json" };
+
+  // 1. Blocked until opt-in toggle canManageAgents is enabled
+  const blockedRes = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`, {
+    method: "POST",
+    headers: masterHeaders,
+    body: JSON.stringify({ action: "create", name: "Worker 1" }),
+  });
+  assert.equal(blockedRes.status, 403);
+
+  // Enable opt-in toggle via admin PATCH
+  const enableRes = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}`, {
+    method: "PATCH",
+    headers: adminHeaders,
+    body: JSON.stringify({ canManageAgents: true }),
+  });
+  assert.equal(enableRes.status, 200);
+  const bridgeSrc = fs.readFileSync(
+    path.join(app.store.getAgentPaths(master.id).extensionsDir, "bnk-bridge.ts"),
+    "utf8"
+  );
+  assert.ok(bridgeSrc.includes('name: "bnk_manage_agents"'));
+
+  // 2. Hard invariants on create: never host, never orchestrator, isolation inherited
+  const hostAttempt = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`, {
+    method: "POST",
+    headers: masterHeaders,
+    body: JSON.stringify({ action: "create", name: "HostHack", runtime: "host" }),
+  });
+  assert.equal(hostAttempt.status, 403);
+
+  const orchAttempt = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`, {
+    method: "POST",
+    headers: masterHeaders,
+    body: JSON.stringify({ action: "create", name: "OrchHack", canOrchestrate: true }),
+  });
+  assert.equal(orchAttempt.status, 403);
+
+  const isoEscapeCreate = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(isoMaster.id)}/orchestrate/manage`, {
+    method: "POST",
+    headers: isoHeaders,
+    body: JSON.stringify({ action: "create", name: "NetEscape", networkIsolated: false }),
+  });
+  assert.equal(isoEscapeCreate.status, 403);
+
+  const isoCreated = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(isoMaster.id)}/orchestrate/manage`, {
+    method: "POST",
+    headers: isoHeaders,
+    body: JSON.stringify({ action: "create", name: "IsoSpecialist" }),
+  });
+  assert.equal(isoCreated.status, 201);
+  const isoSpec = ((await isoCreated.json()) as {
+    agent: { runtime: string; networkIsolated?: boolean; canOrchestrate?: boolean };
+  }).agent;
+  assert.equal(isoSpec.runtime, "docker");
+  assert.equal(isoSpec.networkIsolated, true);
+  assert.ok(!isoSpec.canOrchestrate);
+
+  // 3. Successful Docker worker creation by Master
+  const createRes = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`, {
+    method: "POST",
+    headers: masterHeaders,
+    body: JSON.stringify({
+      action: "create",
+      name: "Log Analyst",
+      description: "Parses logs locally",
+      disabledSkills: ["bnk-browser"],
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const worker = ((await createRes.json()) as {
+    agent: {
+      id: string;
+      name: string;
+      runtime: string;
+      canOrchestrate?: boolean;
+      canManageAgents?: boolean;
+      createdByAgentId?: string;
+    };
+  }).agent;
+  assert.equal(worker.runtime, "docker");
+  assert.ok(!worker.canOrchestrate);
+  assert.ok(!worker.canManageAgents);
+  assert.equal(worker.createdByAgentId, master.id);
+
+  // 4. Delete guardrails: cannot delete other orchestrators or host agents
+  const delOrch = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`, {
+    method: "POST",
+    headers: masterHeaders,
+    body: JSON.stringify({ action: "delete", agentId: otherOrch.id }),
+  });
+  assert.equal(delOrch.status, 403);
+
+  const delHost = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`, {
+    method: "POST",
+    headers: masterHeaders,
+    body: JSON.stringify({ action: "delete", agentId: hostBot.id }),
+  });
+  assert.equal(delHost.status, 403);
+
+  // 5. Delete MUST be confirmed by admin via admin-only ui-response (agent cannot self-approve!)
+  const pendingDeclinePromise = fetch(
+    `${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`,
+    {
+      method: "POST",
+      headers: masterHeaders,
+      body: JSON.stringify({ action: "delete", agentId: worker.id, reason: "Finished log audit" }),
+    }
+  );
+  // Wait for server-issued confirm modal to appear in Master's pendingUi
+  let confirmReqId = "";
+  for (let i = 0; i < 40; i++) {
+    const infoRes = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}`, {
+      headers: adminHeaders,
+    });
+    const info = (await infoRes.json()) as { agent: { pendingUi?: Array<{ id: string; method: string }> } };
+    const found = info.agent.pendingUi?.find((u) => u.method === "confirm");
+    if (found) {
+      confirmReqId = found.id;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(confirmReqId, "expected server-issued confirm modal in pendingUi");
+
+  // Agent token MUST NOT be able to self-approve its own delete confirmation!
+  const selfApprove = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/ui-response`, {
+    method: "POST",
+    headers: masterHeaders,
+    body: JSON.stringify({ id: confirmReqId, confirmed: true }),
+  });
+  assert.equal(selfApprove.status, 403);
+
+  // Concurrent delete-modal flooding from the same orchestrator is blocked (409)
+  const worker2 = app.store.createAgent({ name: "Worker Two", runtime: "docker" });
+  const floodDelete = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`, {
+    method: "POST",
+    headers: masterHeaders,
+    body: JSON.stringify({ action: "delete", agentId: worker2.id, reason: "Second concurrent delete" }),
+  });
+  assert.equal(floodDelete.status, 409);
+
+  // Admin declines -> worker is NOT deleted
+  const declineResp = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/ui-response`, {
+    method: "POST",
+    headers: adminHeaders,
+    body: JSON.stringify({ id: confirmReqId, confirmed: false, cancelled: true }),
+  });
+  assert.equal(declineResp.status, 200);
+  const declineResult = (await (await pendingDeclinePromise).json()) as {
+    deleted: boolean;
+    cancelled: boolean;
+  };
+  assert.equal(declineResult.deleted, false);
+  assert.equal(declineResult.cancelled, true);
+  assert.ok(app.store.getAgent(worker.id), "worker must still exist when admin declines");
+
+  // TOCTOU guard: if target is promoted to orchestrator while confirm modal is open, confirming returns 403 and preserves it
+  const pendingToctouPromise = fetch(
+    `${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`,
+    {
+      method: "POST",
+      headers: masterHeaders,
+      body: JSON.stringify({ action: "delete", agentId: worker2.id, reason: "Race test" }),
+    }
+  );
+  let toctouReqId = "";
+  for (let i = 0; i < 40; i++) {
+    const infoRes = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}`, {
+      headers: adminHeaders,
+    });
+    const info = (await infoRes.json()) as { agent: { pendingUi?: Array<{ id: string; method: string }> } };
+    const found = info.agent.pendingUi?.find((u) => u.method === "confirm");
+    if (found) {
+      toctouReqId = found.id;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(toctouReqId, "expected TOCTOU confirm modal");
+  app.store.updateAgent(worker2.id, { canOrchestrate: true });
+  await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/ui-response`, {
+    method: "POST",
+    headers: adminHeaders,
+    body: JSON.stringify({ id: toctouReqId, confirmed: true }),
+  });
+  const toctouRes = await pendingToctouPromise;
+  assert.equal(toctouRes.status, 403);
+  assert.ok(app.store.getAgent(worker2.id), "promoted worker must NOT be deleted after TOCTOU");
+
+  // Now admin confirms -> worker IS deleted
+  const pendingApprovePromise = fetch(
+    `${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`,
+    {
+      method: "POST",
+      headers: masterHeaders,
+      body: JSON.stringify({ action: "delete", agentId: worker.id, reason: "Cleanup complete" }),
+    }
+  );
+  let approveReqId = "";
+  for (let i = 0; i < 40; i++) {
+    const infoRes = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}`, {
+      headers: adminHeaders,
+    });
+    const info = (await infoRes.json()) as { agent: { pendingUi?: Array<{ id: string; method: string }> } };
+    const found = info.agent.pendingUi?.find((u) => u.method === "confirm");
+    if (found) {
+      approveReqId = found.id;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(approveReqId, "expected second confirm modal");
+
+  const approveResp = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/ui-response`, {
+    method: "POST",
+    headers: adminHeaders,
+    body: JSON.stringify({ id: approveReqId, confirmed: true }),
+  });
+  assert.equal(approveResp.status, 200);
+  const approveResult = (await (await pendingApprovePromise).json()) as { deleted: boolean };
+  assert.equal(approveResult.deleted, true);
+  assert.equal(app.store.getAgent(worker.id), undefined, "worker must be deleted after admin confirmation");
+
+  // 6. Create rate limit: 5/hour total (already created 1 above -> 4 more succeed, 6th gets 429)
+  for (let i = 2; i <= 5; i++) {
+    const r = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`, {
+      method: "POST",
+      headers: masterHeaders,
+      body: JSON.stringify({ action: "create", name: `Worker ${i}` }),
+    });
+    assert.equal(r.status, 201);
+  }
+  const rateLimited = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/manage`, {
+    method: "POST",
+    headers: masterHeaders,
+    body: JSON.stringify({ action: "create", name: "Worker 6" }),
+  });
+  assert.equal(rateLimited.status, 429);
+
+  // 7. Disabling canOrchestrate automatically clears canManageAgents
+  const disableOrch = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}`, {
+    method: "PATCH",
+    headers: adminHeaders,
+    body: JSON.stringify({ canOrchestrate: false }),
+  });
+  assert.equal(disableOrch.status, 200);
+  assert.equal(app.store.getAgent(master.id)?.canManageAgents, false);
+});
+
+test("Docker-only mode rejects host runtime on POST and PATCH /api/agents", async (t) => {
+  const dataDir = tmpDir("bnk-docker-only-");
+  const authToken = "docker-only-secret";
+  const app = createBnkServer({
+    port: 0,
+    host: "127.0.0.1",
+    dataDir,
+    authToken,
+    defaultRuntime: "docker",
+    enableCronLoop: false,
+  });
+  const { port } = await app.start();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    await app.close();
+    for (const a of app.store.listAgents()) {
+      closeBrain(app.store.getAgentPaths(a.id).brainDb);
+    }
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const adminHeaders = {
+    authorization: `Bearer ${authToken}`,
+    "content-type": "application/json",
+  };
+
+  const createHost = await fetch(`${baseUrl}/api/agents`, {
+    method: "POST",
+    headers: adminHeaders,
+    body: JSON.stringify({ name: "Bad Host Bot", runtime: "host" }),
+  });
+  assert.equal(createHost.status, 400);
+
+  const createDocker = await fetch(`${baseUrl}/api/agents`, {
+    method: "POST",
+    headers: adminHeaders,
+    body: JSON.stringify({ name: "Good Docker Bot" }),
+  });
+  assert.equal(createDocker.status, 201);
+  const { agent } = (await createDocker.json()) as { agent: { id: string; runtime: string } };
+  assert.equal(agent.runtime, "docker");
+
+  const patchHost = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(agent.id)}`, {
+    method: "PATCH",
+    headers: adminHeaders,
+    body: JSON.stringify({ runtime: "host" }),
+  });
+  assert.equal(patchHost.status, 400);
+  assert.equal(app.store.getAgent(agent.id)?.runtime, "docker");
+});
+

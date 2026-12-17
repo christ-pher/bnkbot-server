@@ -51,6 +51,7 @@ import type {
   ImageAttachment,
   InferenceConfig,
   PendingCredentialRequest,
+  PendingUiRequest,
   ServerEvent,
   ThinkingLevel,
 } from "./types.ts";
@@ -425,9 +426,30 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
   const pendingGroupPush = new Map<string, { agentName: string; text: string }>();
   const activeDelegationCounts = new Map<string, number>();
   const orchestratedGroupCreations = new Map<string, number[]>();
+  const orchestratedAgentCreations = new Map<string, number[]>();
   const MAX_CONCURRENT_DELEGATIONS = 5;
   const MAX_GROUPS_PER_HOUR = 10;
+  const MAX_AGENTS_CREATED_PER_HOUR = 5;
+  const MAX_TOTAL_AGENTS = 25;
   const MAX_DELEGATE_MESSAGE_CHARS = 16_000;
+  const VALID_THINKING_LEVELS = new Set<ThinkingLevel>([
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+  ]);
+  const pendingServerUi = new Map<
+    string,
+    {
+      request: PendingUiRequest;
+      targetAgentId?: string;
+      timer: NodeJS.Timeout;
+      resolve: (outcome: { confirmed?: boolean; cancelled?: boolean; timedOut?: boolean }) => void;
+    }
+  >();
   const incPromptWaiter = (agentId: string) => {
     activePromptWaiters.set(agentId, (activePromptWaiters.get(agentId) || 0) + 1);
   };
@@ -615,6 +637,58 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     waitAgentIdle: (aid) => runtime.waitForIdle(aid),
   });
 
+  function getPendingUiForAgent(agentId: string): PendingUiRequest[] {
+    const serverReqs = [...pendingServerUi.values()]
+      .filter((p) => p.request.agentId === agentId)
+      .map((p) => p.request);
+    return [...runtime.getPendingUiRequests(agentId), ...serverReqs];
+  }
+
+  function respondUiForAgent(
+    agentId: string,
+    response: { id: string; value?: string; confirmed?: boolean; cancelled?: boolean }
+  ): boolean {
+    const serverEntry = pendingServerUi.get(response.id);
+    if (serverEntry && serverEntry.request.agentId === agentId) {
+      clearTimeout(serverEntry.timer);
+      pendingServerUi.delete(response.id);
+      broadcast({ type: "extension_ui_resolved", agentId, requestId: response.id });
+      const expired = Date.now() >= (serverEntry.request.expiresAt ?? Infinity);
+      serverEntry.resolve(
+        expired
+          ? { cancelled: true, timedOut: true }
+          : { confirmed: response.confirmed === true, cancelled: response.cancelled === true }
+      );
+      return !expired;
+    }
+    return runtime.respondUi(agentId, response);
+  }
+
+  async function deleteAgentFully(targetId: string): Promise<void> {
+    for (const [reqId, entry] of [...pendingServerUi.entries()]) {
+      if (entry.request.agentId === targetId || entry.targetAgentId === targetId) {
+        clearTimeout(entry.timer);
+        pendingServerUi.delete(reqId);
+        broadcast({ type: "extension_ui_resolved", agentId: entry.request.agentId, requestId: reqId });
+        entry.resolve({ cancelled: true });
+      }
+    }
+    const affectedGroupIds = store.getAgentGroupIds(targetId);
+    for (const gid of affectedGroupIds) {
+      if (groupRuntime.getStatus(gid).activeAgentId === targetId) {
+        groupRuntime.abort(gid);
+      }
+    }
+    await runtime.stopAgent(targetId, true);
+    upgrades.clearJob(targetId);
+    store.deleteAgent(targetId);
+    for (const gid of affectedGroupIds) {
+      const g = store.getGroup(gid);
+      if (g) broadcast({ type: "group_updated", group: g });
+    }
+    broadcast({ type: "agent_deleted", agentId: targetId });
+  }
+
   type AuthContext =
     | { ok: false }
     | { ok: true; role: "admin" }
@@ -673,7 +747,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           rest === "reload" ||
           rest === "files/send" ||
           rest === "orchestrate/delegate" ||
-          rest === "orchestrate/groups") &&
+          rest === "orchestrate/groups" ||
+          rest === "orchestrate/manage") &&
         method === "POST"
       ) {
         return true;
@@ -1106,7 +1181,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         const awaiting = new Set<string>();
         if(pathname==="/api/activity"){
           for(const pending of pendingCredRequests.values())awaiting.add(pending.request.agentId);
-          for(const agent of store.listAgents())if(runtime.getPendingUiRequests(agent.id).length)awaiting.add(agent.id);
+          for(const agent of store.listAgents())if(getPendingUiForAgent(agent.id).length)awaiting.add(agent.id);
         }
         const result=operations.query(url,store,awaiting);
         if(result) return sendJson(res,200,result);
@@ -1373,6 +1448,10 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
         const requestedRuntime: AgentRuntimeMode | undefined =
           body.runtime === "docker" || body.runtime === "host" ? body.runtime : undefined;
+        if (requestedRuntime === "host" && store.defaultRuntime === "docker") {
+          sendJson(res, 400, { error: "Host VM runtime is disabled; agents must run in Docker containers." });
+          return;
+        }
         const effectiveRuntime = requestedRuntime || store.defaultRuntime;
         if (body.networkIsolated === true && effectiveRuntime !== "docker") {
           sendJson(res, 400, { error: "Full network isolation requires Docker container runtime." });
@@ -1397,6 +1476,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           runtime: requestedRuntime,
           networkIsolated: body.networkIsolated === true,
           canOrchestrate: body.canOrchestrate === true,
+          canManageAgents: body.canOrchestrate === true && body.canManageAgents === true,
           orchestrateExcludedAgentIds,
           disabledSkills,
         });
@@ -2188,7 +2268,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       }
 
       const orchestrateMatch = pathname.match(
-        /^\/api\/agents\/([^/]+)\/orchestrate\/(agents|delegate|groups)$/
+        /^\/api\/agents\/([^/]+)\/orchestrate\/(agents|delegate|groups|manage)$/
       );
       if (orchestrateMatch) {
         const callerId = decodeURIComponent(orchestrateMatch[1]);
@@ -2639,6 +2719,228 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           sendJson(res, 400, { error: `Unknown group orchestration action: "${action}"` });
           return;
         }
+
+        if (op === "manage" && method === "POST") {
+          if (!caller.canManageAgents) {
+            sendJson(res, 403, {
+              error: "Agent creation/deletion is not enabled on this orchestrator.",
+            });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const action = typeof body.action === "string" ? body.action.trim() : "";
+
+          if (action === "create") {
+            const name =
+              typeof body.name === "string"
+                ? body.name.replace(/[\r\n]+/g, " ").trim().slice(0, 80)
+                : "";
+            if (!name) {
+              sendJson(res, 400, { error: "Agent name is required." });
+              return;
+            }
+            if (body.runtime !== undefined && body.runtime !== "docker") {
+              sendJson(res, 403, {
+                error: "Orchestrators can only create Docker container agents (never host agents).",
+              });
+              return;
+            }
+            if (body.canOrchestrate === true || body.canManageAgents === true) {
+              sendJson(res, 403, {
+                error: "Orchestrators can never create another orchestrator agent.",
+              });
+              return;
+            }
+            const callerIsolated = caller.runtime === "docker" && Boolean(caller.networkIsolated);
+            if (callerIsolated && body.networkIsolated === false) {
+              sendJson(res, 403, {
+                error: "A network-isolated orchestrator can only create network-isolated Docker agents.",
+              });
+              return;
+            }
+            if (store.listAgents().length >= MAX_TOTAL_AGENTS) {
+              sendJson(res, 429, {
+                error: `Maximum agent limit (${MAX_TOTAL_AGENTS}) reached. Ask the admin to remove unused agents first.`,
+              });
+              return;
+            }
+            const nowMs = Date.now();
+            const recent = (orchestratedAgentCreations.get(callerId) || []).filter(
+              (ts) => nowMs - ts < 3_600_000
+            );
+            if (recent.length >= MAX_AGENTS_CREATED_PER_HOUR) {
+              sendJson(res, 429, {
+                error: `Agent creation rate limit reached (${MAX_AGENTS_CREATED_PER_HOUR}/hour).`,
+              });
+              return;
+            }
+            const rawThinking = typeof body.thinkingLevel === "string" ? body.thinkingLevel.trim() : "";
+            const thinkingLevel: ThinkingLevel | undefined = rawThinking
+              ? VALID_THINKING_LEVELS.has(rawThinking as ThinkingLevel)
+                ? (rawThinking as ThinkingLevel)
+                : undefined
+              : undefined;
+            if (rawThinking && !thinkingLevel) {
+              sendJson(res, 400, { error: `Invalid thinkingLevel: "${rawThinking}".` });
+              return;
+            }
+            const requestedModel = typeof body.model === "string" ? body.model.trim() : "";
+            if (requestedModel) {
+              const cfg = store.getInferenceConfig();
+              const allowedModels = new Set(cfg.models.map((m) => `${cfg.provider}/${m.id}`));
+              allowedModels.add(`${cfg.provider}/${cfg.defaultModel}`);
+              if (!allowedModels.has(requestedModel)) {
+                sendJson(res, 400, { error: `Unknown or unconfigured model "${requestedModel}".` });
+                return;
+              }
+            }
+            const rawColor = typeof body.color === "string" ? body.color.trim() : "";
+            const color = /^#[0-9a-fA-F]{6}$/.test(rawColor) ? rawColor : undefined;
+            const disabledSkills = Array.isArray(body.disabledSkills)
+              ? body.disabledSkills.filter((s): s is string => typeof s === "string")
+              : undefined;
+
+            recent.push(nowMs);
+            orchestratedAgentCreations.set(callerId, recent);
+
+            // Hard-enforced invariants: Docker-only, never orchestrator, inherits isolation if caller is isolated.
+            const created = store.createAgent({
+              name,
+              description:
+                typeof body.description === "string" ? body.description.trim().slice(0, 240) : undefined,
+              systemPrompt:
+                typeof body.systemPrompt === "string" ? body.systemPrompt.trim().slice(0, 8000) : undefined,
+              color,
+              model: requestedModel || undefined,
+              thinkingLevel,
+              runtime: "docker",
+              networkIsolated: callerIsolated ? true : body.networkIsolated === true,
+              canOrchestrate: false,
+              canManageAgents: false,
+              createdByAgentId: caller.id,
+              disabledSkills,
+            });
+            runtime.syncWakeHelpers(created.id);
+            broadcast({ type: "agent_updated", agent: created });
+            sendJson(res, 201, { agent: created });
+            return;
+          }
+
+          if (action === "delete") {
+            const rawRef = typeof body.agentId === "string" ? body.agentId.trim() : "";
+            const r = resolveTarget(rawRef);
+            if (!r.agent) {
+              sendJson(res, r.status || 400, { error: r.error || "Invalid target agent." });
+              return;
+            }
+            const target = r.agent;
+            if (target.runtime !== "docker") {
+              sendJson(res, 403, { error: "Orchestrators cannot delete host-runtime agents." });
+              return;
+            }
+            if (target.canOrchestrate) {
+              sendJson(res, 403, { error: "Orchestrators cannot delete another orchestrator agent." });
+              return;
+            }
+            if (runtime.isRebuilding(target.id) || upgrades.active(target.id)) {
+              sendJson(res, 409, { error: "Target agent container is currently upgrading. Try again shortly." });
+              return;
+            }
+            if (
+              [...pendingServerUi.values()].some(
+                (p) => p.request.agentId === callerId || p.targetAgentId === target.id
+              )
+            ) {
+              sendJson(res, 409, {
+                error: "A delete confirmation is already waiting for the admin. Wait for it to resolve first.",
+              });
+              return;
+            }
+
+            const reason =
+              typeof body.reason === "string" && body.reason.trim()
+                ? body.reason.trim().slice(0, 300)
+                : "No reason provided.";
+            const timeoutSec = 120;
+            const request: PendingUiRequest = {
+              id: `del_${crypto.randomUUID()}`,
+              agentId: callerId,
+              method: "confirm",
+              title: `Delete agent "${target.name}"?`,
+              message: `@${caller.name} wants to permanently delete "${target.name}" (container, workspace, brain, and crons).\n\nReason: ${reason}`,
+              timeout: timeoutSec * 1000,
+              expiresAt: Date.now() + timeoutSec * 1000,
+            };
+
+            broadcast({ type: "extension_ui_request", agentId: callerId, request });
+
+            const outcome = await new Promise<{ confirmed?: boolean; cancelled?: boolean; timedOut?: boolean }>(
+              (resolve) => {
+                const timer = setTimeout(() => {
+                  if (!pendingServerUi.delete(request.id)) return;
+                  broadcast({ type: "extension_ui_resolved", agentId: callerId, requestId: request.id });
+                  resolve({ cancelled: true, timedOut: true });
+                }, timeoutSec * 1000);
+                timer.unref();
+                pendingServerUi.set(request.id, { request, targetAgentId: target.id, timer, resolve });
+                res.once("close", () => {
+                  if (!pendingServerUi.delete(request.id)) return;
+                  clearTimeout(timer);
+                  broadcast({ type: "extension_ui_resolved", agentId: callerId, requestId: request.id });
+                  resolve({ cancelled: true });
+                });
+              }
+            );
+
+            if (!outcome.confirmed) {
+              sendJson(res, 200, {
+                deleted: false,
+                cancelled: true,
+                timedOut: Boolean(outcome.timedOut),
+                agentId: target.id,
+                name: target.name,
+                reason: outcome.timedOut ? "Admin confirmation timed out." : "Admin declined deletion.",
+              });
+              return;
+            }
+
+            // Re-verify caller permissions and target eligibility after the admin confirmation window (TOCTOU guard).
+            const liveCaller = store.getAgent(callerId);
+            if (!liveCaller || !liveCaller.canOrchestrate || !liveCaller.canManageAgents) {
+              sendJson(res, 403, {
+                error: "Orchestrator agent-management permission was revoked before deletion completed.",
+              });
+              return;
+            }
+            const liveTarget = store.getAgent(target.id);
+            if (!liveTarget) {
+              sendJson(res, 200, { deleted: true, agentId: target.id, name: target.name });
+              return;
+            }
+            if (liveTarget.runtime !== "docker" || liveTarget.canOrchestrate) {
+              sendJson(res, 403, {
+                error: "Target agent is no longer an eligible Docker worker and cannot be deleted.",
+              });
+              return;
+            }
+            if (!store.getDelegateEligibleAgents(callerId).some((a) => a.id === liveTarget.id)) {
+              sendJson(res, 403, {
+                error: "Target agent is no longer eligible for this orchestrator.",
+              });
+              return;
+            }
+            if (runtime.isRebuilding(target.id) || upgrades.active(target.id)) {
+              sendJson(res, 409, { error: "Agent container started upgrading before deletion completed." });
+              return;
+            }
+            await deleteAgentFully(target.id);
+            sendJson(res, 200, { deleted: true, agentId: target.id, name: target.name });
+            return;
+          }
+
+          sendJson(res, 400, { error: `Unknown agent management action: "${action}"` });
+          return;
+        }
       }
 
       const agentMatch = pathname.match(/^\/api\/agents\/([^/]+)(?:\/([^/]+))?$/);
@@ -2691,7 +2993,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
               isStreaming: runtime.isStreaming(agentId),
               statusText: runtime.getStatusText(agentId),
               containerState: agent.runtime === "docker" ? getContainerState(agentId) : undefined,
-              pendingUi: runtime.getPendingUiRequests(agentId),
+              pendingUi: getPendingUiForAgent(agentId),
             },
           });
           return;
@@ -2706,8 +3008,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           const prevRuntime = agent.runtime;
           const prevNetworkIsolated = Boolean(agent.networkIsolated);
           const prevCanOrchestrate = Boolean(agent.canOrchestrate);
+          const prevCanManageAgents = Boolean(agent.canManageAgents);
           const nextRuntime: AgentRuntimeMode | undefined =
             body.runtime === "docker" || body.runtime === "host" ? body.runtime : undefined;
+          if (nextRuntime === "host" && store.defaultRuntime === "docker") {
+            sendJson(res, 400, { error: "Host VM runtime is disabled; agents must run in Docker containers." });
+            return;
+          }
           const effectiveRuntime = nextRuntime ?? prevRuntime;
           if (body.networkIsolated === true && effectiveRuntime !== "docker") {
             sendJson(res, 400, { error: "Full network isolation requires Docker container runtime." });
@@ -2737,6 +3044,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             ...(typeof body.canOrchestrate === "boolean"
               ? { canOrchestrate: body.canOrchestrate }
               : {}),
+            ...(typeof body.canManageAgents === "boolean"
+              ? { canManageAgents: body.canManageAgents }
+              : {}),
             ...(nextExcludedAgents !== undefined
               ? { orchestrateExcludedAgentIds: nextExcludedAgents }
               : {}),
@@ -2745,7 +3055,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           if (updated) {
             const runtimeChanged = Boolean(nextRuntime && nextRuntime !== prevRuntime);
             const networkChanged = Boolean(updated.networkIsolated) !== prevNetworkIsolated;
-            const orchestrateChanged = Boolean(updated.canOrchestrate) !== prevCanOrchestrate;
+            const orchestrateChanged =
+              Boolean(updated.canOrchestrate) !== prevCanOrchestrate ||
+              Boolean(updated.canManageAgents) !== prevCanManageAgents;
             if (runtimeChanged) {
               await runtime.stopAgent(agentId, prevRuntime === "docker");
               runtime.syncWakeHelpers(agentId);
@@ -2802,20 +3114,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             sendJson(res, 409, { error: "Agent container is currently upgrading. Wait for it to finish." });
             return;
           }
-          const affectedGroupIds = store.getAgentGroupIds(agentId);
-          for (const gid of affectedGroupIds) {
-            if (groupRuntime.getStatus(gid).activeAgentId === agentId) {
-              groupRuntime.abort(gid);
-            }
-          }
-          await runtime.stopAgent(agentId, true);
-          upgrades.clearJob(agentId);
-          store.deleteAgent(agentId);
-          for (const gid of affectedGroupIds) {
-            const g = store.getGroup(gid);
-            if (g) broadcast({ type: "group_updated", group: g });
-          }
-          broadcast({ type: "agent_deleted", agentId });
+          await deleteAgentFully(agentId);
           sendJson(res, 200, { deleted: true });
           return;
         }
@@ -2827,7 +3126,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           sendJson(res, 200, {
             ...messagePage(store.getMessages(agentId), url.searchParams),
             isStreaming: runtime.isStreaming(agentId),
-            pendingUi: runtime.getPendingUiRequests(agentId),
+            pendingUi: getPendingUiForAgent(agentId),
             pendingCredentials,
             context: runtime.getContextStats(agentId),
           });
@@ -2908,7 +3207,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         if (sub === "ui-response" && method === "POST") {
           const body = await readJsonBody(req);
           const id = typeof body.id === "string" ? body.id : "";
-          const ok = runtime.respondUi(agentId, {
+          const ok = respondUiForAgent(agentId, {
             id,
             value: typeof body.value === "string" ? body.value : undefined,
             confirmed: typeof body.confirmed === "boolean" ? body.confirmed : undefined,
@@ -3653,7 +3952,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     // Replay any in-flight UI or credential prompts so a phone waking from a push notification
     // immediately sees the prompt on reconnect.
     for (const agent of store.listAgents()) {
-      for (const req of runtime.getPendingUiRequests(agent.id)) {
+      for (const req of getPendingUiForAgent(agent.id)) {
         if (ws.readyState === ws.OPEN) {
           ws.send(JSON.stringify({ type: "extension_ui_request", agentId: agent.id, request: req }));
         }
@@ -3670,7 +3969,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         if (msg.type === "ping") {
           ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
         } else if (msg.type === "ui_response" && typeof msg.agentId === "string" && typeof msg.id === "string") {
-          runtime.respondUi(msg.agentId, {
+          respondUiForAgent(msg.agentId, {
             id: msg.id,
             value: typeof msg.value === "string" ? msg.value : undefined,
             confirmed: typeof msg.confirmed === "boolean" ? msg.confirmed : undefined,
@@ -3738,7 +4037,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             if (readUpdateStatus()?.running) return "VM maintenance is running.";
             if (runtime.isRebuilding(id)) return "Container is currently rebuilding.";
             if (activePromptWaiters.has(id)) return "A scheduled task or wake prompt is running.";
-            if (runtime.getPendingUiRequests(id).length ||
+            if (getPendingUiForAgent(id).length ||
+                [...pendingServerUi.values()].some(p => p.targetAgentId === id) ||
                 [...pendingCredRequests.values()].some(p => p.request.agentId === id)) return "Agent is waiting for input.";
             if (runtime.getContextStats(id)?.compacting) return "Agent is compacting its context.";
             if (runtime.isStreaming(id)) return "Agent is responding.";
@@ -3772,6 +4072,11 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         waiter.resolve({ cancelled: true });
       }
       pendingCredRequests.clear();
+      for (const waiter of pendingServerUi.values()) {
+        clearTimeout(waiter.timer);
+        waiter.resolve({ cancelled: true });
+      }
+      pendingServerUi.clear();
       if (cronTimer) {
         clearInterval(cronTimer);
         cronTimer = null;

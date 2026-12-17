@@ -154,9 +154,14 @@ function mimeTypeForExtension(ext: string): string {
   }
 }
 
-function renderBnkBridgeExtension(opts: { networkIsolated?: boolean; canOrchestrate?: boolean } = {}): string {
+function renderBnkBridgeExtension(opts: {
+  networkIsolated?: boolean;
+  canOrchestrate?: boolean;
+  canManageAgents?: boolean;
+} = {}): string {
   const networkIsolated = Boolean(opts.networkIsolated);
   const canOrchestrate = Boolean(opts.canOrchestrate);
+  const canManageAgents = canOrchestrate && Boolean(opts.canManageAgents);
   const isolationHook = networkIsolated
     ? `
   pi.on("before_agent_start", async (event) => {
@@ -180,6 +185,11 @@ function renderBnkBridgeExtension(opts: { networkIsolated?: boolean; canOrchestr
       "- Use \`bnk_list_agents\` first to discover available bots, their roles, isolation status, and availability.",
       "- Use \`bnk_delegate\` to assign a focused task directly to one bot (or fan out to several bots in parallel via \`tasks\`) and receive their replies directly without opening a group chat.",
       "- Use \`bnk_orchestrate_group\` to create or message a persistent Group Chat when multiple bots need to collaborate together or share files in \`/groups/<id>\` (mention them with \`@Name\`).",
+      ...(canManageAgents
+        ? [
+            "- Use \`bnk_manage_agents\` to create new Docker-only specialist worker bots (never orchestrators) or request admin-confirmed deletion of a worker bot.",
+          ]
+        : []),
       "- Synthesize delegated results clearly in your final reply to the user.",
     ].join("\\n");
     return { systemPrompt: \`\${event.systemPrompt}\\n\\n\${notice}\` };
@@ -322,7 +332,54 @@ function renderBnkBridgeExtension(opts: { networkIsolated?: boolean; canOrchestr
       };
     },
   });
+` +
+      (canManageAgents
+        ? `
+  pi.registerTool({
+    name: "bnk_manage_agents",
+    label: "Create or Delete Worker Agent",
+    description:
+      "Create a new Docker-only specialist worker agent (never an orchestrator), or request admin-confirmed deletion of an eligible Docker worker agent. Deleting always prompts the human admin on their phone for explicit confirmation.",
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal("create"), Type.Literal("delete")]),
+      name: Type.Optional(Type.String({ description: "Agent name for create (e.g. 'Log Analyst')" })),
+      description: Type.Optional(Type.String({ description: "Short tagline/role for create" })),
+      systemPrompt: Type.Optional(Type.String({ description: "Role, goals & instructions for create" })),
+      color: Type.Optional(Type.String({ description: "Optional hex color (e.g. '#34C759')" })),
+      model: Type.Optional(Type.String({ description: "Optional qualified model id" })),
+      thinkingLevel: Type.Optional(
+        Type.Union([
+          Type.Literal("off"),
+          Type.Literal("minimal"),
+          Type.Literal("low"),
+          Type.Literal("medium"),
+          Type.Literal("high"),
+          Type.Literal("xhigh"),
+          Type.Literal("max"),
+        ])
+      ),
+      networkIsolated: Type.Optional(
+        Type.Boolean({ description: "Create the worker with full network isolation (forced true if you are isolated)" })
+      ),
+      disabledSkills: Type.Optional(
+        Type.Array(Type.String(), { description: "Optional list of built-in skill names to disable on the new worker" })
+      ),
+      agentId: Type.Optional(Type.String({ description: "Target agent ID (or exact name) for delete" })),
+      reason: Type.Optional(Type.String({ description: "Clear explanation shown to the admin in the delete confirmation modal" })),
+    }),
+    async execute(_id, params) {
+      const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/orchestrate/manage\`, {
+        method: "POST",
+        body: JSON.stringify(params),
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+        details: data,
+      };
+    },
+  });
 `
+        : "")
     : "";
   const webSearchTool = networkIsolated
     ? ""
@@ -1176,7 +1233,7 @@ function renderAgentsMd(agent: AgentRecord, paths: AgentPaths, profile: UserProf
     ? `- **Network Isolation (Active):** All outbound internet, LAN, DNS, and \`bnk_web_search\` access is blocked at the container level. Do not attempt to browse external URLs, call remote APIs, or install remote packages — work strictly offline with local files and tools, and tell the user clearly if a task requires network access.`
     : `- **Web Search (\`bnk_web_search\`) & Live Stealth Browser (\`bnk_browser\`):** Use \`bnk_web_search\` first for fast lookups and finding URLs; then use the first-class \`bnk_browser\` tool to read pages, inspect forms (\`forms\`), fill multiple fields live in one turn (\`batch\`), handle custom dropdowns (\`select\`), and visually inspect pages (\`look\`) without writing throwaway scripts (see \`bnk-web-search\` and \`bnk-browser\` skills).`;
   const orchestratorLine = agent.canOrchestrate
-    ? `\n- **Multi-Agent Orchestration:** You can coordinate other agents using \`bnk_list_agents\`, direct delegation (\`bnk_delegate\`), and persistent multi-bot group chats (\`bnk_orchestrate_group\`).`
+    ? `\n- **Multi-Agent Orchestration:** You can coordinate other agents using \`bnk_list_agents\`, direct delegation (\`bnk_delegate\`), and persistent multi-bot group chats (\`bnk_orchestrate_group\`)${agent.canManageAgents ? `, plus create Docker-only worker agents or request admin-confirmed deletion via \`bnk_manage_agents\`` : ""}.`
     : "";
   const userSection = renderUserProfileSection(profile);
 
@@ -1652,6 +1709,7 @@ export class Store {
       renderBnkBridgeExtension({
         networkIsolated: isNetworkIsolated,
         canOrchestrate: Boolean(agent.canOrchestrate),
+        canManageAgents: Boolean(agent.canOrchestrate && agent.canManageAgents),
       }),
       "utf8"
     );
@@ -1757,6 +1815,8 @@ export class Store {
     runtime?: AgentRuntimeMode;
     networkIsolated?: boolean;
     canOrchestrate?: boolean;
+    canManageAgents?: boolean;
+    createdByAgentId?: string;
     orchestrateExcludedAgentIds?: string[];
     disabledSkills?: string[];
   }): AgentRecord {
@@ -1764,6 +1824,7 @@ export class Store {
     const runtime = input.runtime || this.defaultRuntime;
     const networkIsolated = runtime === "docker" && Boolean(input.networkIsolated);
     const canOrchestrate = Boolean(input.canOrchestrate);
+    const canManageAgents = canOrchestrate && Boolean(input.canManageAgents);
     const excludedIds = Array.isArray(input.orchestrateExcludedAgentIds)
       ? [...new Set(input.orchestrateExcludedAgentIds.map((s) => s.trim()).filter(Boolean))]
       : undefined;
@@ -1785,6 +1846,8 @@ export class Store {
       runtime,
       ...(networkIsolated ? { networkIsolated: true } : {}),
       ...(canOrchestrate ? { canOrchestrate: true } : {}),
+      ...(canManageAgents ? { canManageAgents: true } : {}),
+      ...(input.createdByAgentId ? { createdByAgentId: input.createdByAgentId } : {}),
       ...(excludedIds && excludedIds.length > 0 ? { orchestrateExcludedAgentIds: excludedIds } : {}),
       ...(disabledSkills && disabledSkills.length > 0 ? { disabledSkills } : {}),
       createdAt: now,
@@ -1813,6 +1876,7 @@ export class Store {
         | "runtime"
         | "networkIsolated"
         | "canOrchestrate"
+        | "canManageAgents"
         | "orchestrateExcludedAgentIds"
         | "disabledSkills"
         | "lastMessagePreview"
@@ -1835,6 +1899,11 @@ export class Store {
         : false;
     const nextCanOrchestrate =
       patch.canOrchestrate !== undefined ? Boolean(patch.canOrchestrate) : Boolean(prev.canOrchestrate);
+    const nextCanManageAgents = nextCanOrchestrate
+      ? patch.canManageAgents !== undefined
+        ? Boolean(patch.canManageAgents)
+        : Boolean(prev.canManageAgents)
+      : false;
     const nextExcludedIds =
       patch.orchestrateExcludedAgentIds !== undefined
         ? [
@@ -1858,6 +1927,7 @@ export class Store {
       runtime: nextRuntime,
       networkIsolated: nextNetworkIsolated,
       canOrchestrate: nextCanOrchestrate,
+      canManageAgents: nextCanManageAgents,
       ...(nextExcludedIds !== undefined ? { orchestrateExcludedAgentIds: nextExcludedIds } : {}),
       ...(nextDisabledSkills !== undefined ? { disabledSkills: nextDisabledSkills } : {}),
       updatedAt: new Date().toISOString(),
@@ -1870,7 +1940,8 @@ export class Store {
       patch.systemPrompt !== undefined ||
       patch.runtime !== undefined ||
       patch.networkIsolated !== undefined ||
-      patch.canOrchestrate !== undefined
+      patch.canOrchestrate !== undefined ||
+      patch.canManageAgents !== undefined
     ) {
       this.syncAgentsMd(updated);
     }
@@ -1878,6 +1949,7 @@ export class Store {
       patch.runtime !== undefined ||
       patch.networkIsolated !== undefined ||
       patch.canOrchestrate !== undefined ||
+      patch.canManageAgents !== undefined ||
       patch.disabledSkills !== undefined
     ) {
       this.syncAgentPiConfig(updated);
