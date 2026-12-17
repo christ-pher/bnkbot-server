@@ -86,6 +86,8 @@ function extractToolText(result: unknown): string {
 interface ActiveGroupRun {
   groupId: string;
   aborted: boolean;
+  delegated?: boolean;
+  suppressPush?: boolean;
   activeAgentId?: string;
   activeAgentName?: string;
   proc: ChildProcessWithoutNullStreams | null;
@@ -124,6 +126,17 @@ export class GroupRuntimeManager {
       activeAgentId: run.activeAgentId,
       activeAgentName: run.activeAgentName,
     };
+  }
+
+  isAgentInDelegatedRun(agentId: string): boolean {
+    for (const run of this.runs.values()) {
+      if (run.delegated && run.activeAgentId === agentId) return true;
+    }
+    return false;
+  }
+
+  isGroupPushSuppressed(groupId: string): boolean {
+    return Boolean(this.runs.get(groupId)?.suppressPush);
   }
 
   abort(groupId: string): void {
@@ -195,6 +208,91 @@ export class GroupRuntimeManager {
 
     void this.runOrchestration(group, members, initialQueue, opts.images);
     return { userMessage, queuedAgentIds };
+  }
+
+  async sendFromAgent(
+    groupId: string,
+    fromAgent: AgentRecord,
+    opts: { message: string; wait?: boolean; timeoutMs?: number }
+  ): Promise<{
+    postedMessage: GroupMessage;
+    queuedAgentIds: string[];
+    replies: GroupMessage[];
+    timedOut: boolean;
+  }> {
+    const group = this.store.getGroup(groupId);
+    if (!group) throw new Error(`Group not found: ${groupId}`);
+
+    const members = group.memberIds
+      .map((id) => this.store.getAgent(id))
+      .filter((a): a is AgentRecord => Boolean(a));
+    const otherMembers = members.filter((m) => m.id !== fromAgent.id);
+    if (otherMembers.length === 0) {
+      throw new Error("This group has no other active agents to message.");
+    }
+
+    if (this.runs.has(groupId)) {
+      throw new Error("This group already has an active turn in progress. Try again shortly.");
+    }
+
+    const cleanMessage = opts.message.trim();
+    const postedMessage: GroupMessage = {
+      id: crypto.randomUUID(),
+      role: "assistant",
+      text: cleanMessage,
+      timestamp: Date.now(),
+      source: "delegate",
+      agentId: fromAgent.id,
+      agentName: fromAgent.name,
+      agentColor: fromAgent.color,
+    };
+    this.store.appendGroupMessage(groupId, postedMessage);
+    const whiteboard = this.store.getGroupWhiteboard(groupId);
+    const whiteboardHash = crypto.createHash("sha1").update(whiteboard).digest("hex").slice(0, 12);
+    this.store.setGroupAgentCursor(groupId, fromAgent.id, {
+      lastTimestamp: postedMessage.timestamp,
+      whiteboardHash,
+    });
+    this.emit({ type: "group_message_created", groupId, message: postedMessage });
+    const updatedGroup = this.store.getGroup(groupId);
+    if (updatedGroup) this.emit({ type: "group_updated", group: updatedGroup });
+
+    const mentioned = parseMentionedAgents(cleanMessage, otherMembers);
+    const initialQueue = mentioned.length > 0 ? mentioned : otherMembers;
+    const queuedAgentIds = initialQueue.map((a) => a.id);
+
+    const wait = opts.wait !== false;
+    const roundPromise = this.runOrchestration(group, members, initialQueue, undefined, {
+      delegated: true,
+      suppressPush: wait,
+    });
+
+    if (!wait) {
+      void roundPromise;
+      return { postedMessage, queuedAgentIds, replies: [], timedOut: false };
+    }
+
+    const timeoutMs = Math.max(15_000, Math.min(600_000, opts.timeoutMs ?? 240_000));
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        roundPromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    const replies = this.store
+      .getGroupMessages(groupId)
+      .filter((m) => m.timestamp > postedMessage.timestamp && m.id !== postedMessage.id);
+    return { postedMessage, queuedAgentIds, replies, timedOut };
   }
 
   private formatMessageLine(m: GroupMessage, userName: string): string {
@@ -319,11 +417,14 @@ export class GroupRuntimeManager {
     group: GroupRecord,
     members: AgentRecord[],
     initialQueue: AgentRecord[],
-    userImages?: ImageAttachment[]
+    userImages?: ImageAttachment[],
+    runOpts?: { delegated?: boolean; suppressPush?: boolean }
   ): Promise<void> {
     const run: ActiveGroupRun = {
       groupId: group.id,
       aborted: false,
+      delegated: runOpts?.delegated,
+      suppressPush: runOpts?.suppressPush,
       proc: null,
     };
     this.runs.set(group.id, run);

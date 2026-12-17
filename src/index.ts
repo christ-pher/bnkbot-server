@@ -423,6 +423,11 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
   const activePromptWaiters = new Map<string, number>();
   const pendingGroupPush = new Map<string, { agentName: string; text: string }>();
+  const activeDelegationCounts = new Map<string, number>();
+  const orchestratedGroupCreations = new Map<string, number[]>();
+  const MAX_CONCURRENT_DELEGATIONS = 5;
+  const MAX_GROUPS_PER_HOUR = 10;
+  const MAX_DELEGATE_MESSAGE_CHARS = 16_000;
   const incPromptWaiter = (agentId: string) => {
     activePromptWaiters.set(agentId, (activePromptWaiters.get(agentId) || 0) + 1);
   };
@@ -500,9 +505,11 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     }
     // Push once when a turn finishes: always for chat turns, and as a safety net for
     // long-running cron/task/wake turns whose promptAndWait waiter already timed out.
+    // Never push for delegated sub-runs (only the orchestrator's own final reply pushes).
     if (
       event.type === "run_settled" &&
       !event.aborted &&
+      event.source !== "delegate" &&
       event.finalText?.trim() &&
       (event.source === "chat" || !activePromptWaiters.has(event.agentId))
     ) {
@@ -518,6 +525,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       event.type === "group_message_created" &&
       event.message.role === "assistant" &&
       event.message.source !== "cron" &&
+      event.message.source !== "delegate" &&
+      !groupRuntime.isGroupPushSuppressed(event.groupId) &&
       event.message.agentId &&
       event.message.text.trim()
     ) {
@@ -646,7 +655,12 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       const targetId = decodeURIComponent(decodedAgentMatch[1]);
       const rest = decodedAgentMatch[2];
       if (targetId !== scopedAgentId) return false;
-      if ((rest === "credentials" || rest === "brain/state") && method === "GET") return true;
+      if (
+        (rest === "credentials" || rest === "brain/state" || rest === "orchestrate/agents") &&
+        method === "GET"
+      ) {
+        return true;
+      }
       if (
         (rest === "credentials/request" ||
           rest === "credentials/generate" ||
@@ -657,7 +671,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           rest === "notify" ||
           rest === "wake" ||
           rest === "reload" ||
-          rest === "files/send") &&
+          rest === "files/send" ||
+          rest === "orchestrate/delegate" ||
+          rest === "orchestrate/groups") &&
         method === "POST"
       ) {
         return true;
@@ -1365,6 +1381,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         const disabledSkills = Array.isArray(body.disabledSkills)
           ? body.disabledSkills.filter((s): s is string => typeof s === "string")
           : undefined;
+        const orchestrateExcludedAgentIds = Array.isArray(body.orchestrateExcludedAgentIds)
+          ? body.orchestrateExcludedAgentIds.filter((s): s is string => typeof s === "string")
+          : undefined;
         const agent = store.createAgent({
           name,
           description: typeof body.description === "string" ? body.description : undefined,
@@ -1377,6 +1396,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           tools: typeof body.tools === "string" ? body.tools : undefined,
           runtime: requestedRuntime,
           networkIsolated: body.networkIsolated === true,
+          canOrchestrate: body.canOrchestrate === true,
+          orchestrateExcludedAgentIds,
           disabledSkills,
         });
         runtime.syncWakeHelpers(agent.id);
@@ -2166,6 +2187,460 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         }
       }
 
+      const orchestrateMatch = pathname.match(
+        /^\/api\/agents\/([^/]+)\/orchestrate\/(agents|delegate|groups)$/
+      );
+      if (orchestrateMatch) {
+        const callerId = decodeURIComponent(orchestrateMatch[1]);
+        const op = orchestrateMatch[2];
+        const caller = store.getAgent(callerId);
+        if (!caller) {
+          sendJson(res, 404, { error: "Agent not found" });
+          return;
+        }
+        if (!caller.canOrchestrate) {
+          sendJson(res, 403, { error: "Orchestration is not enabled on this agent." });
+          return;
+        }
+        if (runtime.isInDelegatedTurn(callerId) || groupRuntime.isAgentInDelegatedRun(callerId)) {
+          sendJson(res, 403, {
+            error: "Recursive delegation is blocked: an agent fulfilling a delegated turn cannot orchestrate other agents.",
+          });
+          return;
+        }
+
+        const eligible = store.getDelegateEligibleAgents(callerId);
+        const eligibleById = new Map(eligible.map((a) => [a.id, a]));
+        const resolveTarget = (rawRef: string): { agent?: typeof eligible[number]; error?: string; status?: number } => {
+          const ref = rawRef.trim();
+          if (!ref) return { error: "Target agentId is required.", status: 400 };
+          if (ref === callerId || ref.replace(/^@/, "").toLowerCase() === caller.name.toLowerCase()) {
+            return { error: "An agent cannot delegate to itself.", status: 400 };
+          }
+          const byId = eligibleById.get(ref);
+          if (byId) return { agent: byId };
+          const cleanName = ref.replace(/^@/, "").toLowerCase();
+          const nameMatches = eligible.filter((a) => a.name.toLowerCase() === cleanName);
+          if (nameMatches.length === 1) return { agent: nameMatches[0] };
+          if (nameMatches.length > 1) {
+            return { error: `Ambiguous agent name "${ref}". Pass the exact agent id.`, status: 400 };
+          }
+          const existing = store
+            .listAgents()
+            .find((a) => a.id === ref || a.name.toLowerCase() === cleanName);
+          if (existing) {
+            if (
+              caller.runtime === "docker" &&
+              caller.networkIsolated &&
+              !(existing.runtime === "docker" && existing.networkIsolated)
+            ) {
+              return {
+                error: `Blocked: network-isolated agent "${caller.name}" cannot delegate to non-isolated agent "${existing.name}".`,
+                status: 403,
+              };
+            }
+            return {
+              error: `Agent "${existing.name}" is excluded from "${caller.name}"'s delegate list.`,
+              status: 403,
+            };
+          }
+          return { error: `Unknown target agent "${ref}".`, status: 404 };
+        };
+
+        if (op === "agents" && method === "GET") {
+          sendJson(res, 200, {
+            agents: eligible.map((a) => ({
+              id: a.id,
+              name: a.name,
+              description: a.description,
+              model: a.model,
+              runtime: a.runtime,
+              networkIsolated: Boolean(a.networkIsolated),
+              isStreaming: runtime.isStreaming(a.id),
+            })),
+          });
+          return;
+        }
+
+        if (op === "delegate" && method === "POST") {
+          const body = await readJsonBody(req);
+          const rawTasks: Array<{ agentId: string; message: string }> = Array.isArray(body.tasks)
+            ? body.tasks
+                .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object"))
+                .map((t) => ({
+                  agentId: typeof t.agentId === "string" ? t.agentId.trim() : "",
+                  message: typeof t.message === "string" ? t.message.trim() : "",
+                }))
+            : typeof body.agentId === "string" || typeof body.message === "string"
+            ? [
+                {
+                  agentId: typeof body.agentId === "string" ? body.agentId.trim() : "",
+                  message: typeof body.message === "string" ? body.message.trim() : "",
+                },
+              ]
+            : [];
+
+          if (rawTasks.length === 0) {
+            sendJson(res, 400, { error: "Provide agentId + message, or a non-empty tasks array." });
+            return;
+          }
+          if (rawTasks.length > MAX_CONCURRENT_DELEGATIONS) {
+            sendJson(res, 400, {
+              error: `At most ${MAX_CONCURRENT_DELEGATIONS} delegated tasks may be dispatched at once.`,
+            });
+            return;
+          }
+
+          const resolvedTasks: Array<{ target: typeof eligible[number]; message: string }> = [];
+          const seenTargets = new Set<string>();
+          for (const t of rawTasks) {
+            if (!t.message) {
+              sendJson(res, 400, { error: "Delegated task message cannot be empty." });
+              return;
+            }
+            if (t.message.length > MAX_DELEGATE_MESSAGE_CHARS) {
+              sendJson(res, 400, {
+                error: `Delegated message exceeds ${MAX_DELEGATE_MESSAGE_CHARS} characters.`,
+              });
+              return;
+            }
+            const r = resolveTarget(t.agentId);
+            if (!r.agent) {
+              sendJson(res, r.status || 400, { error: r.error || "Invalid target agent." });
+              return;
+            }
+            if (seenTargets.has(r.agent.id)) {
+              sendJson(res, 400, {
+                error: `Duplicate target agent "${r.agent.name}" in the same parallel delegation batch.`,
+              });
+              return;
+            }
+            seenTargets.add(r.agent.id);
+            resolvedTasks.push({ target: r.agent, message: t.message });
+          }
+
+          const inFlight = activeDelegationCounts.get(callerId) || 0;
+          if (inFlight + resolvedTasks.length > MAX_CONCURRENT_DELEGATIONS) {
+            sendJson(res, 429, {
+              error: `Too many concurrent delegations (${inFlight} already running; limit is ${MAX_CONCURRENT_DELEGATIONS}).`,
+            });
+            return;
+          }
+
+          const wait = body.wait !== false;
+          const timeoutSec =
+            typeof body.timeoutSeconds === "number" && Number.isFinite(body.timeoutSeconds)
+              ? Math.max(15, Math.min(600, Math.round(body.timeoutSeconds)))
+              : 180;
+          const timeoutMs = timeoutSec * 1000;
+          const fromAgent = { id: caller.id, name: caller.name, color: caller.color };
+
+          if (!wait) {
+            const results = resolvedTasks.map(({ target, message }) => {
+              activeDelegationCounts.set(callerId, (activeDelegationCounts.get(callerId) || 0) + 1);
+              incPromptWaiter(target.id);
+              void runtime
+                .promptAndWait(target.id, {
+                  message,
+                  source: "delegate",
+                  fromAgent,
+                  timeoutMs,
+                })
+                .catch(() => {})
+                .finally(() => {
+                  decPromptWaiter(target.id);
+                  const cur = (activeDelegationCounts.get(callerId) || 1) - 1;
+                  if (cur <= 0) activeDelegationCounts.delete(callerId);
+                  else activeDelegationCounts.set(callerId, cur);
+                });
+              return { agentId: target.id, agentName: target.name, status: "queued" };
+            });
+            sendJson(res, 202, { results });
+            return;
+          }
+
+          const results = await Promise.all(
+            resolvedTasks.map(async ({ target, message }) => {
+              activeDelegationCounts.set(callerId, (activeDelegationCounts.get(callerId) || 0) + 1);
+              incPromptWaiter(target.id);
+              try {
+                const reply = await runtime.promptAndWait(target.id, {
+                  message,
+                  source: "delegate",
+                  fromAgent,
+                  timeoutMs,
+                });
+                return { agentId: target.id, agentName: target.name, status: "ok", reply };
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                return {
+                  agentId: target.id,
+                  agentName: target.name,
+                  status: /timed out/i.test(msg) ? "timeout" : "error",
+                  error: msg,
+                };
+              } finally {
+                decPromptWaiter(target.id);
+                const cur = (activeDelegationCounts.get(callerId) || 1) - 1;
+                if (cur <= 0) activeDelegationCounts.delete(callerId);
+                else activeDelegationCounts.set(callerId, cur);
+              }
+            })
+          );
+          sendJson(res, 200, { results });
+          return;
+        }
+
+        if (op === "groups" && method === "POST") {
+          const body = await readJsonBody(req);
+          const action = typeof body.action === "string" ? body.action.trim() : "";
+
+          const isGroupAllowedForCaller = (
+            grp: ReturnType<typeof store.getGroup>
+          ): { ok: boolean; status?: number; error?: string } => {
+            if (!grp || !grp.memberIds.includes(callerId)) {
+              return { ok: false, status: 404, error: "Group not found or not accessible." };
+            }
+            for (const mid of grp.memberIds) {
+              if (mid === callerId) continue;
+              if (!eligibleById.has(mid)) {
+                return {
+                  ok: false,
+                  status: 403,
+                  error: `Group contains agent "${mid}" which is not eligible for "${caller.name}" to orchestrate.`,
+                };
+              }
+            }
+            return { ok: true };
+          };
+
+          if (action === "list") {
+            const groups = store
+              .listGroups()
+              .filter((g) => isGroupAllowedForCaller(g).ok)
+              .map((g) => ({
+                id: g.id,
+                name: g.name,
+                description: g.description,
+                memberIds: g.memberIds,
+                isRunning: groupRuntime.getStatus(g.id).isRunning,
+                lastMessagePreview: g.lastMessagePreview,
+                lastActivityAt: g.lastActivityAt,
+              }));
+            sendJson(res, 200, { groups });
+            return;
+          }
+
+          if (action === "create") {
+            const name = typeof body.name === "string" ? body.name.trim() : "";
+            if (!name) {
+              sendJson(res, 400, { error: "Group name is required." });
+              return;
+            }
+            const rawMembers = Array.isArray(body.memberIds)
+              ? body.memberIds.filter((s): s is string => typeof s === "string")
+              : [];
+            if (rawMembers.length === 0) {
+              sendJson(res, 400, { error: "At least one other memberId is required to create a group." });
+              return;
+            }
+
+            // Rate-limit group creation so a runaway loop can't spam the user's Groups tab.
+            const nowMs = Date.now();
+            const recent = (orchestratedGroupCreations.get(callerId) || []).filter(
+              (ts) => nowMs - ts < 3_600_000
+            );
+            if (recent.length >= MAX_GROUPS_PER_HOUR) {
+              sendJson(res, 429, {
+                error: `Group creation limit reached (${MAX_GROUPS_PER_HOUR}/hour). Reuse an existing group.`,
+              });
+              return;
+            }
+
+            const memberIdSet = new Set<string>([callerId]);
+            for (const ref of rawMembers) {
+              const r = resolveTarget(ref);
+              if (!r.agent) {
+                sendJson(res, r.status || 400, { error: r.error || "Invalid group member." });
+                return;
+              }
+              memberIdSet.add(r.agent.id);
+            }
+            if (memberIdSet.size < 2) {
+              sendJson(res, 400, { error: "Group must include at least one other eligible agent." });
+              return;
+            }
+            if (memberIdSet.size > 10) {
+              sendJson(res, 400, { error: "Orchestrated groups support at most 10 members." });
+              return;
+            }
+
+            const initialMsg = typeof body.message === "string" ? body.message.trim() : "";
+            if (initialMsg.length > MAX_DELEGATE_MESSAGE_CHARS) {
+              sendJson(res, 400, {
+                error: `Initial message exceeds ${MAX_DELEGATE_MESSAGE_CHARS} characters.`,
+              });
+              return;
+            }
+
+            recent.push(nowMs);
+            orchestratedGroupCreations.set(callerId, recent);
+
+            const group = store.createGroup({
+              name: name.slice(0, 80),
+              description:
+                typeof body.description === "string" ? body.description.trim().slice(0, 300) : undefined,
+              color: caller.color,
+              memberIds: [...memberIdSet],
+            });
+            for (const mid of group.memberIds) {
+              const member = store.getAgent(mid);
+              if (member?.runtime === "docker") {
+                await runtime.stopAgent(mid, false, { deferIfBusy: true });
+              }
+            }
+            broadcast({ type: "group_updated", group });
+
+            if (!initialMsg) {
+              sendJson(res, 201, { group });
+              return;
+            }
+
+            const inFlight = activeDelegationCounts.get(callerId) || 0;
+            if (inFlight >= MAX_CONCURRENT_DELEGATIONS) {
+              sendJson(res, 429, {
+                error: `Too many concurrent orchestrations (${inFlight} already running; limit is ${MAX_CONCURRENT_DELEGATIONS}).`,
+              });
+              return;
+            }
+
+            const wait = body.wait !== false;
+            const timeoutSec =
+              typeof body.timeoutSeconds === "number" && Number.isFinite(body.timeoutSeconds)
+                ? Math.max(15, Math.min(600, Math.round(body.timeoutSeconds)))
+                : 240;
+            activeDelegationCounts.set(callerId, inFlight + 1);
+            try {
+              const result = await groupRuntime.sendFromAgent(group.id, caller, {
+                message: initialMsg,
+                wait,
+                timeoutMs: timeoutSec * 1000,
+              });
+              sendJson(res, 201, {
+                group: store.getGroup(group.id) || group,
+                postedMessage: result.postedMessage,
+                queuedAgentIds: result.queuedAgentIds,
+                timedOut: result.timedOut,
+                replies: result.replies.map((m) => ({
+                  agentId: m.agentId,
+                  agentName: m.agentName,
+                  text: m.text,
+                  error: m.error,
+                  timestamp: m.timestamp,
+                })),
+              });
+            } finally {
+              const cur = (activeDelegationCounts.get(callerId) || 1) - 1;
+              if (cur <= 0) activeDelegationCounts.delete(callerId);
+              else activeDelegationCounts.set(callerId, cur);
+            }
+            return;
+          }
+
+          if (action === "send") {
+            const groupId = typeof body.groupId === "string" ? body.groupId.trim() : "";
+            const message = typeof body.message === "string" ? body.message.trim() : "";
+            if (!groupId || !message) {
+              sendJson(res, 400, { error: "groupId and message are required." });
+              return;
+            }
+            if (message.length > MAX_DELEGATE_MESSAGE_CHARS) {
+              sendJson(res, 400, { error: `Message exceeds ${MAX_DELEGATE_MESSAGE_CHARS} characters.` });
+              return;
+            }
+            const grp = store.getGroup(groupId);
+            const check = isGroupAllowedForCaller(grp);
+            if (!check.ok) {
+              sendJson(res, check.status || 403, { error: check.error });
+              return;
+            }
+            const inFlight = activeDelegationCounts.get(callerId) || 0;
+            if (inFlight >= MAX_CONCURRENT_DELEGATIONS) {
+              sendJson(res, 429, {
+                error: `Too many concurrent orchestrations (${inFlight} already running; limit is ${MAX_CONCURRENT_DELEGATIONS}).`,
+              });
+              return;
+            }
+            const wait = body.wait !== false;
+            const timeoutSec =
+              typeof body.timeoutSeconds === "number" && Number.isFinite(body.timeoutSeconds)
+                ? Math.max(15, Math.min(600, Math.round(body.timeoutSeconds)))
+                : 240;
+            activeDelegationCounts.set(callerId, inFlight + 1);
+            try {
+              const result = await groupRuntime.sendFromAgent(groupId, caller, {
+                message,
+                wait,
+                timeoutMs: timeoutSec * 1000,
+              });
+              sendJson(res, 200, {
+                groupId,
+                postedMessage: result.postedMessage,
+                queuedAgentIds: result.queuedAgentIds,
+                timedOut: result.timedOut,
+                replies: result.replies.map((m) => ({
+                  agentId: m.agentId,
+                  agentName: m.agentName,
+                  text: m.text,
+                  error: m.error,
+                  timestamp: m.timestamp,
+                })),
+              });
+            } finally {
+              const cur = (activeDelegationCounts.get(callerId) || 1) - 1;
+              if (cur <= 0) activeDelegationCounts.delete(callerId);
+              else activeDelegationCounts.set(callerId, cur);
+            }
+            return;
+          }
+
+          if (action === "read") {
+            const groupId = typeof body.groupId === "string" ? body.groupId.trim() : "";
+            if (!groupId) {
+              sendJson(res, 400, { error: "groupId is required." });
+              return;
+            }
+            const grp = store.getGroup(groupId);
+            const check = isGroupAllowedForCaller(grp);
+            if (!check.ok) {
+              sendJson(res, check.status || 403, { error: check.error });
+              return;
+            }
+            const limit =
+              typeof body.limit === "number" && Number.isFinite(body.limit)
+                ? Math.max(1, Math.min(30, Math.round(body.limit)))
+                : 15;
+            const msgs = store.getGroupMessages(groupId).slice(-limit);
+            sendJson(res, 200, {
+              groupId,
+              isRunning: groupRuntime.getStatus(groupId).isRunning,
+              messages: msgs.map((m) => ({
+                role: m.role,
+                agentId: m.agentId,
+                agentName: m.agentName,
+                text: m.text,
+                error: m.error,
+                timestamp: m.timestamp,
+              })),
+            });
+            return;
+          }
+
+          sendJson(res, 400, { error: `Unknown group orchestration action: "${action}"` });
+          return;
+        }
+      }
+
       const agentMatch = pathname.match(/^\/api\/agents\/([^/]+)(?:\/([^/]+))?$/);
       if (agentMatch) {
         const agentId = decodeURIComponent(agentMatch[1]);
@@ -2230,6 +2705,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           }
           const prevRuntime = agent.runtime;
           const prevNetworkIsolated = Boolean(agent.networkIsolated);
+          const prevCanOrchestrate = Boolean(agent.canOrchestrate);
           const nextRuntime: AgentRuntimeMode | undefined =
             body.runtime === "docker" || body.runtime === "host" ? body.runtime : undefined;
           const effectiveRuntime = nextRuntime ?? prevRuntime;
@@ -2239,6 +2715,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           }
           const nextDisabledSkills = Array.isArray(body.disabledSkills)
             ? body.disabledSkills.filter((s): s is string => typeof s === "string")
+            : undefined;
+          const nextExcludedAgents = Array.isArray(body.orchestrateExcludedAgentIds)
+            ? body.orchestrateExcludedAgentIds.filter((s): s is string => typeof s === "string")
             : undefined;
           const updated = store.updateAgent(agentId, {
             ...(typeof body.name === "string" ? { name: body.name.trim() } : {}),
@@ -2255,11 +2734,18 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
             ...(typeof body.networkIsolated === "boolean"
               ? { networkIsolated: body.networkIsolated }
               : {}),
+            ...(typeof body.canOrchestrate === "boolean"
+              ? { canOrchestrate: body.canOrchestrate }
+              : {}),
+            ...(nextExcludedAgents !== undefined
+              ? { orchestrateExcludedAgentIds: nextExcludedAgents }
+              : {}),
             ...(nextDisabledSkills !== undefined ? { disabledSkills: nextDisabledSkills } : {}),
           });
           if (updated) {
             const runtimeChanged = Boolean(nextRuntime && nextRuntime !== prevRuntime);
             const networkChanged = Boolean(updated.networkIsolated) !== prevNetworkIsolated;
+            const orchestrateChanged = Boolean(updated.canOrchestrate) !== prevCanOrchestrate;
             if (runtimeChanged) {
               await runtime.stopAgent(agentId, prevRuntime === "docker");
               runtime.syncWakeHelpers(agentId);
@@ -2282,6 +2768,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
                 typeof body.description === "string" ||
                 typeof body.systemPrompt === "string" ||
                 typeof body.tools === "string" ||
+                orchestrateChanged ||
                 nextDisabledSkills !== undefined;
               if (needsReload) {
                 await runtime.reloadAgent(agentId, runtime.isStreaming(agentId));

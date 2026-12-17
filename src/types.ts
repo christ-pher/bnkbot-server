@@ -37,6 +37,8 @@ export interface AgentRecord {
   tools: string;
   runtime: AgentRuntimeMode;
   networkIsolated?: boolean;
+  canOrchestrate?: boolean;
+  orchestrateExcludedAgentIds?: string[];
   disabledExtensions?: string[];
   disabledSkills?: string[];
   createdAt: string;
@@ -79,7 +81,10 @@ export interface ChatMessage {
   files?: FileAttachment[];
   toolCalls?: ToolCallItem[];
   timestamp: number;
-  source?: "chat" | "cron" | "task" | "wake" | "compaction";
+  source?: "chat" | "cron" | "task" | "wake" | "compaction" | "delegate";
+  fromAgentId?: string;
+  fromAgentName?: string;
+  fromAgentColor?: string;
   error?: string;
 }
 
@@ -195,7 +200,7 @@ export type ServerEvent =
       agentId: string;
       failed?: boolean;
       aborted: boolean;
-      source?: "chat" | "cron" | "task" | "wake";
+      source?: "chat" | "cron" | "task" | "wake" | "delegate";
       finalText?: string;
     }
   | { type: "extension_notify"; agentId: string; message: string; notifyType: "info" | "warning" | "error" }

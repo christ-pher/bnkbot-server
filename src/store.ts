@@ -154,8 +154,9 @@ function mimeTypeForExtension(ext: string): string {
   }
 }
 
-function renderBnkBridgeExtension(opts: { networkIsolated?: boolean } = {}): string {
+function renderBnkBridgeExtension(opts: { networkIsolated?: boolean; canOrchestrate?: boolean } = {}): string {
   const networkIsolated = Boolean(opts.networkIsolated);
+  const canOrchestrate = Boolean(opts.canOrchestrate);
   const isolationHook = networkIsolated
     ? `
   pi.on("before_agent_start", async (event) => {
@@ -167,6 +168,159 @@ function renderBnkBridgeExtension(opts: { networkIsolated?: boolean } = {}): str
       "- Work strictly with local files in \`/workspace\`, \`/groups\`, \`/pi-agent\`, and offline tools. If a user request requires external network access, tell them plainly that network isolation is enabled on this agent.",
     ].join("\\n");
     return { systemPrompt: \`\${event.systemPrompt}\\n\\n\${notice}\` };
+  });
+`
+    : "";
+  const orchestrationHook = canOrchestrate
+    ? `
+  pi.on("before_agent_start", async (event) => {
+    const notice = [
+      "## Multi-Agent Orchestration (Enabled)",
+      "You are authorized to coordinate other BNKBot agents on the user's behalf:",
+      "- Use \`bnk_list_agents\` first to discover available bots, their roles, isolation status, and availability.",
+      "- Use \`bnk_delegate\` to assign a focused task directly to one bot (or fan out to several bots in parallel via \`tasks\`) and receive their replies directly without opening a group chat.",
+      "- Use \`bnk_orchestrate_group\` to create or message a persistent Group Chat when multiple bots need to collaborate together or share files in \`/groups/<id>\` (mention them with \`@Name\`).",
+      "- Synthesize delegated results clearly in your final reply to the user.",
+    ].join("\\n");
+    return { systemPrompt: \`\${event.systemPrompt}\\n\\n\${notice}\` };
+  });
+`
+    : "";
+  const orchestrationTools = canOrchestrate
+    ? `
+  pi.registerTool({
+    name: "bnk_list_agents",
+    label: "List Delegate Agents",
+    description:
+      "List other BNKBot agents that you are permitted to delegate tasks to or include in orchestrated group chats, along with their role descriptions, models, isolation status, and busy state.",
+    parameters: Type.Object({}),
+    async execute() {
+      const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/orchestrate/agents\`);
+      const list = (data.agents || []) as Array<{
+        id: string;
+        name: string;
+        description: string;
+        model: string;
+        runtime: string;
+        networkIsolated?: boolean;
+        isStreaming?: boolean;
+      }>;
+      if (list.length === 0) {
+        return {
+          content: [{ type: "text", text: "No other delegate-eligible agents are currently available." }],
+          details: data,
+        };
+      }
+      const lines = list.map(
+        (a) =>
+          \`- \${a.name} (id: \${a.id})\${a.networkIsolated ? " [network-isolated]" : ""}\${a.isStreaming ? " [busy]" : ""}: \${a.description || "Assistant"}\`
+      );
+      return {
+        content: [{ type: "text", text: \`Available agents (\${list.length}):\\n\${lines.join("\\n")}\` }],
+        details: data,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "bnk_delegate",
+    label: "Delegate Task to Agent(s)",
+    description:
+      "Delegate a task directly to another agent (or fan out to up to 5 agents in parallel via 'tasks') without creating a group chat. The prompt appears in the target agent's chat labeled 'From @YourName' and its final reply is returned to you.",
+    parameters: Type.Object({
+      agentId: Type.Optional(Type.String({ description: "Target agent ID (or exact name) for single delegation" })),
+      message: Type.Optional(Type.String({ description: "Clear task instructions for the target agent" })),
+      tasks: Type.Optional(
+        Type.Array(
+          Type.Object({
+            agentId: Type.String({ description: "Target agent ID (or exact name)" }),
+            message: Type.String({ description: "Task instructions for this agent" }),
+          }),
+          { description: "Optional array of up to 5 parallel delegations to run concurrently" }
+        )
+      ),
+      wait: Type.Optional(
+        Type.Boolean({ description: "Wait for the delegated reply before returning (default true)" })
+      ),
+      timeoutSeconds: Type.Optional(
+        Type.Number({ description: "Max seconds to wait per delegated task (15-600, default 180)" })
+      ),
+    }),
+    async execute(_id, params) {
+      const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/orchestrate/delegate\`, {
+        method: "POST",
+        body: JSON.stringify({
+          ...(params.agentId ? { agentId: params.agentId } : {}),
+          ...(params.message ? { message: params.message } : {}),
+          ...(Array.isArray(params.tasks) ? { tasks: params.tasks } : {}),
+          ...(params.wait !== undefined ? { wait: params.wait } : {}),
+          ...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
+        }),
+      });
+      const results = (data.results || []) as Array<{
+        agentId: string;
+        agentName: string;
+        status: string;
+        reply?: string;
+        error?: string;
+      }>;
+      const summary = results
+        .map((r) => {
+          if (r.status === "ok") {
+            return \`### @\${r.agentName} (\${r.agentId})\\n\${r.reply || "(empty reply)"}\`;
+          }
+          if (r.status === "queued") {
+            return \`### @\${r.agentName} (\${r.agentId})\\n[Dispatched asynchronously]\`;
+          }
+          return \`### @\${r.agentName} (\${r.agentId}) [\${r.status}]\\n\${r.error || "Delegation did not complete."}\`;
+        })
+        .join("\\n\\n");
+      return {
+        content: [{ type: "text", text: summary || JSON.stringify(data, null, 2) }],
+        details: data,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "bnk_orchestrate_group",
+    label: "Orchestrate Group Chat",
+    description:
+      "List, create, read, or post to persistent multi-agent Group Chats so multiple bots can collaborate live (and the user can watch or join in the Groups tab).",
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("list"),
+        Type.Literal("create"),
+        Type.Literal("send"),
+        Type.Literal("read"),
+      ]),
+      groupId: Type.Optional(Type.String({ description: "Group ID for send/read" })),
+      name: Type.Optional(Type.String({ description: "Group name for create" })),
+      description: Type.Optional(Type.String({ description: "Group topic/description for create" })),
+      memberIds: Type.Optional(
+        Type.Array(Type.String(), { description: "Target agent IDs (or names) to include in create (you are added automatically)" })
+      ),
+      message: Type.Optional(
+        Type.String({ description: "Message to post (use @AgentName mentions to direct specific members)" })
+      ),
+      wait: Type.Optional(
+        Type.Boolean({ description: "Wait for the group round to settle and return replies (default true)" })
+      ),
+      timeoutSeconds: Type.Optional(
+        Type.Number({ description: "Max seconds to wait for group replies (15-600, default 240)" })
+      ),
+      limit: Type.Optional(Type.Number({ description: "Max recent messages to return for read (1-30, default 15)" })),
+    }),
+    async execute(_id, params) {
+      const data = await apiFetch(\`/api/agents/\${encodeURIComponent(agentId)}/orchestrate/groups\`, {
+        method: "POST",
+        body: JSON.stringify(params),
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+        details: data,
+      };
+    },
   });
 `
     : "";
@@ -913,7 +1067,7 @@ export default function (pi: ExtensionAPI) {
       };
     },
   });
-${isolationHook}${webSearchTool}
+${isolationHook}${orchestrationHook}${webSearchTool}${orchestrationTools}
   pi.registerTool({
     name: "bnk_send_file",
     label: "Send File to User",
@@ -1021,6 +1175,9 @@ function renderAgentsMd(agent: AgentRecord, paths: AgentPaths, profile: UserProf
   const webLine = isNetworkIsolated
     ? `- **Network Isolation (Active):** All outbound internet, LAN, DNS, and \`bnk_web_search\` access is blocked at the container level. Do not attempt to browse external URLs, call remote APIs, or install remote packages — work strictly offline with local files and tools, and tell the user clearly if a task requires network access.`
     : `- **Web Search (\`bnk_web_search\`) & Live Stealth Browser (\`bnk_browser\`):** Use \`bnk_web_search\` first for fast lookups and finding URLs; then use the first-class \`bnk_browser\` tool to read pages, inspect forms (\`forms\`), fill multiple fields live in one turn (\`batch\`), handle custom dropdowns (\`select\`), and visually inspect pages (\`look\`) without writing throwaway scripts (see \`bnk-web-search\` and \`bnk-browser\` skills).`;
+  const orchestratorLine = agent.canOrchestrate
+    ? `\n- **Multi-Agent Orchestration:** You can coordinate other agents using \`bnk_list_agents\`, direct delegation (\`bnk_delegate\`), and persistent multi-bot group chats (\`bnk_orchestrate_group\`).`
+    : "";
   const userSection = renderUserProfileSection(profile);
 
   return `# ${agent.name}
@@ -1037,7 +1194,7 @@ Do not wait to be told which tool or skill to use. Before guessing, improvising,
 - **Skills first (progressive disclosure):** Check the available skills listed in your system prompt (in \`${skillsPath}\`). Whenever a task matches a built-in or custom skill, read its \`SKILL.md\` (via \`read\` or \`bnk_manage_skill(action="read")\`) before acting.
 - **Environment & shell:** ${envLine} You can run commands, edit files, and write scripts to get work done${isNetworkIsolated ? " (offline only — no remote package installs)" : ", and install packages to get work done"}.
 - **SQLite FTS5 Brain (\`${brainPath}\`) & Working State:** Use \`bnk_brain_query\` (BM25 \`fts\`, read-only \`sql\`, or \`state\`) **before** asking the user to repeat prior context or guessing server/project details. Store durable facts, entities, and lessons with \`bnk_brain_write\` (keep \`AGENTS.md\` pinned memory minimal). For any **multi-step or ongoing task**, maintain a keyed \`working_state\` slot via \`bnk_brain_write(action="state", key="...", progress="...", nextStep="...")\` — active/blocked/paused items auto-load across resets, compaction, and restarts, so always mark \`status="done"\` when finished (skip it for simple one-off questions).
-${webLine}
+${webLine}${orchestratorLine}
 - **Sending Files & Screenshots (\`bnk_send_file\`):** Whenever you generate a report, CSV, PDF, script, archive, or screenshot in \`/workspace\` that the user should view or download on their phone, call \`bnk_send_file\` to deliver it right in chat.
 - **Encrypted Credential Vault (\`bnk_credentials\`):** **Never** ask for passwords, tokens, or API keys in chat. Check \`list\` first; if missing, ask whether the user already has an account (use \`request\` modal) or wants you to create a new one (use \`generate\` ONLY after user confirmation), then execute with auto-redacted ephemeral env vars (\`run\`).
 - **Continuous Learning & Self-Extension:** After non-trivial fixes or user corrections, record a concise lesson in \`brain.db\`, promote repeatable workflows into skills via \`bnk_manage_skill\`, or add permanent TypeScript tools in \`${extPath}\` + \`bnk_reload_self\`.
@@ -1492,7 +1649,10 @@ export class Store {
     const isNetworkIsolated = agent.runtime === "docker" && Boolean(agent.networkIsolated);
     fs.writeFileSync(
       path.join(paths.extensionsDir, "bnk-bridge.ts"),
-      renderBnkBridgeExtension({ networkIsolated: isNetworkIsolated }),
+      renderBnkBridgeExtension({
+        networkIsolated: isNetworkIsolated,
+        canOrchestrate: Boolean(agent.canOrchestrate),
+      }),
       "utf8"
     );
     syncDefaultExtensions(paths.extensionsDir, agent.disabledExtensions || []);
@@ -1571,6 +1731,20 @@ export class Store {
     return this.agents.find((a) => a.id === id);
   }
 
+  getDelegateEligibleAgents(orchestratorId: string): AgentRecord[] {
+    const orchestrator = this.getAgent(orchestratorId);
+    if (!orchestrator || !orchestrator.canOrchestrate) return [];
+    const excluded = new Set(orchestrator.orchestrateExcludedAgentIds || []);
+    const callerIsolated = orchestrator.runtime === "docker" && Boolean(orchestrator.networkIsolated);
+    return this.listAgents().filter((a) => {
+      if (a.id === orchestrator.id) return false;
+      if (excluded.has(a.id)) return false;
+      // Never allow a network-isolated orchestrator to delegate to a non-isolated bot (prevents isolation bypass).
+      if (callerIsolated && !(a.runtime === "docker" && Boolean(a.networkIsolated))) return false;
+      return true;
+    });
+  }
+
   createAgent(input: {
     name: string;
     description?: string;
@@ -1582,11 +1756,17 @@ export class Store {
     tools?: string;
     runtime?: AgentRuntimeMode;
     networkIsolated?: boolean;
+    canOrchestrate?: boolean;
+    orchestrateExcludedAgentIds?: string[];
     disabledSkills?: string[];
   }): AgentRecord {
     const now = new Date().toISOString();
     const runtime = input.runtime || this.defaultRuntime;
     const networkIsolated = runtime === "docker" && Boolean(input.networkIsolated);
+    const canOrchestrate = Boolean(input.canOrchestrate);
+    const excludedIds = Array.isArray(input.orchestrateExcludedAgentIds)
+      ? [...new Set(input.orchestrateExcludedAgentIds.map((s) => s.trim()).filter(Boolean))]
+      : undefined;
     const disabledSkills = Array.isArray(input.disabledSkills)
       ? [...new Set(input.disabledSkills.map((s) => s.trim()).filter(isValidSkillName))]
       : undefined;
@@ -1604,6 +1784,8 @@ export class Store {
       tools: input.tools?.trim() || "read,bash,edit,write,grep,find,ls",
       runtime,
       ...(networkIsolated ? { networkIsolated: true } : {}),
+      ...(canOrchestrate ? { canOrchestrate: true } : {}),
+      ...(excludedIds && excludedIds.length > 0 ? { orchestrateExcludedAgentIds: excludedIds } : {}),
       ...(disabledSkills && disabledSkills.length > 0 ? { disabledSkills } : {}),
       createdAt: now,
       updatedAt: now,
@@ -1630,6 +1812,8 @@ export class Store {
         | "tools"
         | "runtime"
         | "networkIsolated"
+        | "canOrchestrate"
+        | "orchestrateExcludedAgentIds"
         | "disabledSkills"
         | "lastMessagePreview"
         | "lastActivityAt"
@@ -1649,6 +1833,18 @@ export class Store {
           ? Boolean(patch.networkIsolated)
           : Boolean(prev.networkIsolated)
         : false;
+    const nextCanOrchestrate =
+      patch.canOrchestrate !== undefined ? Boolean(patch.canOrchestrate) : Boolean(prev.canOrchestrate);
+    const nextExcludedIds =
+      patch.orchestrateExcludedAgentIds !== undefined
+        ? [
+            ...new Set(
+              patch.orchestrateExcludedAgentIds
+                .map((s) => s.trim())
+                .filter((s) => s && s !== id)
+            ),
+          ]
+        : prev.orchestrateExcludedAgentIds;
     const nextDisabledSkills =
       patch.disabledSkills !== undefined
         ? [...new Set(patch.disabledSkills.map((s) => s.trim()).filter(isValidSkillName))]
@@ -1661,6 +1857,8 @@ export class Store {
       tools: patch.tools !== undefined ? patch.tools.trim() : prev.tools,
       runtime: nextRuntime,
       networkIsolated: nextNetworkIsolated,
+      canOrchestrate: nextCanOrchestrate,
+      ...(nextExcludedIds !== undefined ? { orchestrateExcludedAgentIds: nextExcludedIds } : {}),
       ...(nextDisabledSkills !== undefined ? { disabledSkills: nextDisabledSkills } : {}),
       updatedAt: new Date().toISOString(),
     };
@@ -1671,13 +1869,15 @@ export class Store {
       patch.description !== undefined ||
       patch.systemPrompt !== undefined ||
       patch.runtime !== undefined ||
-      patch.networkIsolated !== undefined
+      patch.networkIsolated !== undefined ||
+      patch.canOrchestrate !== undefined
     ) {
       this.syncAgentsMd(updated);
     }
     if (
       patch.runtime !== undefined ||
       patch.networkIsolated !== undefined ||
+      patch.canOrchestrate !== undefined ||
       patch.disabledSkills !== undefined
     ) {
       this.syncAgentPiConfig(updated);
@@ -1689,6 +1889,11 @@ export class Store {
     const idx = this.agents.findIndex((a) => a.id === id);
     if (idx === -1) return false;
     this.agents.splice(idx, 1);
+    for (const a of this.agents) {
+      if (a.orchestrateExcludedAgentIds?.includes(id)) {
+        a.orchestrateExcludedAgentIds = a.orchestrateExcludedAgentIds.filter((eid) => eid !== id);
+      }
+    }
     this.saveAgents();
     this.crons = this.crons.filter((c) => c.agentId !== id);
     this.saveCrons();
