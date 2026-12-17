@@ -18,6 +18,11 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+export function isGroupPassReply(text: string): boolean {
+  const clean = text.trim().replace(/^[`"'*_\s]+|[`"'*_\s]+$/g, "");
+  return /^(?:\[?(?:PASS|NO_REPLY|SILENT)\]?|\[SKIP\])$/i.test(clean);
+}
+
 /**
  * Finds group members explicitly @mentioned in text, preserving mention order.
  * Recognizes @all / @everyone as selecting all members.
@@ -750,7 +755,7 @@ export class GroupRuntimeManager {
       );
     });
 
-    if (!finalText || /^\[?PASS\]?$/i.test(finalText) || isSilentCronReply(finalText)) {
+    if (!finalText || isGroupPassReply(finalText) || isSilentCronReply(finalText)) {
       return "";
     }
 
@@ -1033,8 +1038,8 @@ export class GroupRuntimeManager {
           const toolCalls = current ? [...current.tools.values()] : [];
           const error = current?.error || (typeof msg?.errorMessage === "string" ? msg.errorMessage : undefined);
 
-          // Respect [PASS] opt-out so unaddressed bots don't spam noise.
-          if (/^\[?PASS\]?$/i.test(text) && toolCalls.length === 0 && !error) {
+          // Respect [PASS]/[SKIP] opt-out so unaddressed bots don't spam noise.
+          if (isGroupPassReply(text) && toolCalls.length === 0 && !error) {
             this.emit({ type: "group_turn_done", groupId, agentId: agent.id });
             return;
           }
