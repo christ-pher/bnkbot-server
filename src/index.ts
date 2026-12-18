@@ -75,6 +75,7 @@ export interface BnkServerOptions {
   dataDir?: string;
   authToken?: string;
   enableCronLoop?: boolean;
+  modelSyncIntervalMs?: number;
   defaultRuntime?: AgentRuntimeMode;
   pushRelayUrl?: string;
   pushRelayToken?: string;
@@ -808,6 +809,14 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     return false;
   }
 
+  const modelSyncIntervalMs = opts.modelSyncIntervalMs ?? 60_000;
+  let lastInferenceSync: {
+    reachable?: boolean;
+    liveModels?: string[];
+    error?: string;
+    lastSyncedAt?: string;
+  } = {};
+  let inFlightModelSync: Promise<{ changed: boolean; reachable: boolean }> | null = null;
   let cached: {key:string,until:number,value: ReturnType<typeof fetchModels>} | undefined;
   function discoverRemoteModels(props=false) {
     const cfg=store.getInferenceConfig();
@@ -841,11 +850,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           context_window?: number;
           max_model_len?: number;
           n_ctx?: number;
+          max_tokens?: number;
+          max_output_tokens?: number;
           meta?: { n_ctx_train?: number };
         }>;
       };
 
-      // Optional: probe llama.cpp JSON /props for active n_ctx during explicit sync
+      // Optional: probe llama.cpp JSON /props for active n_ctx during sync
       let propsCtx: number | undefined;
       if (includeProps) {
         try {
@@ -865,11 +876,14 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       const liveModelDetails = (json.data || [])
         .filter((m): m is NonNullable<typeof m> & { id: string } => Boolean(m?.id))
         .map((m) => {
+          // Active loaded context (/props n_ctx) takes precedence over static training max (meta.n_ctx_train).
           const rawCtx =
-            m.context_length ?? m.context_window ?? m.max_model_len ?? m.n_ctx ?? m.meta?.n_ctx_train ?? propsCtx;
+            m.context_length ?? m.context_window ?? m.max_model_len ?? m.n_ctx ?? propsCtx ?? m.meta?.n_ctx_train;
+          const rawMax = m.max_output_tokens ?? m.max_tokens;
           return {
             id: m.id,
             ...(typeof rawCtx === "number" && rawCtx >= 4096 ? { contextWindow: Math.round(rawCtx) } : {}),
+            ...(typeof rawMax === "number" && rawMax >= 256 ? { maxTokens: Math.round(rawMax) } : {}),
           };
         });
       const liveModels = liveModelDetails.map((m) => m.id);
@@ -881,6 +895,114 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         liveModelDetails: [],
         error: err instanceof Error ? err.message : String(err),
       };
+    }
+  }
+
+  function buildPublicInferenceWithSync() {
+    return {
+      ...store.getPublicInferenceConfig(),
+      ...lastInferenceSync,
+    };
+  }
+
+  function buildModelOptions(liveModels: string[] = lastInferenceSync.liveModels || []) {
+    const cfg = store.getInferenceConfig();
+    const merged = Array.from(new Set([...liveModels, ...cfg.models.map((m) => m.id)]));
+    return merged.map((id) => ({
+      id,
+      qualified: `${cfg.provider}/${id}`,
+      live: liveModels.includes(id),
+    }));
+  }
+
+  function broadcastInferenceUpdated(liveModels?: string[]) {
+    broadcast({
+      type: "inference_updated",
+      inference: buildPublicInferenceWithSync(),
+      models: buildModelOptions(liveModels),
+    });
+  }
+
+  function broadcastMigratedAgents(prevSnapshots: Map<string, { model: string; thinkingLevel: ThinkingLevel }>) {
+    for (const agent of store.listAgents()) {
+      const prev = prevSnapshots.get(agent.id);
+      if (prev && (prev.model !== agent.model || prev.thinkingLevel !== agent.thinkingLevel)) {
+        broadcast({ type: "agent_updated", agent });
+      }
+    }
+  }
+
+  async function syncInferenceFromApi(): Promise<{ changed: boolean; reachable: boolean }> {
+    if (inFlightModelSync) return inFlightModelSync;
+    const run = (async () => {
+      const discovery = await discoverRemoteModels(true);
+      const prevStatusKey = JSON.stringify([
+        lastInferenceSync.reachable,
+        lastInferenceSync.liveModels,
+        lastInferenceSync.error,
+      ]);
+
+      let modelsChanged = false;
+      if (discovery.reachable && discovery.liveModelDetails.length > 0) {
+        const beforeCfg = store.getInferenceConfig();
+        const beforeKey = JSON.stringify([
+          beforeCfg.defaultModel,
+          beforeCfg.models.map((m) => [m.id, m.contextWindow, m.maxTokens]),
+        ]);
+        const fallbackCtx = beforeCfg.models[0]?.contextWindow || 131072;
+        const fallbackMax = beforeCfg.models[0]?.maxTokens || 32768;
+        const prevById = new Map(beforeCfg.models.map((m) => [m.id, m]));
+        const nextPreview = discovery.liveModelDetails.map((lm) => {
+          const existing = prevById.get(lm.id);
+          return [
+            lm.id,
+            lm.contextWindow || existing?.contextWindow || fallbackCtx,
+            lm.maxTokens || existing?.maxTokens || fallbackMax,
+          ];
+        });
+        const liveIds = new Set(discovery.liveModelDetails.map((m) => m.id));
+        const nextDefault = liveIds.has(beforeCfg.defaultModel)
+          ? beforeCfg.defaultModel
+          : discovery.liveModelDetails[0].id;
+        const afterKey = JSON.stringify([nextDefault, nextPreview]);
+
+        if (beforeKey !== afterKey) {
+          modelsChanged = true;
+          const prevAgents = new Map(
+            store.listAgents().map((a) => [a.id, { model: a.model, thinkingLevel: a.thinkingLevel }])
+          );
+          store.syncDiscoveredModels(discovery.liveModelDetails);
+          await Promise.all(
+            store
+              .listAgents()
+              .map((a) => runtime.stopAgent(a.id, false, { deferIfBusy: true }).catch(() => {}))
+          );
+          broadcastMigratedAgents(prevAgents);
+        }
+      }
+
+      lastInferenceSync = {
+        reachable: discovery.reachable,
+        liveModels: discovery.liveModels,
+        error: discovery.error,
+        lastSyncedAt: discovery.reachable ? new Date().toISOString() : lastInferenceSync.lastSyncedAt,
+      };
+      const nextStatusKey = JSON.stringify([
+        lastInferenceSync.reachable,
+        lastInferenceSync.liveModels,
+        lastInferenceSync.error,
+      ]);
+      if (modelsChanged || prevStatusKey !== nextStatusKey) {
+        broadcastInferenceUpdated(discovery.liveModels);
+      }
+      return { changed: modelsChanged, reachable: discovery.reachable };
+    })();
+
+    inFlightModelSync = run;
+    try {
+      return await run;
+    } finally {
+      if (inFlightModelSync === run) inFlightModelSync = null;
     }
   }
 
@@ -1154,8 +1276,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         addresses: getNetworkAddresses(),
         port: actualPort,
         inference: {
-          ...store.getPublicInferenceConfig(),
-          status: "unchecked",
+          ...buildPublicInferenceWithSync(),
+          ...(lastInferenceSync.reachable === undefined ? { status: "unchecked" } : {}),
         },
         counts: {
           agents: store.listAgents().length,
@@ -1323,7 +1445,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
       // --- Inference Config & Models ---
       if (pathname === "/api/config/inference" && method === "GET") {
-        sendJson(res, 200, { inference: store.getPublicInferenceConfig() });
+        sendJson(res, 200, { inference: buildPublicInferenceWithSync() });
         return;
       }
 
@@ -1343,6 +1465,14 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         if (typeof body.defaultModel === "string" && body.defaultModel.trim()) {
           patch.defaultModel = body.defaultModel.trim();
         }
+        if (typeof body.defaultThinkingLevel === "string" && body.defaultThinkingLevel.trim()) {
+          const lvl = body.defaultThinkingLevel.trim() as ThinkingLevel;
+          if (!VALID_THINKING_LEVELS.has(lvl)) {
+            sendJson(res, 400, { error: `Invalid defaultThinkingLevel: "${body.defaultThinkingLevel}"` });
+            return;
+          }
+          patch.defaultThinkingLevel = lvl;
+        }
         if (typeof body.contextWindow === "number" && Number.isFinite(body.contextWindow) && body.contextWindow >= 4096) {
           patch.contextWindow = Math.round(body.contextWindow);
         }
@@ -1352,22 +1482,55 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         if (Array.isArray(body.models)) {
           patch.models = body.models as InferenceConfig["models"];
         }
+        const prevCfg = store.getInferenceConfig();
+        const prevAgents = new Map(
+          store.listAgents().map((a) => [a.id, { model: a.model, thinkingLevel: a.thinkingLevel }])
+        );
         store.updateInferenceConfig(patch);
-        // If no explicit contextWindow override was provided, auto-adopt context_length from the API.
+        const endpointChanged =
+          (patch.baseUrl !== undefined && patch.baseUrl !== prevCfg.baseUrl) ||
+          Boolean(patch.apiKey) ||
+          (patch.api !== undefined && patch.api !== prevCfg.api) ||
+          (patch.provider !== undefined && patch.provider !== prevCfg.provider);
+        if (endpointChanged) cached = undefined;
+        // If no explicit contextWindow override was provided, auto-adopt live models & context from the API.
         if (!patch.contextWindow) {
-          const disc = await discoverRemoteModels();
+          const disc = await discoverRemoteModels(true);
+          lastInferenceSync = {
+            reachable: disc.reachable,
+            liveModels: disc.liveModels,
+            error: disc.error,
+            lastSyncedAt: disc.reachable ? new Date().toISOString() : lastInferenceSync.lastSyncedAt,
+          };
           if (disc.reachable && disc.liveModelDetails.length > 0) {
             store.syncDiscoveredModels(disc.liveModelDetails);
           }
         }
-        await runtime.stopAll();
-        sendJson(res, 200, { inference: store.getPublicInferenceConfig() });
+        if (endpointChanged) {
+          await runtime.stopAll();
+        } else {
+          await Promise.all(
+            store
+              .listAgents()
+              .map((a) => runtime.stopAgent(a.id, false, { deferIfBusy: true }).catch(() => {}))
+          );
+        }
+        broadcastMigratedAgents(prevAgents);
+        broadcastInferenceUpdated();
+        sendJson(res, 200, { inference: buildPublicInferenceWithSync() });
         return;
       }
 
       if (pathname === "/api/models/sync" && method === "POST") {
         const discovery = await discoverRemoteModels(true);
         if (!discovery.reachable) {
+          lastInferenceSync = {
+            reachable: false,
+            liveModels: [],
+            error: discovery.error || "Inference endpoint unreachable",
+            lastSyncedAt: lastInferenceSync.lastSyncedAt,
+          };
+          broadcastInferenceUpdated([]);
           sendJson(res, 502, { error: discovery.error || "Inference endpoint unreachable" });
           return;
         }
@@ -1375,12 +1538,27 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           sendJson(res, 400, { error: "No live models returned by /v1/models" });
           return;
         }
+        const prevAgents = new Map(
+          store.listAgents().map((a) => [a.id, { model: a.model, thinkingLevel: a.thinkingLevel }])
+        );
         store.syncDiscoveredModels(discovery.liveModelDetails);
-        await runtime.stopAll();
+        lastInferenceSync = {
+          reachable: true,
+          liveModels: discovery.liveModels,
+          error: undefined,
+          lastSyncedAt: new Date().toISOString(),
+        };
+        await Promise.all(
+          store
+            .listAgents()
+            .map((a) => runtime.stopAgent(a.id, false, { deferIfBusy: true }).catch(() => {}))
+        );
+        broadcastMigratedAgents(prevAgents);
+        broadcastInferenceUpdated(discovery.liveModels);
         const cfg = store.getInferenceConfig();
         sendJson(res, 200, {
           synced: true,
-          inference: store.getPublicInferenceConfig(),
+          inference: buildPublicInferenceWithSync(),
           models: cfg.models.map((m) => ({
             id: m.id,
             qualified: `${cfg.provider}/${m.id}`,
@@ -1393,11 +1571,20 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       const modelDelMatch = pathname.match(/^\/api\/models\/(.+)$/);
       if (modelDelMatch && method === "DELETE") {
         const modelId = decodeURIComponent(modelDelMatch[1]);
+        const prevAgents = new Map(
+          store.listAgents().map((a) => [a.id, { model: a.model, thinkingLevel: a.thinkingLevel }])
+        );
         store.removeConfiguredModel(modelId);
-        await runtime.stopAll();
+        await Promise.all(
+          store
+            .listAgents()
+            .map((a) => runtime.stopAgent(a.id, false, { deferIfBusy: true }).catch(() => {}))
+        );
+        broadcastMigratedAgents(prevAgents);
+        broadcastInferenceUpdated();
         sendJson(res, 200, {
           deleted: true,
-          inference: store.getPublicInferenceConfig(),
+          inference: buildPublicInferenceWithSync(),
         });
         return;
       }
@@ -1405,6 +1592,12 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       if (pathname === "/api/models" && method === "GET") {
         const cfg = store.getInferenceConfig();
         const discovery = await discoverRemoteModels();
+        lastInferenceSync = {
+          reachable: discovery.reachable,
+          liveModels: discovery.liveModels,
+          error: discovery.error,
+          lastSyncedAt: discovery.reachable ? new Date().toISOString() : lastInferenceSync.lastSyncedAt,
+        };
         const configuredIds = cfg.models.map((m) => m.id);
         const merged = Array.from(new Set([...discovery.liveModels, ...configuredIds]));
         sendJson(res, 200, {
@@ -3984,6 +4177,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
   // Cron scheduler: checks once per minute aligned to minute boundaries.
   let cronTimer: NodeJS.Timeout | null = null;
+  let modelSyncTimer: NodeJS.Timeout | null = null;
   let lastTickMinute = "";
 
   const runCronTick = (now: Date = new Date()): Promise<void>[] => {
@@ -4011,6 +4205,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     runtime,
     server,
     runCronTick,
+    syncModelsNow: () => syncInferenceFromApi(),
     async start(): Promise<{ port: number; host: string }> {
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
@@ -4051,22 +4246,23 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
       if (opts.enableCronLoop !== false) {
         cronTimer = setInterval(runCronTick, 15_000);
-        // Auto-sync live model IDs & context_length from inference API on startup if still on placeholder defaults.
-        void discoverRemoteModels().then((disc) => {
-          if (!disc.reachable || disc.liveModelDetails.length === 0) return;
-          const cfg = store.getInferenceConfig();
-          const hasPlaceholder =
-            cfg.defaultModel === "local-model" ||
-            cfg.models.some((m) => m.id === "local-model" || m.contextWindow === 131072);
-          if (hasPlaceholder) {
-            store.syncDiscoveredModels(disc.liveModelDetails);
-          }
-        });
+        // Auto-sync live models, context windows, and reachability on startup and periodically.
+        void syncInferenceFromApi();
+        if (modelSyncIntervalMs > 0) {
+          modelSyncTimer = setInterval(() => {
+            void syncInferenceFromApi();
+          }, modelSyncIntervalMs);
+          modelSyncTimer.unref();
+        }
       }
       return { port: actualPort, host };
     },
     async close(): Promise<void> {
       clearInterval(upgradeTimer);upgrades.clear();
+      if (modelSyncTimer) {
+        clearInterval(modelSyncTimer);
+        modelSyncTimer = null;
+      }
       for (const waiter of pendingCredRequests.values()) {
         clearTimeout(waiter.timer);
         waiter.resolve({ cancelled: true });

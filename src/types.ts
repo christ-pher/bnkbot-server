@@ -14,6 +14,7 @@ export interface InferenceConfig {
   api: "openai-completions" | "openai-responses" | "anthropic-messages";
   apiKey: string;
   defaultModel: string;
+  defaultThinkingLevel?: ThinkingLevel;
   models: ModelConfig[];
 }
 
@@ -226,4 +227,16 @@ export type ServerEvent =
   | { type: "group_tool_update"; groupId: string; agentId: string; toolCallId: string; output: string }
   | { type: "group_tool_end"; groupId: string; agentId: string; toolCallId: string; output: string; isError: boolean; durationMs?: number }
   | { type: "group_turn_done"; settled?: boolean; failed?: boolean; groupId: string; agentId: string }
+  | {
+      type: "inference_updated";
+      inference: Omit<InferenceConfig, "apiKey"> & {
+        hasApiKey: boolean;
+        apiKeyPreview: string;
+        reachable?: boolean;
+        liveModels?: string[];
+        error?: string;
+        lastSyncedAt?: string;
+      };
+      models: Array<{ id: string; qualified: string; live: boolean }>;
+    }
   | { type: "error"; agentId?: string; message: string };

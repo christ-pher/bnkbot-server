@@ -1534,6 +1534,7 @@ export class Store {
       baseUrl: this.inference.baseUrl,
       api: this.inference.api,
       defaultModel: this.inference.defaultModel,
+      defaultThinkingLevel: this.inference.defaultThinkingLevel || "off",
       models: [...this.inference.models],
       hasApiKey: Boolean(key),
       apiKeyPreview: key ? `${key.slice(0, 6)}...${key.slice(-4)}` : "",
@@ -1544,7 +1545,9 @@ export class Store {
     patch: Partial<InferenceConfig> & { contextWindow?: number; maxTokens?: number }
   ): InferenceConfig {
     const prevDefault = this.inference.defaultModel;
+    const prevDefaultThinking = this.inference.defaultThinkingLevel || "off";
     const nextDefault = patch.defaultModel?.trim() || this.inference.defaultModel;
+    const nextDefaultThinking = patch.defaultThinkingLevel || prevDefaultThinking;
     let nextModels =
       patch.models && patch.models.length > 0 ? [...patch.models] : [...this.inference.models];
 
@@ -1576,12 +1579,13 @@ export class Store {
           ? patch.apiKey
           : this.inference.apiKey,
       defaultModel: nextDefault,
+      defaultThinkingLevel: nextDefaultThinking,
       models: nextModels,
     };
     this.inference = next;
     writeJsonAtomic(this.file("inference.json"), this.inference, 0o600);
 
-    // If default model changed from placeholder "local-model", migrate agents still pointing at it.
+    // Migrate agents still on the previous default model or previous default thinking level.
     let agentsChanged = false;
     for (const agent of this.agents) {
       if (
@@ -1589,6 +1593,13 @@ export class Store {
         (agent.model.endsWith("/local-model") || agent.model === `${next.provider}/${prevDefault}`)
       ) {
         agent.model = `${next.provider}/${nextDefault}`;
+        agentsChanged = true;
+      }
+      if (
+        nextDefaultThinking !== prevDefaultThinking &&
+        (agent.thinkingLevel || "off") === prevDefaultThinking
+      ) {
+        agent.thinkingLevel = nextDefaultThinking;
         agentsChanged = true;
       }
       this.syncAgentPiConfig(agent);
@@ -1841,7 +1852,7 @@ export class Store {
         input.systemPrompt?.trim() ||
         `You are ${input.name.trim()}. Focus on the user's goals and communicate clearly.`,
       model: input.model?.trim() || this.defaultQualifiedModel(),
-      thinkingLevel: input.thinkingLevel || "off",
+      thinkingLevel: input.thinkingLevel || this.inference.defaultThinkingLevel || "off",
       tools: input.tools?.trim() || "read,bash,edit,write,grep,find,ls",
       runtime,
       ...(networkIsolated ? { networkIsolated: true } : {}),
