@@ -26,6 +26,8 @@ import {
 import type {
   AgentRecord,
   AgentRuntimeMode,
+  BotDmMessage,
+  BotDmThread,
   ChatMessage,
   ContextStats,
   CronJob,
@@ -236,7 +238,7 @@ function renderBnkBridgeExtension(opts: {
     name: "bnk_delegate",
     label: "Delegate Task to Agent(s)",
     description:
-      "Delegate a task directly to another agent (or fan out to up to 5 agents in parallel via 'tasks') without creating a group chat. The prompt appears in the target agent's chat labeled 'From @YourName' and its final reply is returned to you.",
+      "Delegate a task directly to another agent (or fan out to up to 5 agents in parallel via 'tasks') without creating a group chat. Runs in a private bot-to-bot DM thread with its own separate context window (keeping the user's 1-on-1 chat clean) and returns the target agent's reply.",
     parameters: Type.Object({
       agentId: Type.Optional(Type.String({ description: "Target agent ID (or exact name) for single delegation" })),
       message: Type.Optional(Type.String({ description: "Clear task instructions for the target agent" })),
@@ -1274,6 +1276,7 @@ export class Store {
   private profile: UserProfile;
   private agents: AgentRecord[];
   private groups: GroupRecord[];
+  private botDms: BotDmThread[];
   private crons: CronJob[];
   private tasks: TaskItem[];
   private pushTokens: Set<string>;
@@ -1293,6 +1296,7 @@ export class Store {
     });
     this.agents = readJson<AgentRecord[]>(this.file("agents.json"), []);
     this.groups = readJson<GroupRecord[]>(this.file("groups.json"), []);
+    this.botDms = readJson<BotDmThread[]>(this.file("bot-dms.json"), []);
     this.crons = readJson<CronJob[]>(this.file("crons.json"), []);
     this.tasks = readJson<TaskItem[]>(this.file("tasks.json"), []);
     this.pushTokens = new Set(readJson<string[]>(this.file("push-tokens.json"), []));
@@ -1996,6 +2000,16 @@ export class Store {
       }
     }
     if (groupsChanged) this.saveGroups();
+    const removedDms = this.botDms.filter((d) => d.agentIds.includes(id));
+    if (removedDms.length > 0) {
+      for (const dm of removedDms) {
+        const peerId = dm.agentIds.find((aid) => aid !== id);
+        if (peerId) this.clearBotDmAgentSessions(dm.id, [peerId]);
+        fs.rmSync(this.getBotDmDir(dm.id), { recursive: true, force: true });
+      }
+      this.botDms = this.botDms.filter((d) => !d.agentIds.includes(id));
+      this.saveBotDms();
+    }
     const paths = this.getAgentPaths(id);
     closeBrain(paths.brainDb);
     fs.rmSync(paths.root, { recursive: true, force: true });
@@ -2432,9 +2446,11 @@ export class Store {
           // fall back to filename matching
         }
 
-        const isGroupFile =
-          headerId.startsWith("group-") || /(?:^|_)group-.+\.jsonl$/.test(entry.name);
-        if (isGroupFile) continue;
+        const isNonDirectFile =
+          headerId.startsWith("group-") ||
+          headerId.startsWith("dm-") ||
+          /(?:^|_)(?:group|dm)-.+\.jsonl$/.test(entry.name);
+        if (isNonDirectFile) continue;
 
         const exact =
           headerId === agentId ||
@@ -3118,6 +3134,280 @@ export class Store {
 
   private saveGroups(): void {
     writeJsonAtomic(this.file("groups.json"), this.groups);
+  }
+
+  // --- Bot-to-Bot DMs (isolated delegated peer sessions) ---
+  private getBotDmDir(dmId: string): string {
+    return path.join(this.dataDir, "bot-dms", dmId);
+  }
+
+  private getBotDmMessagesFile(dmId: string): string {
+    return path.join(this.getBotDmDir(dmId), "messages.json");
+  }
+
+  private saveBotDms(): void {
+    writeJsonAtomic(this.file("bot-dms.json"), this.botDms);
+  }
+
+  static canonicalBotDmId(agentAId: string, agentBId: string): string {
+    const pair = [agentAId, agentBId].sort().join("\0");
+    return `dm-${crypto.createHash("sha256").update(pair).digest("hex").slice(0, 12)}`;
+  }
+
+  listBotDms(): BotDmThread[] {
+    return [...this.botDms]
+      .filter((d) => d.agentIds.some((id) => Boolean(this.getAgent(id))))
+      .sort((a, b) => (b.lastActivityAt || b.updatedAt).localeCompare(a.lastActivityAt || a.updatedAt));
+  }
+
+  getBotDm(dmId: string): BotDmThread | undefined {
+    const dm = this.botDms.find((d) => d.id === dmId);
+    return dm ? { ...dm, agentIds: [...dm.agentIds] as [string, string] } : undefined;
+  }
+
+  getOrCreateBotDm(initiatorId: string, peerId: string): BotDmThread {
+    const id = Store.canonicalBotDmId(initiatorId, peerId);
+    const existing = this.botDms.find((d) => d.id === id);
+    if (existing) return { ...existing, agentIds: [...existing.agentIds] as [string, string] };
+    const now = new Date().toISOString();
+    const created: BotDmThread = {
+      id,
+      agentIds: [initiatorId, peerId],
+      createdAt: now,
+      updatedAt: now,
+      lastActivityAt: now,
+      messageCount: 0,
+    };
+    this.botDms.push(created);
+    this.saveBotDms();
+    fs.mkdirSync(this.getBotDmDir(id), { recursive: true });
+    return { ...created, agentIds: [...created.agentIds] as [string, string] };
+  }
+
+  getBotDmMessages(dmId: string): BotDmMessage[] {
+    return readJson<BotDmMessage[]>(this.getBotDmMessagesFile(dmId), []);
+  }
+
+  appendBotDmMessage(dmId: string, msg: BotDmMessage): { message: BotDmMessage; dm: BotDmThread | undefined } {
+    fs.mkdirSync(this.getBotDmDir(dmId), { recursive: true });
+    const messages = this.getBotDmMessages(dmId);
+    messages.push(msg);
+    const trimmed = messages.length > 400 ? messages.slice(-400) : messages;
+    writeJsonAtomic(this.getBotDmMessagesFile(dmId), trimmed);
+    const idx = this.botDms.findIndex((d) => d.id === dmId);
+    if (idx !== -1) {
+      const previewBody =
+        msg.text?.trim() ||
+        (msg.toolCalls && msg.toolCalls.length > 0 ? `Used ${msg.toolCalls[0].name}` : "") ||
+        msg.error ||
+        "";
+      const iso = new Date(msg.timestamp).toISOString();
+      this.botDms[idx] = {
+        ...this.botDms[idx],
+        updatedAt: iso,
+        lastActivityAt: iso,
+        messageCount: trimmed.length,
+        ...(previewBody ? { lastMessagePreview: `${msg.fromAgentName}: ${previewBody}`.slice(0, 140) } : {}),
+      };
+      this.saveBotDms();
+      return { message: msg, dm: { ...this.botDms[idx], agentIds: [...this.botDms[idx].agentIds] as [string, string] } };
+    }
+    return { message: msg, dm: undefined };
+  }
+
+  clearBotDmAgentSessions(dmId: string, agentIds?: string[]): void {
+    const dm = this.botDms.find((d) => d.id === dmId);
+    const targetIds = agentIds ?? (dm ? dm.agentIds : this.agents.map((a) => a.id));
+    const marker = `${dmId}`;
+    for (const aid of targetIds) {
+      const paths = this.getAgentPaths(aid);
+      try {
+        if (!fs.existsSync(paths.sessionsDir)) continue;
+        for (const entry of fs.readdirSync(paths.sessionsDir)) {
+          if (entry.includes(marker)) {
+            fs.rmSync(path.join(paths.sessionsDir, entry), { force: true });
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  hasBotDmSessionFile(dmId: string, agentId: string): boolean {
+    const paths = this.getAgentPaths(agentId);
+    try {
+      if (!fs.existsSync(paths.sessionsDir)) return false;
+      return fs.readdirSync(paths.sessionsDir).some((entry) => entry.endsWith(".jsonl") && entry.includes(dmId));
+    } catch {
+      return false;
+    }
+  }
+
+  getBotDmContextStats(dmId: string): ContextStats | undefined {
+    const dm = this.botDms.find((d) => d.id === dmId);
+    if (!dm) return undefined;
+    const cfg = this.getInferenceConfig();
+    const resolveWindow = (agentId: string): number | null => {
+      const a = this.getAgent(agentId);
+      if (!a) return cfg.models[0]?.contextWindow ?? null;
+      const mid = a.model.includes("/") ? a.model.split("/").slice(1).join("/") : a.model;
+      return cfg.models.find((m) => m.id === mid)?.contextWindow ?? cfg.models[0]?.contextWindow ?? null;
+    };
+
+    // Inspect the DM's .jsonl session files across both participants and pick the freshest one.
+    let best: { file: string; mtimeMs: number; contextWindow: number | null } | undefined;
+    for (const aid of dm.agentIds) {
+      const paths = this.getAgentPaths(aid);
+      if (!fs.existsSync(paths.sessionsDir)) continue;
+      try {
+        for (const entry of fs.readdirSync(paths.sessionsDir)) {
+          if (!entry.endsWith(".jsonl") || !entry.includes(dmId)) continue;
+          const full = path.join(paths.sessionsDir, entry);
+          const st = fs.statSync(full);
+          if (!best || st.mtimeMs > best.mtimeMs) {
+            best = { file: full, mtimeMs: st.mtimeMs, contextWindow: resolveWindow(aid) };
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!best) {
+      return dm.context
+        ? { ...dm.context }
+        : {
+            tokens: 0,
+            contextWindow: resolveWindow(dm.agentIds[1] || dm.agentIds[0]),
+            percent: 0,
+            totalInput: 0,
+            totalOutput: 0,
+            totalMessages: dm.messageCount,
+            compacting: false,
+            updatedAt: dm.updatedAt,
+          };
+    }
+
+    let totalInput = 0;
+    let totalOutput = 0;
+    let totalMessages = 0;
+    let lastTokens: number | null = null;
+    let updatedAt = new Date(best.mtimeMs).toISOString();
+    try {
+      const content = fs.readFileSync(best.file, "utf8");
+      for (const rawLine of content.split("\n")) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        let rec: Record<string, unknown>;
+        try {
+          rec = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (typeof rec.timestamp === "string" && rec.timestamp) updatedAt = rec.timestamp;
+        if (rec.type === "compaction") {
+          lastTokens = null;
+          continue;
+        }
+        if (rec.type !== "message" || !rec.message || typeof rec.message !== "object") continue;
+        totalMessages += 1;
+        const msg = rec.message as {
+          role?: string;
+          stopReason?: string;
+          usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; totalTokens?: number };
+        };
+        if (msg.role === "assistant" && msg.usage) {
+          const inp = Number(msg.usage.input ?? 0) || 0;
+          const out = Number(msg.usage.output ?? 0) || 0;
+          const cacheRead = Number(msg.usage.cacheRead ?? 0) || 0;
+          const cacheWrite = Number(msg.usage.cacheWrite ?? 0) || 0;
+          totalInput += inp;
+          totalOutput += out;
+          if (msg.stopReason !== "error" && msg.stopReason !== "aborted") {
+            const total =
+              typeof msg.usage.totalTokens === "number" && msg.usage.totalTokens > 0
+                ? msg.usage.totalTokens
+                : inp + out + cacheRead + cacheWrite;
+            if (total > 0) lastTokens = total;
+          }
+        }
+      }
+    } catch {
+      return dm.context;
+    }
+
+    const percent =
+      lastTokens !== null && best.contextWindow && best.contextWindow > 0
+        ? Math.round((lastTokens / best.contextWindow) * 1000) / 10
+        : dm.context?.percent ?? null;
+
+    return {
+      tokens: lastTokens ?? dm.context?.tokens ?? null,
+      contextWindow: best.contextWindow,
+      percent,
+      totalInput: totalInput || dm.context?.totalInput || 0,
+      totalOutput: totalOutput || dm.context?.totalOutput || 0,
+      totalMessages: totalMessages || dm.messageCount,
+      compacting: false,
+      updatedAt,
+    };
+  }
+
+  updateBotDmContext(dmId: string, context: ContextStats | undefined): BotDmThread | undefined {
+    const idx = this.botDms.findIndex((d) => d.id === dmId);
+    if (idx === -1) return undefined;
+    this.botDms[idx] = {
+      ...this.botDms[idx],
+      context,
+      updatedAt: new Date().toISOString(),
+    };
+    this.saveBotDms();
+    return { ...this.botDms[idx], agentIds: [...this.botDms[idx].agentIds] as [string, string] };
+  }
+
+  clearBotDmMessages(dmId: string): BotDmThread | undefined {
+    const idx = this.botDms.findIndex((d) => d.id === dmId);
+    if (idx === -1) return undefined;
+    writeJsonAtomic(this.getBotDmMessagesFile(dmId), []);
+    this.clearBotDmAgentSessions(dmId, this.botDms[idx].agentIds);
+    const now = new Date().toISOString();
+    const cfg = this.getInferenceConfig();
+    const peer = this.getAgent(this.botDms[idx].agentIds[1]) || this.getAgent(this.botDms[idx].agentIds[0]);
+    const mid = peer?.model.includes("/") ? peer.model.split("/").slice(1).join("/") : peer?.model;
+    const contextWindow =
+      (mid ? cfg.models.find((m) => m.id === mid)?.contextWindow : undefined) ??
+      cfg.models[0]?.contextWindow ??
+      null;
+    this.botDms[idx] = {
+      ...this.botDms[idx],
+      updatedAt: now,
+      lastActivityAt: now,
+      lastMessagePreview: undefined,
+      messageCount: 0,
+      context: {
+        tokens: 0,
+        contextWindow,
+        percent: 0,
+        totalInput: 0,
+        totalOutput: 0,
+        totalMessages: 0,
+        compacting: false,
+        updatedAt: now,
+      },
+    };
+    this.saveBotDms();
+    return { ...this.botDms[idx], agentIds: [...this.botDms[idx].agentIds] as [string, string] };
+  }
+
+  deleteBotDm(dmId: string): boolean {
+    const idx = this.botDms.findIndex((d) => d.id === dmId);
+    if (idx === -1) return false;
+    const agentIds = [...this.botDms[idx].agentIds];
+    this.botDms.splice(idx, 1);
+    this.saveBotDms();
+    this.clearBotDmAgentSessions(dmId, agentIds);
+    fs.rmSync(this.getBotDmDir(dmId), { recursive: true, force: true });
+    return true;
   }
 
   // --- Push Tokens ---

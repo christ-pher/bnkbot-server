@@ -109,6 +109,33 @@ export interface GroupMessage extends ChatMessage {
   agentColor?: string;
 }
 
+export interface BotDmThread {
+  id: string;
+  agentIds: [string, string];
+  createdAt: string;
+  updatedAt: string;
+  lastActivityAt: string;
+  lastMessagePreview?: string;
+  messageCount: number;
+  context?: ContextStats;
+}
+
+export interface BotDmMessage {
+  id: string;
+  dmId: string;
+  fromAgentId: string;
+  fromAgentName: string;
+  fromAgentColor: string;
+  toAgentId: string;
+  toAgentName: string;
+  toAgentColor: string;
+  text: string;
+  thinking?: string;
+  toolCalls?: ToolCallItem[];
+  timestamp: number;
+  error?: string;
+}
+
 export interface CronRun {
   startedAt: string;
   finishedAt: string;
@@ -227,6 +254,10 @@ export type ServerEvent =
   | { type: "group_tool_update"; groupId: string; agentId: string; toolCallId: string; output: string }
   | { type: "group_tool_end"; groupId: string; agentId: string; toolCallId: string; output: string; isError: boolean; durationMs?: number }
   | { type: "group_turn_done"; settled?: boolean; failed?: boolean; groupId: string; agentId: string }
+  | { type: "bot_dm_updated"; dm: BotDmThread }
+  | { type: "bot_dm_deleted"; dmId: string }
+  | { type: "bot_dm_message"; dmId: string; message: BotDmMessage }
+  | { type: "bot_dm_status"; dmId: string; isRunning: boolean; activeAgentId?: string; activeAgentName?: string }
   | {
       type: "inference_updated";
       inference: Omit<InferenceConfig, "apiKey"> & {

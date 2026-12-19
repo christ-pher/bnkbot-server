@@ -675,6 +675,13 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
       }
     }
     const affectedGroupIds = store.getAgentGroupIds(targetId);
+    const affectedDmIds = store
+      .listBotDms()
+      .filter((d) => d.agentIds.includes(targetId))
+      .map((d) => d.id);
+    for (const dmId of affectedDmIds) {
+      runtime.abortBotDm(dmId);
+    }
     for (const gid of affectedGroupIds) {
       if (groupRuntime.getStatus(gid).activeAgentId === targetId) {
         groupRuntime.abort(gid);
@@ -686,6 +693,9 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
     for (const gid of affectedGroupIds) {
       const g = store.getGroup(gid);
       if (g) broadcast({ type: "group_updated", group: g });
+    }
+    for (const dmId of affectedDmIds) {
+      broadcast({ type: "bot_dm_deleted", dmId });
     }
     broadcast({ type: "agent_deleted", agentId: targetId });
   }
@@ -2606,17 +2616,17 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
               ? Math.max(15, Math.min(600, Math.round(body.timeoutSeconds)))
               : 180;
           const timeoutMs = timeoutSec * 1000;
-          const fromAgent = { id: caller.id, name: caller.name, color: caller.color };
 
           if (!wait) {
             const results = resolvedTasks.map(({ target, message }) => {
+              const dmId = Store.canonicalBotDmId(caller.id, target.id);
               activeDelegationCounts.set(callerId, (activeDelegationCounts.get(callerId) || 0) + 1);
               incPromptWaiter(target.id);
               void runtime
-                .promptAndWait(target.id, {
+                .runDelegatedDmTurn({
+                  fromAgent: caller,
+                  targetAgent: target,
                   message,
-                  source: "delegate",
-                  fromAgent,
                   timeoutMs,
                 })
                 .catch(() => {})
@@ -2626,7 +2636,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
                   if (cur <= 0) activeDelegationCounts.delete(callerId);
                   else activeDelegationCounts.set(callerId, cur);
                 });
-              return { agentId: target.id, agentName: target.name, status: "queued" };
+              return { agentId: target.id, agentName: target.name, dmId, status: "queued" };
             });
             sendJson(res, 202, { results });
             return;
@@ -2634,21 +2644,23 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
 
           const results = await Promise.all(
             resolvedTasks.map(async ({ target, message }) => {
+              const dmId = Store.canonicalBotDmId(caller.id, target.id);
               activeDelegationCounts.set(callerId, (activeDelegationCounts.get(callerId) || 0) + 1);
               incPromptWaiter(target.id);
               try {
-                const reply = await runtime.promptAndWait(target.id, {
+                const { reply } = await runtime.runDelegatedDmTurn({
+                  fromAgent: caller,
+                  targetAgent: target,
                   message,
-                  source: "delegate",
-                  fromAgent,
                   timeoutMs,
                 });
-                return { agentId: target.id, agentName: target.name, status: "ok", reply };
+                return { agentId: target.id, agentName: target.name, dmId, status: "ok", reply };
               } catch (err) {
                 const msg = err instanceof Error ? err.message : String(err);
                 return {
                   agentId: target.id,
                   agentName: target.name,
+                  dmId,
                   status: /timed out/i.test(msg) ? "timeout" : "error",
                   error: msg,
                 };
@@ -3784,6 +3796,57 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
         return;
       }
 
+      // --- Bot-to-Bot DMs (admin visibility for delegated peer conversations) ---
+      if (pathname === "/api/bot-dms" && method === "GET") {
+        const dms = store.listBotDms().map((dm) => ({
+          ...dm,
+          context: store.getBotDmContextStats(dm.id) ?? dm.context,
+          ...runtime.getBotDmStatus(dm.id),
+        }));
+        sendJson(res, 200, { dms });
+        return;
+      }
+
+      const botDmMatch = pathname.match(/^\/api\/bot-dms\/([^/]+)(?:\/(.+))?$/);
+      if (botDmMatch) {
+        const dmId = decodeURIComponent(botDmMatch[1]);
+        const sub = botDmMatch[2];
+        const dm = store.getBotDm(dmId);
+        if (!dm) {
+          sendJson(res, 404, { error: `Bot DM not found: ${dmId}` });
+          return;
+        }
+        if (sub === "messages" && method === "GET") {
+          const context = store.getBotDmContextStats(dmId) ?? dm.context;
+          sendJson(res, 200, {
+            dm: { ...dm, context, ...runtime.getBotDmStatus(dmId) },
+            messages: store.getBotDmMessages(dmId),
+            context,
+            ...runtime.getBotDmStatus(dmId),
+          });
+          return;
+        }
+        if (sub === "compact" && method === "POST") {
+          const result = await runtime.compactBotDm(dmId);
+          sendJson(res, 200, { ok: result.errors.length === 0, ...result });
+          return;
+        }
+        if (sub === "clear" && method === "POST") {
+          runtime.abortBotDm(dmId);
+          const cleared = store.clearBotDmMessages(dmId);
+          if (cleared) broadcast({ type: "bot_dm_updated", dm: cleared });
+          sendJson(res, 200, { cleared: true, dm: cleared });
+          return;
+        }
+        if (!sub && method === "DELETE") {
+          runtime.abortBotDm(dmId);
+          store.deleteBotDm(dmId);
+          broadcast({ type: "bot_dm_deleted", dmId });
+          sendJson(res, 200, { deleted: true });
+          return;
+        }
+      }
+
       if (pathname === "/api/groups" && method === "POST") {
         const body = await readJsonBody(req);
         const name = typeof body.name === "string" ? body.name.trim() : "";
@@ -4236,7 +4299,7 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
                 [...pendingServerUi.values()].some(p => p.targetAgentId === id) ||
                 [...pendingCredRequests.values()].some(p => p.request.agentId === id)) return "Agent is waiting for input.";
             if (runtime.getContextStats(id)?.compacting) return "Agent is compacting its context.";
-            if (runtime.isStreaming(id)) return "Agent is responding.";
+            if (runtime.isStreaming(id) || runtime.isInDelegatedTurn(id)) return "Agent is responding.";
             if (store.getAgentGroupIds(id).some(g => groupRuntime.getStatus(g).isRunning)) return "A group chat is active.";
           },
           (id, image) => runtime.rebuildContainer(id, image)

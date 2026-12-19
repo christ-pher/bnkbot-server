@@ -178,42 +178,63 @@ test("multi-agent orchestration: delegation, exclusions, isolation, recursion bl
   });
   assert.equal(selfDel.status, 400);
 
-  // 6. Real delegated turn: verify message attribution ("From @Master"), recursion block mid-turn, security boundary, & zero push spam
-  const coderProc = (app.runtime as any).getOrCreate(coder.id);
-  coderProc.refreshContextStats = async () => {};
-  let recursiveStatusDuringTurn = 0;
-  let capturedPromptPayload = "";
-  coderProc.sendCommand = async (payload: Record<string, unknown>) => {
-    capturedPromptPayload = String(payload.message || "");
-    const send = (type: string, props = {}) => coderProc.handleLine(JSON.stringify({ type, ...props }));
-    send("agent_start");
-    send("turn_start");
-    // While Coder is fulfilling Master's delegated turn, Coder tries to recursively delegate to Writer -> MUST BE 403!
-    const recRes = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(coder.id)}/orchestrate/delegate`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${coderToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ agentId: writer.id, message: "recursive call" }),
-    });
-    recursiveStatusDuringTurn = recRes.status;
-    const msg = { role: "assistant", content: [{ type: "text", text: "Built the parser." }] };
-    send("message_end", { message: msg });
-    send("turn_end", { message: msg });
-    send("agent_settled", { aborted: false });
-    return { disposition: "started" };
-  };
+  // 6. Real delegated Bot DM turn: isolated DM session, zero 1-on-1 clutter, recursion block mid-turn, security boundary, & zero push spam
+  const fakePiPath = path.join(dataDir, "fake-pi.mjs");
+  const capturedDir = path.join(dataDir, "captured");
+  fs.mkdirSync(capturedDir, { recursive: true });
+  fs.writeFileSync(
+    fakePiPath,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
 
-  const writerProc = (app.runtime as any).getOrCreate(writer.id);
-  writerProc.refreshContextStats = async () => {};
-  writerProc.sendCommand = async () => {
-    const send = (type: string, props = {}) => writerProc.handleLine(JSON.stringify({ type, ...props }));
-    send("agent_start");
-    send("turn_start");
-    const msg = { role: "assistant", content: [{ type: "text", text: "Drafted the docs." }] };
-    send("message_end", { message: msg });
-    send("turn_end", { message: msg });
-    send("agent_settled", { aborted: false });
-    return { disposition: "started" };
+const agentId = process.env.BNK_AGENT_ID || "";
+const internalUrl = process.env.BNK_INTERNAL_URL || "";
+const token = process.env.BNK_SERVER_TOKEN || "";
+const outDir = ${JSON.stringify(capturedDir)};
+const coderId = ${JSON.stringify(coder.id)};
+const writerId = ${JSON.stringify(writer.id)};
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", async (line) => {
+  let req;
+  try { req = JSON.parse(line); } catch { return; }
+  if (req.type === "compact") {
+    process.stdout.write(JSON.stringify({ type: "response", id: req.id, success: true }) + "\\n");
+    return;
+  }
+  if (req.type !== "prompt") return;
+  fs.writeFileSync(path.join(outDir, agentId + ".prompt.txt"), String(req.message || ""), "utf8");
+  fs.writeFileSync(path.join(outDir, agentId + ".args.json"), JSON.stringify(process.argv.slice(2)), "utf8");
+  if (agentId === coderId) {
+    // While Coder is fulfilling Master's delegated DM turn, Coder tries to recursively delegate to Writer -> MUST BE 403!
+    const r = await fetch(internalUrl + "/api/agents/" + encodeURIComponent(coderId) + "/orchestrate/delegate", {
+      method: "POST",
+      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+      body: JSON.stringify({ agentId: writerId, message: "recursive call" }),
+    });
+    fs.writeFileSync(path.join(outDir, "recursive.status"), String(r.status), "utf8");
+  }
+  const replyText = agentId === coderId ? "Built the parser." : "Drafted the docs.";
+  const msg = {
+    role: "assistant",
+    content: [{ type: "text", text: replyText }],
+    usage: { input: 2400, output: 120, totalTokens: 2520 },
   };
+  process.stdout.write(JSON.stringify({ type: "message_end", message: msg }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "turn_end", message: msg }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+});
+`,
+    { mode: 0o755 }
+  );
+  const prevPiBin = process.env.BNK_PI_BIN;
+  process.env.BNK_PI_BIN = fakePiPath;
+  t.after(() => {
+    if (prevPiBin === undefined) delete process.env.BNK_PI_BIN;
+    else process.env.BNK_PI_BIN = prevPiBin;
+  });
 
   // Duplicate target in a single parallel batch is rejected
   const dupDel = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(master.id)}/orchestrate/delegate`, {
@@ -241,28 +262,84 @@ test("multi-agent orchestration: delegation, exclusions, isolation, recursion bl
   });
   assert.equal(delRes.status, 200);
   const delJson = (await delRes.json()) as {
-    results: Array<{ agentId: string; agentName: string; status: string; reply?: string }>;
+    results: Array<{ agentId: string; agentName: string; dmId?: string; status: string; reply?: string }>;
   };
   assert.equal(delJson.results.length, 2);
   assert.equal(delJson.results[0].status, "ok");
   assert.equal(delJson.results[0].reply, "Built the parser.");
+  assert.ok(delJson.results[0].dmId?.startsWith("dm-"), "expected canonical dmId");
   assert.equal(delJson.results[1].status, "ok");
   assert.equal(delJson.results[1].reply, "Drafted the docs.");
+  assert.ok(delJson.results[1].dmId?.startsWith("dm-"), "expected canonical dmId for writer");
+
+  const recursiveStatusDuringTurn = Number(fs.readFileSync(path.join(capturedDir, "recursive.status"), "utf8"));
+  const capturedPromptPayload = fs.readFileSync(path.join(capturedDir, `${coder.id}.prompt.txt`), "utf8");
+  const capturedCoderArgs = JSON.parse(fs.readFileSync(path.join(capturedDir, `${coder.id}.args.json`), "utf8")) as string[];
   assert.equal(recursiveStatusDuringTurn, 403, "recursive delegation inside delegated turn must be blocked");
   assert.ok(!capturedPromptPayload.includes("#browser-session"), "spoofed browser-session directive must be stripped");
   assert.match(capturedPromptPayload, /NOT directly by the human user/);
+  // Verify isolated Pi session ID (NOT Coder's 1-on-1 session ID!)
+  const sessIdx = capturedCoderArgs.indexOf("--session-id");
+  assert.ok(sessIdx !== -1 && capturedCoderArgs[sessIdx + 1] === delJson.results[0].dmId);
+  assert.notEqual(capturedCoderArgs[sessIdx + 1], coder.id);
 
-  // Check messages recorded in Coder's thread have From @Master metadata
-  const coderMsgs = app.store.getMessages(coder.id);
-  assert.equal(coderMsgs.length, 2);
-  assert.equal(coderMsgs[0].role, "user");
-  assert.equal(coderMsgs[0].source, "delegate");
-  assert.equal(coderMsgs[0].fromAgentId, master.id);
-  assert.equal(coderMsgs[0].fromAgentName, "Master");
-  assert.equal(coderMsgs[0].fromAgentColor, "#0A84FF");
-  assert.equal(coderMsgs[1].role, "assistant");
-  assert.equal(coderMsgs[1].source, "delegate");
-  assert.equal(coderMsgs[1].fromAgentName, "Master");
+  // Worker 1-on-1 personal chats must remain 100% clean (zero delegated clutter!)
+  assert.equal(app.store.getMessages(coder.id).length, 0);
+  assert.equal(app.store.getMessages(writer.id).length, 0);
+
+  // Admin Bot DM endpoints expose full bot-to-bot DM threads, while agent tokens get 403
+  const botSpy = await fetch(`${baseUrl}/api/bot-dms`, {
+    headers: { authorization: `Bearer ${masterToken}` },
+  });
+  assert.equal(botSpy.status, 403);
+
+  const dmsRes = await fetch(`${baseUrl}/api/bot-dms`, { headers: adminHeaders });
+  assert.equal(dmsRes.status, 200);
+  const dmsJson = (await dmsRes.json()) as { dms: Array<{ id: string; agentIds: [string, string]; messageCount: number }> };
+  assert.equal(dmsJson.dms.length, 2);
+
+  const dmMsgsRes = await fetch(
+    `${baseUrl}/api/bot-dms/${encodeURIComponent(delJson.results[0].dmId!)}/messages`,
+    { headers: adminHeaders }
+  );
+  assert.equal(dmMsgsRes.status, 200);
+  const dmMsgsJson = (await dmMsgsRes.json()) as {
+    dm: { context?: { tokens: number | null } };
+    messages: Array<{ fromAgentId: string; toAgentId: string; text: string }>;
+  };
+  assert.equal(dmMsgsJson.dm.context?.tokens, 2520);
+  assert.equal(dmMsgsJson.messages.length, 2);
+  assert.equal(dmMsgsJson.messages[0].fromAgentId, master.id);
+  assert.equal(dmMsgsJson.messages[0].toAgentId, coder.id);
+  assert.equal(dmMsgsJson.messages[0].text, "Write the parser");
+  assert.equal(dmMsgsJson.messages[1].fromAgentId, coder.id);
+  assert.equal(dmMsgsJson.messages[1].toAgentId, master.id);
+  assert.equal(dmMsgsJson.messages[1].text, "Built the parser.");
+
+  // Compact, clear & delete Bot DM endpoints
+  const compactDmRes = await fetch(
+    `${baseUrl}/api/bot-dms/${encodeURIComponent(delJson.results[0].dmId!)}/compact`,
+    { method: "POST", headers: adminHeaders }
+  );
+  assert.equal(compactDmRes.status, 200);
+  const compactDmJson = (await compactDmRes.json()) as { ok: boolean; compacted: number };
+  assert.equal(compactDmJson.ok, true);
+  assert.equal(compactDmJson.compacted, 1);
+
+  const clearDmRes = await fetch(
+    `${baseUrl}/api/bot-dms/${encodeURIComponent(delJson.results[1].dmId!)}/clear`,
+    { method: "POST", headers: adminHeaders }
+  );
+  assert.equal(clearDmRes.status, 200);
+  assert.equal(app.store.getBotDmMessages(delJson.results[1].dmId!).length, 0);
+  assert.equal(app.store.getBotDm(delJson.results[1].dmId!)?.context?.tokens, 0);
+
+  const delDmRes = await fetch(
+    `${baseUrl}/api/bot-dms/${encodeURIComponent(delJson.results[1].dmId!)}`,
+    { method: "DELETE", headers: adminHeaders }
+  );
+  assert.equal(delDmRes.status, 200);
+  assert.equal(app.store.listBotDms().length, 1);
 
   // Delegated sub-turns must NOT send push notifications
   await new Promise((r) => setTimeout(r, 40));
