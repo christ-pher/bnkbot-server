@@ -1002,7 +1002,12 @@ class AgentProcess {
           return `- ${f.path} (${f.name}${f.mimeType ? `, ${f.mimeType}` : ""}${kb ? `, ${kb}` : ""})`;
         })
         .join("\n");
-      promptMessage = `${opts.message}\n\n[Attached files saved in your workspace — inspect them with read/bash:]\n${list}`;
+      promptMessage = [
+        promptMessage,
+        `[Attached files saved in your workspace — inspect them with read/bash:]\n${list}`,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
     }
 
     const pendingChat = steeringAutomation ? { message: opts.message, prompt: promptMessage } : undefined;

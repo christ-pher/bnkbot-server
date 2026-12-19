@@ -3357,12 +3357,8 @@ export function createBnkServer(opts: BnkServerOptions = {}) {
           }
           const streamingBehavior =
             body.streamingBehavior === "followUp" ? "followUp" : "steer";
-          const defaultPrompt =
-            hasFiles && !hasImages
-              ? "Please inspect the attached file(s)."
-              : "Describe the attached image.";
           const result = await runtime.prompt(agentId, {
-            message: message.trim() || defaultPrompt,
+            message: message.trim(),
             images,
             files,
             streamingBehavior,
